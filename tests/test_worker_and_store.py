@@ -384,6 +384,11 @@ async def test_mcp_mail_sink_wire_contract_accept_and_html_body() -> None:
         assert "body_html" not in args
         assert args["content_type"] == "HTML"
         assert args["body"] == "<p>hello</p>"
+        import re
+
+        assert re.fullmatch(r"[A-Za-z0-9_-]{1,128}", args["delivery_key"]), (
+            f"invalid wire delivery_key: {args['delivery_key']!r}"
+        )
         if args["delivery_key"] == "unknown-k":
             return httpx.Response(
                 200,
@@ -413,6 +418,23 @@ async def test_mcp_mail_sink_wire_contract_accept_and_html_body() -> None:
     )
     assert msg_id == "<msg-42@ben365>"
     assert "text/event-stream" in captured[0][0]["accept"]
+
+    # Colon-delimited run:sub keys and >128-char keys are normalized deterministically.
+    colon_key = "18a3a14a4b4a:5d9c7bfc-5323-5cf5-8f0f-de2e0d54cedc"
+    assert await sink.send(
+        to="a@example.com", subject="Test", html_body="<p>hello</p>", delivery_key=colon_key
+    ) == "<msg-42@ben365>"
+    assert await sink.send(
+        to="a@example.com", subject="Test", html_body="<p>hello</p>", delivery_key=colon_key
+    ) == "<msg-42@ben365>"
+    assert captured[1][1]["params"]["arguments"]["delivery_key"] == captured[2][1]["params"]["arguments"]["delivery_key"]
+    assert ":" not in captured[1][1]["params"]["arguments"]["delivery_key"]
+
+    long_key = "run:" + ("x" * 200)
+    assert await sink.send(
+        to="a@example.com", subject="Test", html_body="<p>hello</p>", delivery_key=long_key
+    ) == "<msg-42@ben365>"
+    assert len(captured[3][1]["params"]["arguments"]["delivery_key"]) <= 128
 
     with pytest.raises(SendOutcomeUnknown):
         await sink.send(

@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.7.1] - 2026-11-27
+
+### Fixed
+- Normalize `MCPMailSink` wire `delivery_key` deterministically to `[A-Za-z0-9_-]{1,128}` so colon-delimited `run_id:person_sub` keys are accepted by `ben365-mcp`.
+
+### Upgrade
+- Action required: None
+- Rollback: Compatible with `0.7.0` with no schema changes.
+
 ## [0.7.0] - 2026-11-27
 
 ### Added

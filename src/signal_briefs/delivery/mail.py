@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import re
 import smtplib
 import ssl
 import uuid
@@ -13,6 +15,8 @@ from typing import Any, Protocol
 import httpx
 
 from ..config import MailSettings
+
+_WIRE_DELIVERY_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
 class SendOutcomeUnknown(RuntimeError):
@@ -130,6 +134,16 @@ class MCPMailSink:
                         continue
         return result
 
+    @staticmethod
+    def _wire_delivery_key(delivery_key: str) -> str:
+        """Normalize to ben365-mcp's `[A-Za-z0-9_-]{1,128}` delivery_key contract."""
+        if _WIRE_DELIVERY_KEY_RE.fullmatch(delivery_key):
+            return delivery_key
+        cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", delivery_key).strip("_")
+        digest = hashlib.sha256(delivery_key.encode("utf-8")).hexdigest()[:12]
+        prefix = cleaned[: 128 - 1 - len(digest)] if cleaned else "dk"
+        return f"{prefix}_{digest}"
+
     async def send(
         self,
         *,
@@ -138,6 +152,7 @@ class MCPMailSink:
         html_body: str,
         delivery_key: str,
     ) -> str | None:
+        wire_key = self._wire_delivery_key(delivery_key)
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
@@ -146,7 +161,7 @@ class MCPMailSink:
             headers["Authorization"] = f"Bearer {self._settings.mcp_bearer_token}"
         payload = {
             "jsonrpc": "2.0",
-            "id": delivery_key,
+            "id": wire_key,
             "method": "tools/call",
             "params": {
                 "name": "mail_send",
@@ -155,7 +170,7 @@ class MCPMailSink:
                     "subject": subject,
                     "body": html_body,
                     "content_type": "HTML",
-                    "delivery_key": delivery_key,
+                    "delivery_key": wire_key,
                 },
             },
         }

@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.7.0] - 2026-11-27
+
+### Added
+- `briefs_settings` MCP tool for full Web UI parity: read and update default timezone, global vacation pause (`global_pause_until`), daily source-call quota usage, Pocket ID email status, and optional per-person email delivery history (`include_deliveries=True`).
+
+### Upgrade
+- Action required: None
+- Rollback: Compatible with `0.6.2` with no schema changes.
+
 ## [0.6.2] - 2026-11-27
 
 ### Fixed

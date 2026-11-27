@@ -34,6 +34,7 @@ EXPECTED_TOOLS = {
     "briefs_update",
     "briefs_delete",
     "briefs_preview",
+    "briefs_settings",
 }
 
 
@@ -338,5 +339,31 @@ async def test_mcp_multisource_and_empty_email_warning(tmp_path: Path) -> None:
                     "briefs_update",
                     {"slug": slug, "sources": [{"kind": "podcast"}] * 6},
                 )
+
+            # briefs_settings: read, update timezone & global pause, reject bad date, and read deliveries.
+            s0 = json.loads((await client.call_tool("briefs_settings", {})).content[0].text)
+            assert s0["timezone"] == "UTC"
+            assert s0["daily_source_call_budget"] == settings.quotas.daily_source_call_budget
+
+            s1 = json.loads(
+                (
+                    await client.call_tool(
+                        "briefs_settings",
+                        {
+                            "timezone_name": "Asia/Hong_Kong",
+                            "global_pause_until": "2026-12-31",
+                            "include_deliveries": True,
+                        },
+                    )
+                )
+                .content[0]
+                .text
+            )
+            assert s1["timezone"] == "Asia/Hong_Kong"
+            assert s1["global_pause_until"] == "2026-12-31"
+            assert s1["recent_deliveries"] == []
+
+            with pytest.raises(ToolError, match="YYYY-MM-DD"):
+                await client.call_tool("briefs_settings", {"global_pause_until": "not-a-date"})
     finally:
         person_context.reset(tok)

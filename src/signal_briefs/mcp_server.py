@@ -633,4 +633,74 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
             "next": f"Poll with briefs_read_report(run_id={run_id!r}).",
         }
 
+    @server.tool(
+        name="briefs_settings",
+        description="Read or update your account delivery settings (default timezone, global vacation pause, daily source-call quota, and optional recent email deliveries).",
+        annotations={"idempotentHint": True, "openWorldHint": False},
+    )
+    def briefs_settings(
+        timezone_name: Annotated[
+            str | None, Field(description="Optional IANA timezone, e.g. Asia/Hong_Kong")
+        ] = None,
+        global_pause_until: Annotated[
+            str | None,
+            Field(description="Optional YYYY-MM-DD vacation pause date for all briefs, or '' to unpause"),
+        ] = None,
+        include_deliveries: Annotated[
+            bool, Field(description="Include your recent email delivery history (sent/suppressed/failed)")
+        ] = False,
+        deliveries_limit: Annotated[
+            int, Field(ge=1, le=50, description="Max delivery records when include_deliveries=True")
+        ] = 20,
+    ) -> dict[str, Any]:
+        sub = _caller()
+        person = store.get_person(sub)
+        if person is None:
+            person = store.upsert_person(sub)
+        if timezone_name is not None or global_pause_until is not None:
+            new_tz = timezone_name.strip() if timezone_name is not None else str(person["timezone"] or "UTC")
+            try:
+                ZoneInfo(new_tz)
+            except (ValueError, ZoneInfoNotFoundError) as exc:
+                raise ToolError(f"Invalid timezone: {new_tz}") from exc
+            new_pause = (
+                global_pause_until.strip()
+                if global_pause_until is not None
+                else str(person["global_pause_until"] or "")
+            )
+            if new_pause and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", new_pause):
+                raise ToolError("global_pause_until must be YYYY-MM-DD or empty string.")
+            try:
+                person = store.update_person_settings(
+                    sub,
+                    timezone_name=new_tz,
+                    global_pause_until=new_pause,
+                )
+            except (PermissionDeniedError, StoreError) as exc:
+                raise ToolError(str(exc)) from exc
+        out: dict[str, Any] = {
+            "email": str(person.get("email") or ""),
+            "timezone": str(person.get("timezone") or "UTC"),
+            "global_pause_until": str(person.get("global_pause_until") or ""),
+            "daily_source_calls_used": store.daily_source_calls_used(sub),
+            "daily_source_call_budget": settings.quotas.daily_source_call_budget,
+            "revision": int(person.get("revision") or 1),
+        }
+        if include_deliveries:
+            deliveries = store.recent_deliveries_for_person(sub, limit=deliveries_limit)
+            out["recent_deliveries"] = [
+                {
+                    "run_id": d["run_id"],
+                    "brief_title": d["brief_title"],
+                    "state": d["state"],
+                    "subject": d["subject"],
+                    "recipient_email": d["recipient_email"],
+                    "error": d["error"] or None,
+                    "created_at": d["created_at"],
+                    "sent_at": d["sent_at"],
+                }
+                for d in deliveries
+            ]
+        return out
+
     return server

@@ -28,7 +28,9 @@ from signal_briefs.web import create_app
 from signal_briefs.worker import BriefWorker
 
 
-def _make_immediate_brief(shows: list[str] | None = None, attach_transcript: bool = True) -> BriefDefinition:
+def _make_immediate_brief(
+    shows: list[str] | None = None, attach_transcript: bool = True
+) -> BriefDefinition:
     return BriefDefinition(
         slug="podcast-episodes",
         title="Podcast Episodes",
@@ -74,7 +76,11 @@ async def test_mcp_mail_sink_forwards_attachments_and_enforces_size_cap() -> Non
         sent_payloads.append(json.loads(request.content.decode()))
         return httpx.Response(
             200,
-            json={"jsonrpc": "2.0", "id": "1", "result": {"structuredContent": {"ok": True, "internet_message_id": "<msg-1>"}}},
+            json={
+                "jsonrpc": "2.0",
+                "id": "1",
+                "result": {"structuredContent": {"ok": True, "internet_message_id": "<msg-1>"}},
+            },
         )
 
     sink = MCPMailSink(
@@ -90,8 +96,16 @@ async def test_mcp_mail_sink_forwards_attachments_and_enforces_size_cap() -> Non
         html_body="<p>Summary</p>",
         delivery_key="run1:sub1",
         attachments=[
-            MailAttachment(filename="ep1.md", content_type="text/markdown; charset=utf-8", content_base64=small_b64),
-            MailAttachment(filename="huge.md", content_type="text/markdown; charset=utf-8", content_base64=huge_b64),
+            MailAttachment(
+                filename="ep1.md",
+                content_type="text/markdown; charset=utf-8",
+                content_base64=small_b64,
+            ),
+            MailAttachment(
+                filename="huge.md",
+                content_type="text/markdown; charset=utf-8",
+                content_base64=huge_b64,
+            ),
         ],
     )
     args = sent_payloads[0]["params"]["arguments"]
@@ -193,7 +207,12 @@ async def test_immediate_worker_watermark_fanout_dedup_resend_and_preview(tmp_pa
             recent_calls.append(body)
             return httpx.Response(
                 200,
-                json={"ok": True, "available": True, "count": len(recent_episodes), "episodes": recent_episodes},
+                json={
+                    "ok": True,
+                    "available": True,
+                    "count": len(recent_episodes),
+                    "episodes": recent_episodes,
+                },
             )
         if request.url.path == "/api/episodes/envelope":
             env = envelopes.get(body["guid"])
@@ -216,7 +235,11 @@ async def test_immediate_worker_watermark_fanout_dedup_resend_and_preview(tmp_pa
             return httpx.Response(500, text="temporary mail error")
         return httpx.Response(
             200,
-            json={"jsonrpc": "2.0", "id": "1", "result": {"structuredContent": {"ok": True, "internet_message_id": "<ok>"}}},
+            json={
+                "jsonrpc": "2.0",
+                "id": "1",
+                "result": {"structuredContent": {"ok": True, "internet_message_id": "<ok>"}},
+            },
         )
 
     settings = Settings(data_dir=tmp_path)
@@ -228,7 +251,9 @@ async def test_immediate_worker_watermark_fanout_dedup_resend_and_preview(tmp_pa
         )
     )
     mail_sink = MCPMailSink(
-        MailSettings(sink="mcp_mail", mcp_url="http://ben365-mcp:8000/mcp", mcp_bearer_token="mtok"),
+        MailSettings(
+            sink="mcp_mail", mcp_url="http://ben365-mcp:8000/mcp", mcp_bearer_token="mtok"
+        ),
         transport=httpx.MockTransport(mail_handler),
     )
     worker = BriefWorker(settings, store, registry=registry, mail_sink=mail_sink)
@@ -321,7 +346,11 @@ def test_web_ui_immediate_brief_card_hides_cadence_radios(tmp_path: Path) -> Non
     app = create_app(
         settings,
         store,
-        identity_override=lambda _req: {"sub": "sub-bob", "email": "bob@example.com", "name": "Bob"},
+        identity_override=lambda _req: {
+            "sub": "sub-bob",
+            "email": "bob@example.com",
+            "name": "Bob",
+        },
     )
     client = TestClient(app, base_url="http://localhost")
     resp = client.get("/connections/?view=briefs")

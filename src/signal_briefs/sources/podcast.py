@@ -10,7 +10,14 @@ from typing import Any
 import httpx
 
 from ..config import PodcastSettings
-from ..models import DateWindow, MailAttachment, SourceItem, SourceResult, SourceSpec, is_safe_http_url
+from ..models import (
+    DateWindow,
+    MailAttachment,
+    SourceItem,
+    SourceResult,
+    SourceSpec,
+    is_safe_http_url,
+)
 
 logger = logging.getLogger("signal_briefs.sources.podcast")
 

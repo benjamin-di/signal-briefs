@@ -418,7 +418,9 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         day_pattern: Annotated[Literal["daily", "weekdays", "market_week"], Field()] = "daily",
         delivery_mode: Annotated[
             Literal["slots", "immediate"],
-            Field(description="'slots' for scheduled digest, 'immediate' for per-episode podcast passthrough"),
+            Field(
+                description="'slots' for scheduled digest, 'immediate' for per-episode podcast passthrough"
+            ),
         ] = "slots",
         attach_transcript: Annotated[
             bool, Field(description="Attach cleaned transcript for immediate podcast briefs")

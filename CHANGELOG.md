@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.6.1] - 2026-11-27
+
+### Fixed
+- Settings page now lets users set and update their delivery email address (since `signin-window` OIDC scope omits `email`), with a clear warning banner on the Briefs page when no delivery email is set yet.
+- Brief cards now show a clear `Subscribe — enable this brief` checkbox and plain-English `Only email when there are new items (skip empty emails on quiet windows)` copy.
+- Live preview now renders live elapsed progress and the `Open preview →` link inline inside the clicked brief's card (visible immediately on mobile), extends the poll timeout from 90s to 180s, and lists completed previews under **Recent Live Previews** on the History tab.
+
+### Upgrade
+- Action required: None
+- Rollback: Compatible with `0.6.0` with no schema changes.
+
 ## [0.6.0] - 2026-11-27
 
 ### Added

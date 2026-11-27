@@ -74,14 +74,41 @@
     }
   });
 
-  // Live dry-run preview trigger + polling.
+  // Live dry-run preview trigger + inline card progress & result link.
   document.addEventListener("click", async (event) => {
     const btn = event.target.closest("button[data-preview-brief]");
     if (!btn) return;
     const briefId = btn.dataset.previewBrief;
-    const out = document.getElementById("preview-output");
+    const card = btn.closest("article.panel");
+    const slot = card?.querySelector(".preview-slot") || document.getElementById("preview-output");
+    const origText = btn.textContent || "Live preview";
+
+    function showSlot(text, linkUrl, linkLabel, tone = "info") {
+      if (!slot) return;
+      slot.hidden = false;
+      const box = document.createElement("div");
+      box.className = `callout ${tone}`;
+      const p = document.createElement("p");
+      p.textContent = text;
+      box.append(p);
+      if (linkUrl && linkUrl.startsWith("/connections/runs/")) {
+        const actions = document.createElement("div");
+        actions.className = "actions";
+        const a = document.createElement("a");
+        a.className = "button btn-sm";
+        a.setAttribute("href", linkUrl);
+        a.textContent = linkLabel || "Open preview";
+        actions.append(a);
+        box.append(actions);
+      }
+      slot.replaceChildren(box);
+    }
+
     btn.disabled = true;
+    btn.textContent = "Queuing preview…";
+    showSlot("Queuing live preview… this usually takes 30–120 seconds.", null, null, "info");
     setStatus("Queuing live preview...", "ok");
+    const started = Date.now();
     try {
       const resp = await fetch(`/connections/briefs/${encodeURIComponent(briefId)}/preview`, {
         method: "POST",
@@ -91,11 +118,21 @@
       });
       const data = await resp.json();
       if (!resp.ok) {
-        setStatus(data.error || "Preview failed", "error");
+        const msg = data.error || "Preview failed";
+        showSlot(msg, null, null, "bad");
+        setStatus(msg, "error");
         return;
       }
       const runId = data.run_id;
-      for (let i = 0; i < 45; i += 1) {
+      for (let i = 0; i < 90; i += 1) {
+        const elapsed = Math.max(1, Math.round((Date.now() - started) / 1000));
+        btn.textContent = `Generating preview… ${elapsed}s`;
+        showSlot(
+          `Running live preview (${elapsed}s elapsed)… fetching sources and synthesizing.`,
+          null,
+          null,
+          "info",
+        );
         await new Promise((r) => setTimeout(r, 2000));
         const poll = await fetch(`/connections/runs/${encodeURIComponent(runId)}`, {
           headers: { Accept: "application/json" },
@@ -104,30 +141,27 @@
         });
         const state = await poll.json();
         if (state.state === "completed" || state.state === "quiet") {
-          setStatus(`Preview ready: ${state.subject || state.state}`, "ok");
-          if (out && typeof state.url === "string" && state.url.startsWith("/connections/runs/")) {
-            out.hidden = false;
-            const head = document.createElement("div");
-            head.className = "card-head";
-            const heading = document.createElement("h3");
-            heading.textContent = "Preview ready";
-            const link = document.createElement("a");
-            link.className = "button btn-sm";
-            link.setAttribute("href", state.url);
-            link.textContent = "Open preview";
-            head.append(heading, link);
-            out.replaceChildren(head);
-          }
+          const summary = state.subject || `${state.n_new || 0} new items`;
+          setStatus(`Preview ready: ${summary}`, "ok");
+          showSlot(`Preview ready — ${summary}`, state.url, "Open preview →", "ok");
           return;
         }
         if (state.state === "failed") {
-          setStatus(`Preview failed: ${state.error || "unknown error"}`, "error");
+          const msg = `Preview failed: ${state.error || "unknown error"}`;
+          setStatus(msg, "error");
+          showSlot(msg, null, null, "bad");
           return;
         }
       }
-      setStatus("Preview is still running — check History shortly.", "ok");
+      const timeoutMsg = "Preview is still running — open it from the History tab shortly.";
+      setStatus(timeoutMsg, "ok");
+      showSlot(timeoutMsg, `/connections/runs/${encodeURIComponent(runId)}`, "Check status →", "info");
+    } catch (_) {
+      showSlot("Network error while running preview.", null, null, "bad");
+      setStatus("Network error while running preview", "error");
     } finally {
       btn.disabled = false;
+      btn.textContent = origText;
     }
   });
 

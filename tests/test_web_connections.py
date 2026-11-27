@@ -443,3 +443,38 @@ def test_web_editor_preserves_shows_providers_and_extra_sources(tmp_path: Path) 
     assert reloaded.sources[0].shows == ["Acquired", "Dwarkesh Podcast"]
     assert reloaded.sources[1].kind == "x_handles"
     assert reloaded.sources[1].handles == ["alpha_handle"]
+
+
+def test_settings_editable_email_and_history_shows_previews(tmp_path: Path) -> None:
+    client, store, curated = _make_client(tmp_path)
+    headers = {
+        "X-Test-Sub": "nomail",
+        "X-Test-Email": "",
+        "Origin": "https://briefs.example.com",
+        "Accept": "application/json",
+    }
+    # Update delivery email in settings; reject invalid email.
+    assert (
+        client.post(
+            "/connections/settings",
+            headers=headers,
+            data={"email": "not-an-email", "timezone": "UTC", "global_pause_until": "", "revision": "1"},
+        ).status_code
+        == 400
+    )
+    ok = client.post(
+        "/connections/settings",
+        headers=headers,
+        data={"email": "ben@example.com", "timezone": "Asia/Hong_Kong", "global_pause_until": "", "revision": "1"},
+    )
+    assert ok.status_code == 200
+    assert store.get_person("nomail")["email"] == "ben@example.com"
+
+    # Enqueue and complete a preview run -> visible on History page.
+    run_id = store.enqueue_preview_run(curated.id, "nomail")
+    store.finish_run(run_id, state="completed", subject="Preview Subject", rendered_html="<p>hi</p>", n_new=3)
+    hist = client.get("/connections/?view=history", headers={"X-Test-Sub": "nomail"})
+    assert hist.status_code == 200
+    assert "Recent Live Previews" in hist.text
+    assert f"/connections/runs/{run_id}" in hist.text
+    assert "Preview Subject" in hist.text

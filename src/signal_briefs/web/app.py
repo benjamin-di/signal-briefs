@@ -211,7 +211,7 @@ def create_app(
     def _render_briefs_view(person: dict[str, Any]) -> str:
         sub = str(person["subject"])
         tz = str(person["timezone"] or "UTC")
-        email = str(person["email"] or "No email on profile")
+        raw_email = str(person["email"] or "").strip()
         entries = store.list_briefs_for_person(sub)
 
         active_count = sum(
@@ -231,10 +231,18 @@ def create_app(
             if paused_count
             else badge("No active briefs", "neutral")
         )
+        if raw_email:
+            hero_copy = f"<p>Delivering scheduled briefs to <b>{html.escape(raw_email)}</b> ({html.escape(tz)}).</p>"
+        else:
+            hero_copy = (
+                '<div class="callout warn"><p><b>Delivery email not set.</b> '
+                'Add your email in <a href="/connections/?view=settings">Delivery settings</a> '
+                "so enabled briefs can be emailed to you.</p></div>"
+            )
         hero = (
             '<article class="panel hero">'
             f'<div class="card-head"><h2>Delivery overview</h2>{hero_badge}</div>'
-            f"<p>Delivering scheduled briefs to <b>{html.escape(email)}</b> ({html.escape(tz)}).</p>"
+            f"{hero_copy}"
             '<div class="actions">'
             '<a class="button" href="/connections/?view=new">+ New brief</a>'
             '<a class="button secondary" href="/connections/?view=settings">Delivery settings</a>'
@@ -291,6 +299,11 @@ def create_app(
                 if b.visibility == Visibility.PERSONAL
                 else ""
             )
+            enable_label = (
+                f"Subscribe — email to {html.escape(raw_email)}"
+                if raw_email
+                else "Subscribe — enable this brief (set email in Settings)"
+            )
             card = (
                 '<article class="panel">'
                 f'<div class="card-head"><div><h2>{html.escape(b.title)}</h2>'
@@ -305,16 +318,15 @@ def create_app(
                 '<div class="stack">'
                 '<label class="check"><input type="checkbox" name="enabled"'
                 + (" checked" if item["sub_enabled"] else "")
-                + "> Deliver to "
-                + html.escape(email)
-                + "</label>"
+                + f"> <b>{enable_label}</b></label>"
                 + slot_radios
                 + '<label class="check"><input type="checkbox" name="weekdays_only"'
                 + (" checked" if item["weekdays_only"] else "")
-                + "> Weekdays only</label>"
+                + "> Weekdays only (Mon–Fri)</label>"
                 + '<label class="check"><input type="checkbox" name="skip_quiet"'
                 + (" checked" if item["skip_quiet"] else "")
-                + "> Skip quiet windows</label>"
+                + "> Only email when there are new items "
+                + '<span class="muted small">(skip empty emails on quiet windows)</span></label>'
                 + '<div class="field"><label>Pause until (optional)</label>'
                 + f'<input type="date" name="pause_until" value="{html.escape(item["pause_until"], quote=True)}"></div>'
                 + '<div class="form-error" role="alert"></div>'
@@ -322,7 +334,9 @@ def create_app(
                 + '<button type="submit" class="button btn-sm">Save</button>'
                 + edit_link
                 + f'<button type="button" class="button secondary btn-sm" data-preview-brief="{html.escape(b.id, quote=True)}">Live preview</button>'
-                + "</div></div></form></article>"
+                + "</div>"
+                + '<div class="preview-slot" aria-live="polite" hidden></div>'
+                + "</div></form></article>"
             )
             if b.visibility == Visibility.CURATED:
                 curated_cards.append(card)
@@ -560,24 +574,47 @@ def create_app(
         else:
             hist_html = '<article class="panel"><h2>Recent Deliveries</h2><p class="muted small">No deliveries recorded yet.</p></article>'
 
-        return "".join(gauge_strips) + hist_html
+        all_runs = store.list_runs_for_person(sub, include_previews=True, limit=20)
+        previews = [r for r in all_runs if r.get("trigger") == "preview"]
+        if previews:
+            prows = []
+            for r in previews:
+                rstate = str(r["state"])
+                rtone = {"completed": "ok", "quiet": "neutral", "failed": "bad"}.get(rstate, "info")
+                psubj = str(r["subject"] or f"{r['n_new']} new items")
+                prows.append(
+                    "<li>"
+                    '<div class="row-main"><div class="row-head">'
+                    f'<a href="/connections/runs/{html.escape(r["run_id"], quote=True)}"><b>{html.escape(r["brief_title"])}</b></a>'
+                    f"{badge(rstate, rtone)}</div>"
+                    f'<p class="muted small">{html.escape(psubj)}</p></div>'
+                    f'<span class="muted small">{html.escape(str(r["created_at"])[:16].replace("T", " "))} UTC</span>'
+                    "</li>"
+                )
+            previews_html = f'<article class="panel"><h2>Recent Live Previews</h2><ul class="rows">{"".join(prows)}</ul></article>'
+        else:
+            previews_html = ""
+
+        return "".join(gauge_strips) + hist_html + previews_html
 
     def _render_settings_view(person: dict[str, Any]) -> str:
         sub = str(person["subject"])
         used_calls = store.daily_source_calls_used(sub)
         budget = settings.quotas.daily_source_call_budget
+        current_email = str(person["email"] or "").strip()
         return (
             '<article class="panel">'
             '<div class="card-head"><h2>Account &amp; Delivery Settings</h2></div>'
             '<dl class="facts">'
-            "<dt>Delivery email</dt>"
-            f"<dd>{html.escape(str(person['email'] or 'Not provided'))}</dd>"
             "<dt>Daily source calls</dt>"
             f"<dd>{used_calls} / {budget}</dd>"
             "</dl>"
             '<form method="post" action="/connections/settings" data-async="reload">'
             f'<input type="hidden" name="revision" value="{int(person["revision"])}">'
             '<div class="stack">'
+            '<div class="field"><label for="pref-email">Delivery email</label>'
+            f'<input id="pref-email" type="email" name="email" placeholder="you@example.com" value="{html.escape(current_email, quote=True)}">'
+            '<span class="muted small">Where your enabled scheduled briefs are emailed.</span></div>'
             '<div class="field"><label for="pref-tz">Default timezone</label>'
             + render_timezone_select(str(person["timezone"] or "UTC"))
             + "</div>"
@@ -1020,6 +1057,14 @@ def create_app(
         tz = str(form.get("timezone") or "UTC").strip()
         pause = str(form.get("global_pause_until") or "").strip()
         rev_raw = str(form.get("revision") or "").strip()
+        email_val: str | None = None
+        if "email" in form:
+            candidate = str(form.get("email") or "").strip()
+            if candidate and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", candidate):
+                if _wants_json(request):
+                    return JSONResponse({"error": "Invalid email address"}, status_code=400)
+                return RedirectResponse("/connections/?view=settings", status_code=303)
+            email_val = candidate
         try:
             ZoneInfo(tz)
             expected_rev = int(rev_raw) if rev_raw else None
@@ -1027,6 +1072,7 @@ def create_app(
                 str(person["subject"]),
                 timezone_name=tz,
                 global_pause_until=pause,
+                email=email_val,
                 expected_revision=expected_rev,
             )
         except (ValueError, ZoneInfoNotFoundError, StoreError) as exc:

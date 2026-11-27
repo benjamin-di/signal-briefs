@@ -273,6 +273,7 @@ class Store:
         *,
         timezone_name: str,
         global_pause_until: str,
+        email: str | None = None,
         expected_revision: int | None = None,
     ) -> dict[str, Any]:
         now = _now_iso()
@@ -282,13 +283,14 @@ class Store:
                 raise PermissionDeniedError("unknown person")
             if expected_revision is not None and int(row["revision"]) != expected_revision:
                 raise StoreError("stale revision")
+            new_email = row["email"] if email is None else email.strip()
             conn.execute(
                 """
                 UPDATE people
-                SET timezone = ?, global_pause_until = ?, revision = revision + 1, updated_at = ?
+                SET email = ?, timezone = ?, global_pause_until = ?, revision = revision + 1, updated_at = ?
                 WHERE subject = ?
                 """,
-                (timezone_name, global_pause_until, now, subject),
+                (new_email, timezone_name, global_pause_until, now, subject),
             )
             out = conn.execute("SELECT * FROM people WHERE subject = ?", (subject,)).fetchone()
             assert out is not None

@@ -39,6 +39,7 @@ class NewsclipSettings:
     url: str = ""
     bearer_token: str = ""
     host_header: str = ""
+    user_header: str = "X-Fleet-Subject"
     timeout_seconds: float = 45.0
 
 
@@ -160,6 +161,8 @@ def load_settings(config_path: Path | None = None) -> Settings:
         or _read_secret_file(os.environ.get("SIGNAL_BRIEFS_NEWSCLIP_TOKEN_FILE", "").strip()),
         host_header=os.environ.get("SIGNAL_BRIEFS_NEWSCLIP_HOST_HEADER", "").strip()
         or str(nc_raw.get("host_header", "")),
+        user_header=os.environ.get("SIGNAL_BRIEFS_NEWSCLIP_USER_HEADER", "").strip()
+        or str(nc_raw.get("user_header", "X-Fleet-Subject")),
         timeout_seconds=float(nc_raw.get("timeout_seconds", 45.0)),
     )
 

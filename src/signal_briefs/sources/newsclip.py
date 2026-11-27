@@ -37,7 +37,7 @@ class NewsclipAdapter:
             raise RuntimeError("SIGNAL_BRIEFS_NEWSCLIP_URL is not configured")
         headers: dict[str, str] = {
             "Content-Type": "application/json",
-            "X-Fleet-Subject": owner_sub,
+            self._settings.user_header: owner_sub,
         }
         if self._settings.bearer_token:
             headers["Authorization"] = f"Bearer {self._settings.bearer_token}"
@@ -63,11 +63,10 @@ class NewsclipAdapter:
     ) -> SourceResult:
         payload: dict[str, Any] = {
             "query": query,
-            "limit": max_results,
-            "from_date": window.from_date,
+            "filters": {"from_date": window.from_date},
         }
         if providers:
-            payload["sources"] = providers
+            payload["providers"] = providers
 
         try:
             resp = await client.post("/api/search", json=payload)

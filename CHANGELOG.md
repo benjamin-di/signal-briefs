@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.9.1] - 2026-11-27
+
+### Fixed
+
+- Raise uvicorn HTTP keep-alive timeout to 65 seconds so reverse proxies can reuse idle upstream connections across 60-second windows.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `0.9.0`.
+
 ## [0.9.0] - 2026-11-27
 
 ### Changed

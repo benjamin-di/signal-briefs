@@ -111,7 +111,7 @@ def main(argv: list[str] | None = None) -> int:
         if settings.curated_config and settings.curated_config.is_file():
             store.sync_curated_briefs(load_curated_briefs(settings.curated_config))
         app = create_app(settings, store)
-        uvicorn.run(app, host=args.host, port=args.port)
+        uvicorn.run(app, host=args.host, port=args.port, timeout_keep_alive=65)
         return 0
 
     if args.cmd == "worker":

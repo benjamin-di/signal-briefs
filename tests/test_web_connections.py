@@ -59,7 +59,7 @@ def _make_client(tmp_path: Path):
 
 def test_unauthenticated_and_cross_origin_refused(tmp_path: Path) -> None:
     client, _store, curated = _make_client(tmp_path)
-    assert client.get("/connections/").status_code == 401
+    assert client.get("/").status_code == 401
     assert client.get("/health").status_code == 200
 
     # Cross-origin POST is rejected with 403.
@@ -89,7 +89,16 @@ def test_full_user_flow_and_tenant_isolation(tmp_path: Path) -> None:
     }
 
     # 1. Briefs view renders with strict CSP & no-store.
-    home = client.get("/connections/", headers={"X-Test-Sub": "alice"})
+    home = client.get("/", headers={"X-Test-Sub": "alice"})
+    for legacy, expected in (
+        ("/connections", "/"),
+        ("/connections/", "/"),
+        ("/connections/?view=settings", "/?view=settings"),
+    ):
+        redir = client.get(legacy, follow_redirects=False)
+        assert redir.status_code == 308
+        assert redir.headers["location"] == expected
+        assert redir.headers["cache-control"] == "no-store"
     assert home.status_code == 200
     assert "Curated Gauge" in home.text
     assert home.headers["cache-control"] == "no-store"
@@ -126,10 +135,7 @@ def test_full_user_flow_and_tenant_isolation(tmp_path: Path) -> None:
 
     # 4. Bob cannot view edit page, update, preview, or delete Alice's personal brief.
     assert (
-        client.get(
-            f"/connections/?view=edit&id={brief_id}", headers={"X-Test-Sub": "bob"}
-        ).status_code
-        == 403
+        client.get(f"/?view=edit&id={brief_id}", headers={"X-Test-Sub": "bob"}).status_code == 403
     )
     assert (
         client.post(f"/connections/briefs/{brief_id}/preview", headers=bob_headers).status_code
@@ -226,7 +232,7 @@ def test_suite_switcher_and_endpoint_visibility(
     # Unset SIGNIN_WINDOW_SUITE -> no switcher, no endpoint row.
     monkeypatch.delenv("SIGNIN_WINDOW_SUITE", raising=False)
     client_no_suite, _store_ns, _curated_ns = _make_client(tmp_path / "no_suite")
-    resp_no_suite = client_no_suite.get("/connections/", headers={"X-Test-Sub": "alex"})
+    resp_no_suite = client_no_suite.get("/", headers={"X-Test-Sub": "alex"})
     assert resp_no_suite.status_code == 200
     assert 'class="suite-switch"' not in resp_no_suite.text
     assert 'class="endpoint"' not in resp_no_suite.text
@@ -235,7 +241,7 @@ def test_suite_switcher_and_endpoint_visibility(
     # Malformed SIGNIN_WINDOW_SUITE -> safely ignored, page still renders.
     monkeypatch.setenv("SIGNIN_WINDOW_SUITE", "{not-valid-json")
     client_bad, _store_b, _curated_b = _make_client(tmp_path / "bad_suite")
-    resp_bad = client_bad.get("/connections/", headers={"X-Test-Sub": "alex"})
+    resp_bad = client_bad.get("/", headers={"X-Test-Sub": "alex"})
     assert resp_bad.status_code == 200
     assert 'class="suite-switch"' not in resp_bad.text
     assert 'class="endpoint"' not in resp_bad.text
@@ -245,7 +251,7 @@ def test_suite_switcher_and_endpoint_visibility(
     client, _store, curated = _make_client(tmp_path / "with_suite")
 
     home = client.get(
-        "/connections/",
+        "/",
         headers={
             "X-Test-Sub": "alex",
             "X-Test-Label": "Alex Example",
@@ -264,7 +270,7 @@ def test_suite_switcher_and_endpoint_visibility(
     assert "Alex Example" in home.text
 
     # Signed-out (401) shows NEITHER switcher NOR endpoint.
-    signed_out = client.get("/connections/")
+    signed_out = client.get("/")
     assert signed_out.status_code == 401
     assert 'class="suite-switch"' not in signed_out.text
     assert 'class="endpoint"' not in signed_out.text
@@ -293,7 +299,7 @@ def test_suite_switcher_and_endpoint_visibility(
 
     # Refused (403) shows NEITHER switcher NOR endpoint.
     refused = client.get(
-        f"/connections/?view=edit&id={brief_id}",
+        f"/?view=edit&id={brief_id}",
         headers={"X-Test-Sub": "sam", "X-Test-Groups": "members"},
     )
     assert refused.status_code == 403
@@ -303,7 +309,7 @@ def test_suite_switcher_and_endpoint_visibility(
 
     # Not found (404) shows NEITHER switcher NOR endpoint.
     not_found = client.get(
-        "/connections/?view=edit&id=nonexistent-brief",
+        "/?view=edit&id=nonexistent-brief",
         headers={"X-Test-Sub": "alex", "X-Test-Groups": "members"},
     )
     assert not_found.status_code == 404
@@ -335,7 +341,7 @@ def test_suite_switcher_and_endpoint_visibility(
     assert "style-src 'self'" in home.headers["content-security-policy"]
 
     settings_page = client.get(
-        "/connections/?view=settings",
+        "/?view=settings",
         headers={"X-Test-Sub": "alex", "X-Test-Groups": "members"},
     )
     assert settings_page.status_code == 200
@@ -353,7 +359,7 @@ def test_account_controlled_text_is_escaped(
     xss_email = "xss+<img src=x onerror=alert(1)>@example.com"
 
     home = client.get(
-        "/connections/",
+        "/",
         headers={
             "X-Test-Sub": "xssuser",
             "X-Test-Label": xss_label,
@@ -388,7 +394,7 @@ def test_account_controlled_text_is_escaped(
     )
     assert created.status_code == 200
     after = client.get(
-        "/connections/",
+        "/",
         headers={"X-Test-Sub": "xssuser", "X-Test-Label": xss_label, "X-Test-Email": xss_email},
     )
     assert after.status_code == 200
@@ -413,9 +419,7 @@ def test_web_editor_preserves_shows_providers_and_extra_sources(tmp_path: Path) 
         ),
     )
 
-    edit_page = client.get(
-        f"/connections/?view=edit&id={created.id}", headers={"X-Test-Sub": "alice"}
-    )
+    edit_page = client.get(f"/?view=edit&id={created.id}", headers={"X-Test-Sub": "alice"})
     assert edit_page.status_code == 200
     assert "Acquired" in edit_page.text
     assert "additional source(s)" in edit_page.text
@@ -468,7 +472,7 @@ def test_settings_oidc_email_claim_and_history_shows_previews(tmp_path: Path) ->
     client, store, curated = _make_client(tmp_path)
     # Email from OIDC identity claims is persisted automatically without manual entry.
     resp = client.get(
-        "/connections/?view=settings",
+        "/?view=settings",
         headers={"X-Test-Sub": "pocketuser", "X-Test-Email": "pocket@example.com"},
     )
     assert resp.status_code == 200
@@ -480,7 +484,7 @@ def test_settings_oidc_email_claim_and_history_shows_previews(tmp_path: Path) ->
     store.finish_run(
         run_id, state="completed", subject="Preview Subject", rendered_html="<p>hi</p>", n_new=3
     )
-    hist = client.get("/connections/?view=history", headers={"X-Test-Sub": "pocketuser"})
+    hist = client.get("/?view=history", headers={"X-Test-Sub": "pocketuser"})
     assert hist.status_code == 200
     assert "Recent Live Previews" in hist.text
     assert f"/connections/runs/{run_id}" in hist.text

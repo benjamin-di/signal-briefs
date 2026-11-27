@@ -142,6 +142,7 @@ def create_app(
                 required_group=settings.oidc.required_group,
                 claim_names=("email",),
             ),
+            home="/",
         )
         # Ensure OIDC requests the `email` scope so Pocket ID includes `email` in id_token claims.
         auth.client.client_kwargs["scope"] = "openid profile email groups"
@@ -254,8 +255,8 @@ def create_app(
             f'<div class="card-head"><h2>Delivery overview</h2>{hero_badge}</div>'
             f"{hero_copy}"
             '<div class="actions">'
-            '<a class="button" href="/connections/?view=new">+ New brief</a>'
-            '<a class="button secondary" href="/connections/?view=settings">Delivery settings</a>'
+            '<a class="button" href="/?view=new">+ New brief</a>'
+            '<a class="button secondary" href="/?view=settings">Delivery settings</a>'
             "</div></article>"
         )
 
@@ -305,7 +306,7 @@ def create_app(
                 )
 
             edit_link = (
-                f'<a class="button secondary btn-sm" href="/connections/?view=edit&id={html.escape(b.id, quote=True)}">Edit brief</a>'
+                f'<a class="button secondary btn-sm" href="/?view=edit&id={html.escape(b.id, quote=True)}">Edit brief</a>'
                 if b.visibility == Visibility.PERSONAL
                 else ""
             )
@@ -365,7 +366,7 @@ def create_app(
         personal_section = (
             '<section class="section">'
             '<div class="section-head"><h2>Your Personal Briefs</h2>'
-            '<a class="button secondary btn-sm" href="/connections/?view=new">+ New brief</a></div>'
+            '<a class="button secondary btn-sm" href="/?view=new">+ New brief</a></div>'
             + (
                 f'<div class="cards-grid">{"".join(personal_cards)}</div>'
                 if personal_cards
@@ -532,7 +533,7 @@ def create_app(
             '<div class="form-error" role="alert"></div>'
             '<div class="actions">'
             f'<button type="submit" class="button">{"Save changes" if is_edit else "Create brief"}</button>'
-            '<a class="button secondary" href="/connections/?view=briefs">Cancel</a>'
+            '<a class="button secondary" href="/?view=briefs">Cancel</a>'
             "</div></div></form>" + delete_block + "</article>"
         )
         return builder_panel + health_html + form_html
@@ -641,8 +642,9 @@ def create_app(
 
     # ---------- HTTP handlers ---------------------------------------------
 
-    async def index(request: Request) -> Response:
-        return RedirectResponse("/connections/", status_code=303)
+    async def legacy_connections_redirect(request: Request) -> Response:
+        target = f"/?{request.url.query}" if request.url.query else "/"
+        return RedirectResponse(target, status_code=308, headers={"Cache-Control": "no-store"})
 
     async def connections_home(request: Request) -> Response:
         res = _require_auth(request)
@@ -684,7 +686,7 @@ def create_app(
                         "Not found",
                         '<article class="panel"><div class="callout warn">'
                         "<p>Brief not found.</p></div>"
-                        '<div class="actions"><a class="button secondary" href="/connections/?view=briefs">Back to briefs</a></div>'
+                        '<div class="actions"><a class="button secondary" href="/?view=briefs">Back to briefs</a></div>'
                         "</article>",
                         show_nav=False,
                     ),
@@ -757,10 +759,10 @@ def create_app(
         except (ValueError, StoreError) as exc:
             if _wants_json(request):
                 return JSONResponse({"error": str(exc)}, status_code=400)
-            return RedirectResponse("/connections/?view=briefs", status_code=303)
+            return RedirectResponse("/?view=briefs", status_code=303)
         if _wants_json(request):
             return JSONResponse({"ok": True, "message": "Subscription saved"})
-        return RedirectResponse("/connections/?view=briefs", status_code=303)
+        return RedirectResponse("/?view=briefs", status_code=303)
 
     def _parse_brief_form(
         form: Any,
@@ -873,7 +875,7 @@ def create_app(
                 hub_page(
                     "Validation error",
                     f'<article class="panel"><div class="callout bad"><p>{html.escape(str(exc))}</p></div>'
-                    '<div class="actions"><a class="button secondary" href="/connections/?view=new">Back to editor</a></div>'
+                    '<div class="actions"><a class="button secondary" href="/?view=new">Back to editor</a></div>'
                     "</article>",
                     show_nav=False,
                 ),
@@ -881,7 +883,7 @@ def create_app(
             )
         if _wants_json(request):
             return JSONResponse({"ok": True, "id": created.id})
-        return RedirectResponse("/connections/?view=briefs", status_code=303)
+        return RedirectResponse("/?view=briefs", status_code=303)
 
     async def update_brief(request: Request) -> Response:
         if err := _check_post(request):
@@ -916,7 +918,7 @@ def create_app(
             return JSONResponse({"error": str(exc)}, status_code=status)
         if _wants_json(request):
             return JSONResponse({"ok": True})
-        return RedirectResponse("/connections/?view=briefs", status_code=303)
+        return RedirectResponse("/?view=briefs", status_code=303)
 
     async def delete_brief(request: Request) -> Response:
         if err := _check_post(request):
@@ -932,7 +934,7 @@ def create_app(
             return JSONResponse({"error": str(exc)}, status_code=403)
         if _wants_json(request):
             return JSONResponse({"ok": True})
-        return RedirectResponse("/connections/?view=briefs", status_code=303)
+        return RedirectResponse("/?view=briefs", status_code=303)
 
     async def enqueue_preview(request: Request) -> Response:
         if err := _check_post(request):
@@ -988,7 +990,7 @@ def create_app(
                     '<article class="panel">'
                     f'<div class="card-head"><h2>Run status</h2>{badge(str(run["state"]), "info")}</div>'
                     f'<p class="muted">Run <code>{html.escape(run_id)}</code> is <b>{html.escape(run["state"])}</b>.</p>'
-                    '<div class="actions"><a class="button secondary" href="/connections/?view=history">← Back to History</a></div>'
+                    '<div class="actions"><a class="button secondary" href="/?view=history">← Back to History</a></div>'
                     "</article>",
                     active_view="history",
                     account_label=account_label,
@@ -1002,7 +1004,7 @@ def create_app(
         body = (
             f'<p class="muted small">{html.escape(str(run["subject"]))}</p>'
             f'<iframe class="brief-frame" sandbox="" src="{content_url}" title="Rendered brief"></iframe>'
-            '<div class="actions"><a class="button secondary" href="/connections/?view=history">← Back to History</a></div>'
+            '<div class="actions"><a class="button secondary" href="/?view=history">← Back to History</a></div>'
         )
         return _hub_html(
             hub_page(
@@ -1101,7 +1103,7 @@ def create_app(
             if candidate and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", candidate):
                 if _wants_json(request):
                     return JSONResponse({"error": "Invalid email address"}, status_code=400)
-                return RedirectResponse("/connections/?view=settings", status_code=303)
+                return RedirectResponse("/?view=settings", status_code=303)
             email_val = candidate
         try:
             ZoneInfo(tz)
@@ -1116,12 +1118,12 @@ def create_app(
         except (ValueError, ZoneInfoNotFoundError, StoreError) as exc:
             if _wants_json(request):
                 return JSONResponse({"error": str(exc)}, status_code=400)
-            return RedirectResponse("/connections/?view=settings", status_code=303)
+            return RedirectResponse("/?view=settings", status_code=303)
         if _wants_json(request):
             return JSONResponse(
                 {"ok": True, "revision": updated["revision"], "message": "Settings saved"}
             )
-        return RedirectResponse("/connections/?view=settings", status_code=303)
+        return RedirectResponse("/?view=settings", status_code=303)
 
     async def serve_asset(request: Request) -> Response:
         name = request.path_params["name"]
@@ -1139,9 +1141,10 @@ def create_app(
         return JSONResponse({"status": "ok", "build": BUILD.as_dict()})
 
     routes: list[Any] = [
-        Route("/", index, methods=["GET"]),
+        Route("/", connections_home, methods=["GET"]),
         Route("/health", health, methods=["GET"]),
-        Route("/connections/", connections_home, methods=["GET"]),
+        Route("/connections", legacy_connections_redirect, methods=["GET"]),
+        Route("/connections/", legacy_connections_redirect, methods=["GET"]),
         Route("/connections/assets/{name}", serve_asset, methods=["GET"]),
         Route("/connections/subscription", save_subscription, methods=["POST"]),
         Route("/connections/briefs", create_brief, methods=["POST"]),

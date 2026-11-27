@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.9.0] - 2026-11-27
+
+### Changed
+- Serve the Signal Briefs web home at canonical root `/` using `signin-window 0.15.0`, and permanently redirect legacy `GET /connections` and `GET /connections/` (`308`, `Cache-Control: no-store`, preserving query parameters) to `/` while keeping OIDC, preview/run, and POST action routes under `/connections/*`.
+
+### Upgrade
+- Action required: None.
+- Rollback: Compatible with `0.8.1` with no schema changes.
+
 ## [0.8.1] - 2026-11-27
 
 ### Fixed

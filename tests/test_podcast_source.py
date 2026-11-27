@@ -106,3 +106,55 @@ async def test_podcast_adapter_supports_shows_and_topic_queries() -> None:
     assert res[0].error == "no_results"
     assert captured[0]["shows"] == ["Odd Lots", "Latent Space"]
     assert captured[0]["query"] == "agents inference"
+
+
+@pytest.mark.asyncio
+async def test_filter_sources_strips_seen_items_from_summary() -> None:
+    """Dropped/seen episodes must be removed from summary so synthesis never cites disallowed URLs."""
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "available": True,
+                "count": 2,
+                "episodes": [
+                    {
+                        "guid": "ep-old",
+                        "show": "Old Show",
+                        "title": "Already Seen Episode",
+                        "published_at": "2026-11-26T01:00:00+00:00",
+                        "duration_seconds": 1800,
+                        "url": "https://cdn.example/old.mp3",
+                        "summary": "Old narrative that was already emailed.",
+                    },
+                    {
+                        "guid": "ep-new",
+                        "show": "New Show",
+                        "title": "Fresh Episode",
+                        "published_at": "2026-11-27T01:00:00+00:00",
+                        "duration_seconds": 2400,
+                        "url": "https://cdn.example/new.mp3",
+                        "summary": "Fresh data points from today.",
+                    },
+                ],
+            },
+        )
+
+    adapter = PodcastAdapter(
+        PodcastSettings(url="http://podcast-digest-mcp:8000", bearer_token="tok"),
+        transport=httpx.MockTransport(handler),
+    )
+    res = await adapter.fetch(
+        SourceSpec(kind="podcast"), DateWindow(from_date="2026-11-20", to_date="2026-11-27")
+    )
+    old_key = res[0].items[0].item_key
+    filtered = filter_sources(res, {old_key})
+    assert filtered.n_new == 1
+    assert filtered.n_dropped == 1
+    assert filtered.allowed_urls == {"https://cdn.example/new.mp3"}
+    # The summary passed to the LLM must contain ONLY the kept episode, never the dropped one.
+    assert "Fresh Episode" in filtered.results[0].summary
+    assert "Already Seen Episode" not in filtered.results[0].summary
+    assert "https://cdn.example/old.mp3" not in filtered.results[0].summary

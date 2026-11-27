@@ -101,10 +101,19 @@ def filter_sources(
             if item.url:
                 allowed_urls.add(item.url)
 
+        if not kept_items:
+            filtered_summary = ""
+        elif any(it.content for it in res.items):
+            # Rebuild summary from kept items only so dropped/seen items never leak into
+            # the synthesis prompt and trigger dropped-citation failures.
+            filtered_summary = "\n\n".join(it.content for it in kept_items if it.content)
+        else:
+            filtered_summary = res.summary
+
         filtered.append(
             SourceResult(
                 key=res.key,
-                summary=res.summary if kept_items else "",
+                summary=filtered_summary,
                 items=kept_items,
                 error=res.error,
             )

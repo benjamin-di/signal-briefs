@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.8.1] - 2026-11-27
+
+### Fixed
+- `filter_sources()` now rebuilds `SourceResult.summary` exclusively from kept `SourceItem.content` entries (populated by `PodcastAdapter` and `NewsclipAdapter`), preventing already-seen episodes/articles from leaking into the synthesis prompt and being dropped by `verify_citations()`.
+
+### Upgrade
+- Action required: None
+- Rollback: Compatible with `0.8.0` with no schema changes.
+
 ## [0.8.0] - 2026-11-27
 
 ### Added

@@ -125,6 +125,7 @@ class PodcastAdapter:
             dur_tag = f" ({dur})" if dur else ""
             pub_tag = f" · {pub}" if pub else ""
             label = f"{show} · {title}{dur_tag}"
+            block = f"[{idx}] {label}{pub_tag}\nURL: {url}\n{summary}"
             items.append(
                 SourceItem(
                     url=url,
@@ -133,9 +134,10 @@ class PodcastAdapter:
                     index=idx,
                     source_kind=self.kind,
                     item_key=_podcast_item_key(guid, url),
+                    content=block,
                 )
             )
-            blocks.append(f"[{idx}] {label}{pub_tag}\nURL: {url}\n{summary}")
+            blocks.append(block)
 
         if not items:
             return SourceResult(key=key, summary="", items=[], error="no_results")

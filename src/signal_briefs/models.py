@@ -264,6 +264,7 @@ class SourceItem(BaseModel):
     title: str | None = None
     index: int | None = None
     source_kind: str = ""
+    content: str = ""
 
     @model_validator(mode="after")
     def _derive_item_key(self) -> "SourceItem":

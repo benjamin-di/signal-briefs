@@ -97,6 +97,8 @@ class NewsclipAdapter:
             source = str(hit.get("source") or hit.get("provider") or "newsclip").strip()
             snippet = str(hit.get("snippet") or hit.get("summary") or "").strip()[:320]
             published = str(hit.get("published_at") or "").strip()[:10]
+            meta = f" ({published})" if published else ""
+            line = f"[{idx}] [{source}]{meta} {title} — {snippet}".strip(" —")
             items.append(
                 SourceItem(
                     url=url,
@@ -104,10 +106,10 @@ class NewsclipAdapter:
                     title=title or None,
                     index=idx,
                     source_kind=self.kind,
+                    content=line,
                 )
             )
-            meta = f" ({published})" if published else ""
-            lines.append(f"[{idx}] [{source}]{meta} {title} — {snippet}".strip(" —"))
+            lines.append(line)
 
         if not items:
             return SourceResult(key=key, summary="", items=[], error="no_results")

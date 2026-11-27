@@ -630,6 +630,21 @@ class Store:
 
     # ---------- Dedup (seen_items) & Source Health ------------------------
 
+    def has_any_seen_or_scheduled_runs(self, brief_id: str) -> bool:
+        """Return True once a brief has any seen_items watermark or scheduled run."""
+        with self.connect() as conn:
+            seen = conn.execute(
+                "SELECT 1 FROM seen_items WHERE brief_id = ? LIMIT 1",
+                (brief_id,),
+            ).fetchone()
+            if seen is not None:
+                return True
+            run = conn.execute(
+                "SELECT 1 FROM runs WHERE brief_id = ? AND trigger = 'scheduled' LIMIT 1",
+                (brief_id,),
+            ).fetchone()
+            return run is not None
+
     def load_seen_keys(self, brief_id: str, lookback_days: int) -> set[str]:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=lookback_days)).isoformat()
         with self.connect() as conn:

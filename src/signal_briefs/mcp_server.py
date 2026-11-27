@@ -159,6 +159,7 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                     "title": b.title,
                     "visibility": b.visibility.value,
                     "archetype": b.archetype.value,
+                    "schedule_mode": b.schedule.mode,
                     "source_kind": b.primary_source.kind,
                     "source_kinds": b.source_kinds(),
                     "source_count": b.estimated_calls(),
@@ -415,6 +416,13 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         ] = "UTC",
         fire_hours: Annotated[list[int] | None, Field(description="1-2 local hours (0-23)")] = None,
         day_pattern: Annotated[Literal["daily", "weekdays", "market_week"], Field()] = "daily",
+        delivery_mode: Annotated[
+            Literal["slots", "immediate"],
+            Field(description="'slots' for scheduled digest, 'immediate' for per-episode podcast passthrough"),
+        ] = "slots",
+        attach_transcript: Annotated[
+            bool, Field(description="Attach cleaned transcript for immediate podcast briefs")
+        ] = True,
     ) -> dict[str, Any]:
         sub = _caller()
         try:
@@ -466,6 +474,8 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                 editorial=editorial,
                 schedule=ScheduleConfig(
                     timezone=timezone_name,
+                    mode=delivery_mode,
+                    attach_transcript=attach_transcript,
                     slots=slots,
                     day_pattern=DayPattern(day_pattern),
                 ),
@@ -503,6 +513,8 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         timezone_name: Annotated[str | None, Field()] = None,
         fire_hours: Annotated[list[int] | None, Field()] = None,
         day_pattern: Annotated[Literal["daily", "weekdays", "market_week"] | None, Field()] = None,
+        delivery_mode: Annotated[Literal["slots", "immediate"] | None, Field()] = None,
+        attach_transcript: Annotated[bool | None, Field()] = None,
         enabled: Annotated[bool | None, Field()] = None,
     ) -> dict[str, Any]:
         sub = _caller()
@@ -542,7 +554,13 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                 }
             )
             new_schedule = existing.schedule
-            if timezone_name is not None or fire_hours is not None or day_pattern is not None:
+            if (
+                timezone_name is not None
+                or fire_hours is not None
+                or day_pattern is not None
+                or delivery_mode is not None
+                or attach_transcript is not None
+            ):
                 tz = timezone_name if timezone_name is not None else existing.schedule.timezone
                 try:
                     ZoneInfo(tz)
@@ -564,6 +582,13 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                     slots = existing.schedule.slots
                 new_schedule = ScheduleConfig(
                     timezone=tz,
+                    mode=delivery_mode if delivery_mode is not None else existing.schedule.mode,
+                    poll_interval_minutes=existing.schedule.poll_interval_minutes,
+                    attach_transcript=(
+                        attach_transcript
+                        if attach_transcript is not None
+                        else existing.schedule.attach_transcript
+                    ),
                     slots=slots,
                     day_pattern=DayPattern(day_pattern)
                     if day_pattern is not None

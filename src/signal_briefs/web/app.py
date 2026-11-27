@@ -273,10 +273,17 @@ def create_app(
             else:
                 pill = badge("Active", "ok")
 
-            slots_str = ", ".join(
-                f"{s.label} {format_slot_local(s, b.schedule.timezone, tz)}"
-                for s in b.schedule.slots
-            )
+            is_immediate = b.schedule.mode == "immediate"
+            if is_immediate:
+                schedule_line = (
+                    f"Schedule: As episodes finish (every {b.schedule.poll_interval_minutes} min)"
+                )
+            else:
+                slots_str = ", ".join(
+                    f"{s.label} {format_slot_local(s, b.schedule.timezone, tz)}"
+                    for s in b.schedule.slots
+                )
+                schedule_line = f"Schedule ({tz}): {slots_str}"
             last_meta = "No runs yet"
             if latest:
                 if latest.get("gauge_state"):
@@ -284,11 +291,13 @@ def create_app(
                         f"Last: {latest['gauge_state'].upper()} ({latest['gauge_direction']}) · "
                         f"{latest['n_new']} new"
                     )
+                elif is_immediate and latest.get("subject"):
+                    last_meta = f"Last: {latest['subject']}"
                 else:
                     last_meta = f"Last: {latest['n_new']} new items ({latest['state']})"
 
             slot_radios = ""
-            if len(b.schedule.slots) >= 2:
+            if not is_immediate and len(b.schedule.slots) >= 2:
                 opts = [
                     ("all", f"All slots ({slots_str})"),
                     ("slot_a", f"{b.schedule.slots[0].label} only"),
@@ -315,15 +324,30 @@ def create_app(
                 if raw_email
                 else "Subscribe — enable this brief"
             )
+            skip_quiet_control = (
+                '<input type="hidden" name="skip_quiet" value="on">'
+                if is_immediate
+                else (
+                    '<label class="check"><input type="checkbox" name="skip_quiet"'
+                    + (" checked" if item["skip_quiet"] else "")
+                    + "> Only email when there are new items "
+                    + '<span class="muted small">(skip empty emails on quiet windows)</span></label>'
+                )
+            )
+            mode_tag = (
+                '<span class="meta-tag">per-episode</span>'
+                if is_immediate
+                else f'<span class="meta-tag">{html.escape(b.archetype.value)}</span>'
+            )
             card = (
                 '<article class="panel">'
                 f'<div class="card-head"><div><h2>{html.escape(b.title)}</h2>'
                 '<div class="meta-tags">'
-                f'<span class="meta-tag">{html.escape(b.archetype.value)}</span>'
+                f"{mode_tag}"
                 f'<span class="meta-tag">{html.escape(" + ".join(b.source_kinds()))}</span>'
                 f"</div></div>{pill}</div>"
                 f'<p class="muted small">{html.escape(b.description or b.editorial.focus)}</p>'
-                f'<p class="muted small">Schedule ({html.escape(tz)}): {html.escape(slots_str)} · {html.escape(last_meta)}</p>'
+                f'<p class="muted small">{html.escape(schedule_line)} · {html.escape(last_meta)}</p>'
                 '<form method="post" action="/connections/subscription" data-async="reload">'
                 f'<input type="hidden" name="brief_id" value="{html.escape(b.id, quote=True)}">'
                 '<div class="stack">'
@@ -334,10 +358,7 @@ def create_app(
                 + '<label class="check"><input type="checkbox" name="weekdays_only"'
                 + (" checked" if item["weekdays_only"] else "")
                 + "> Weekdays only (Mon–Fri)</label>"
-                + '<label class="check"><input type="checkbox" name="skip_quiet"'
-                + (" checked" if item["skip_quiet"] else "")
-                + "> Only email when there are new items "
-                + '<span class="muted small">(skip empty emails on quiet windows)</span></label>'
+                + skip_quiet_control
                 + '<div class="field"><label>Pause until (optional)</label>'
                 + f'<input type="date" name="pause_until" value="{html.escape(item["pause_until"], quote=True)}"></div>'
                 + '<div class="form-error" role="alert"></div>'
@@ -497,6 +518,17 @@ def create_app(
                 ("market_week", "Market week (Sun PM – Fri PM)"),
             ]
         )
+        delivery_mode_val = brief.schedule.mode if brief else "slots"
+        attach_transcript_val = brief.schedule.attach_transcript if brief else True
+        delivery_mode_opts = "".join(
+            f'<option value="{v}"'
+            + (" selected" if delivery_mode_val == v else "")
+            + f">{lbl}</option>"
+            for v, lbl in [
+                ("slots", "Scheduled digest (AM/PM slots)"),
+                ("immediate", "Per-episode as ready (Podcast Digest only)"),
+            ]
+        )
 
         form_html = (
             f'<article class="panel"><form id="brief-editor-form" method="post" action="{action}">'
@@ -529,7 +561,13 @@ def create_app(
             f'<div class="field"><label for="b-h1">Primary fire hour</label>{render_hour_select(slot_a_hour, field_id="b-h1", name="slot_a_hour")}</div>'
             f'<div class="field"><label for="b-h2">Second fire hour (optional)</label>{render_hour_select(slot_b_hour, field_id="b-h2", name="slot_b_hour", allow_empty=True)}</div>'
             "</div>"
+            '<div class="row-2">'
+            f'<div class="field"><label for="b-dmode">Delivery mode</label><select id="b-dmode" name="delivery_mode">{delivery_mode_opts}</select></div>'
             f'<div class="field"><label for="b-days">Day pattern</label><select id="b-days" name="day_pattern">{day_opts}</select></div>'
+            "</div>"
+            '<label class="check"><input type="checkbox" name="attach_transcript"'
+            + (" checked" if attach_transcript_val else "")
+            + "> Attach cleaned transcript (for per-episode podcast briefs)</label>"
             '<div class="form-error" role="alert"></div>'
             '<div class="actions">'
             f'<button type="submit" class="button">{"Save changes" if is_edit else "Create brief"}</button>'
@@ -833,8 +871,14 @@ def create_app(
                 slots.append(
                     ScheduleSlot(key="slot_b", hour=h2, minute=0, label="PM" if h2 >= 12 else "AM")
                 )
+        delivery_mode = str(form.get("delivery_mode") or "slots").strip()
+        if delivery_mode not in {"slots", "immediate"}:
+            raise ValueError(f"invalid delivery_mode: {delivery_mode}")
+        attach_transcript = form.get("attach_transcript") is not None
         schedule = ScheduleConfig(
             timezone=sched_tz,
+            mode=delivery_mode,  # type: ignore[arg-type]
+            attach_transcript=attach_transcript,
             slots=slots,
             day_pattern=DayPattern(str(form.get("day_pattern") or "daily")),
         )
@@ -844,7 +888,7 @@ def create_app(
             description=desc,
             owner_sub=owner_sub,
             visibility=Visibility.PERSONAL,
-            archetype=archetype,
+            archetype=Archetype.TOPIC if delivery_mode == "immediate" else archetype,
             sources=all_sources,
             editorial=editorial,
             schedule=schedule,

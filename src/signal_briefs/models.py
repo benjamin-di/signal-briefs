@@ -164,6 +164,14 @@ class EditorialConfig(BaseModel):
     )
 
 
+class MailAttachment(BaseModel):
+    """Base64-encoded file attachment for outbound brief emails."""
+
+    filename: str = Field(..., min_length=1, max_length=255)
+    content_type: str = Field(default="application/octet-stream", min_length=1, max_length=120)
+    content_base64: str = Field(..., min_length=1)
+
+
 class ScheduleSlot(BaseModel):
     key: str = Field(..., min_length=1, max_length=24)
     hour: int = Field(..., ge=0, le=23)
@@ -173,6 +181,9 @@ class ScheduleSlot(BaseModel):
 
 class ScheduleConfig(BaseModel):
     timezone: str = "UTC"
+    mode: Literal["slots", "immediate"] = "slots"
+    poll_interval_minutes: int = Field(default=5, ge=1, le=60)
+    attach_transcript: bool = True
     slots: list[ScheduleSlot] = Field(
         default_factory=lambda: [ScheduleSlot(key="slot_b", hour=19, minute=0, label="PM")]
     )
@@ -222,6 +233,10 @@ class BriefDefinition(BaseModel):
             s.kind == "newsclip" for s in self.sources
         ):
             raise ValueError("newsclip briefs must be personal (owner-scoped paywall sessions)")
+        if self.schedule.mode == "immediate" and (
+            len(self.sources) != 1 or self.sources[0].kind != "podcast"
+        ):
+            raise ValueError("immediate delivery mode requires a single podcast source")
         return self
 
     @property

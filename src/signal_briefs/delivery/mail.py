@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hashlib
 import json
+import logging
 import re
 import smtplib
 import ssl
@@ -15,8 +18,39 @@ from typing import Any, Protocol
 import httpx
 
 from ..config import MailSettings
+from ..models import MailAttachment
 
+logger = logging.getLogger("signal_briefs.delivery.mail")
 _WIRE_DELIVERY_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+# Stay safely below Microsoft Graph's ~3 MB inline attachment limit.
+MAX_ATTACHMENTS_BYTES = 2_500_000
+
+
+def _filter_safe_attachments(
+    attachments: list[MailAttachment] | None,
+) -> list[tuple[MailAttachment, bytes]]:
+    """Decode and cap total attachment bytes; drop invalid or oversized files instead of failing send."""
+    if not attachments:
+        return []
+    kept: list[tuple[MailAttachment, bytes]] = []
+    total = 0
+    for att in attachments:
+        try:
+            raw = base64.b64decode(att.content_base64, validate=True)
+        except (binascii.Error, ValueError):
+            logger.warning("mail.attachment_invalid_base64 filename=%s", att.filename)
+            continue
+        if total + len(raw) > MAX_ATTACHMENTS_BYTES:
+            logger.warning(
+                "mail.attachment_oversized filename=%s bytes=%d limit=%d",
+                att.filename,
+                len(raw),
+                MAX_ATTACHMENTS_BYTES,
+            )
+            continue
+        total += len(raw)
+        kept.append((att, raw))
+    return kept
 
 
 class SendOutcomeUnknown(RuntimeError):
@@ -31,6 +65,7 @@ class DeliverySink(Protocol):
         subject: str,
         html_body: str,
         delivery_key: str,
+        attachments: list[MailAttachment] | None = None,
     ) -> str | None: ...
 
 
@@ -38,7 +73,7 @@ class NoopSink:
     """In-memory / dry-run sink that records nothing externally."""
 
     def __init__(self) -> None:
-        self.sent: list[dict[str, str]] = []
+        self.sent: list[dict[str, Any]] = []
 
     async def send(
         self,
@@ -47,8 +82,10 @@ class NoopSink:
         subject: str,
         html_body: str,
         delivery_key: str,
+        attachments: list[MailAttachment] | None = None,
     ) -> str | None:
         msg_id = f"noop-{uuid.uuid4().hex[:10]}"
+        safe = _filter_safe_attachments(attachments)
         self.sent.append(
             {
                 "to": to,
@@ -56,6 +93,7 @@ class NoopSink:
                 "html_body": html_body,
                 "delivery_key": delivery_key,
                 "mail_id": msg_id,
+                "attachments": [att.filename for att, _ in safe],
             }
         )
         return msg_id
@@ -67,7 +105,15 @@ class SMTPSink:
     def __init__(self, settings: MailSettings) -> None:
         self._settings = settings
 
-    def _send_sync(self, *, to: str, subject: str, html_body: str, delivery_key: str) -> str:
+    def _send_sync(
+        self,
+        *,
+        to: str,
+        subject: str,
+        html_body: str,
+        delivery_key: str,
+        attachments: list[MailAttachment] | None = None,
+    ) -> str:
         msg = EmailMessage()
         msg["From"] = self._settings.from_address
         msg["To"] = to
@@ -75,6 +121,14 @@ class SMTPSink:
         msg["X-Signal-Briefs-Delivery-Key"] = delivery_key
         msg.set_content("This email requires an HTML-capable mail client.")
         msg.add_alternative(html_body, subtype="html")
+        for att, raw in _filter_safe_attachments(attachments):
+            maintype, _, subtype = att.content_type.split(";", 1)[0].strip().partition("/")
+            msg.add_attachment(
+                raw,
+                maintype=maintype or "application",
+                subtype=subtype or "octet-stream",
+                filename=att.filename,
+            )
         msg_id = f"<{delivery_key}@signal-briefs>"
         msg["Message-ID"] = msg_id
         with smtplib.SMTP(self._settings.smtp_host, self._settings.smtp_port, timeout=30) as srv:
@@ -95,6 +149,7 @@ class SMTPSink:
         subject: str,
         html_body: str,
         delivery_key: str,
+        attachments: list[MailAttachment] | None = None,
     ) -> str | None:
         return await asyncio.to_thread(
             self._send_sync,
@@ -102,6 +157,7 @@ class SMTPSink:
             subject=subject,
             html_body=html_body,
             delivery_key=delivery_key,
+            attachments=attachments,
         )
 
 
@@ -151,6 +207,7 @@ class MCPMailSink:
         subject: str,
         html_body: str,
         delivery_key: str,
+        attachments: list[MailAttachment] | None = None,
     ) -> str | None:
         wire_key = self._wire_delivery_key(delivery_key)
         headers = {
@@ -159,19 +216,30 @@ class MCPMailSink:
         }
         if self._settings.mcp_bearer_token:
             headers["Authorization"] = f"Bearer {self._settings.mcp_bearer_token}"
+        arguments: dict[str, Any] = {
+            "to": [to],
+            "subject": subject,
+            "body": html_body,
+            "content_type": "HTML",
+            "delivery_key": wire_key,
+        }
+        safe_atts = _filter_safe_attachments(attachments)
+        if safe_atts:
+            arguments["attachments"] = [
+                {
+                    "filename": att.filename,
+                    "content_type": att.content_type,
+                    "content_base64": att.content_base64,
+                }
+                for att, _ in safe_atts
+            ]
         payload = {
             "jsonrpc": "2.0",
             "id": wire_key,
             "method": "tools/call",
             "params": {
                 "name": "mail_send",
-                "arguments": {
-                    "to": [to],
-                    "subject": subject,
-                    "body": html_body,
-                    "content_type": "HTML",
-                    "delivery_key": wire_key,
-                },
+                "arguments": arguments,
             },
         }
         try:

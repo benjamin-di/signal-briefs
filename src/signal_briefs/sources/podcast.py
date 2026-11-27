@@ -10,7 +10,7 @@ from typing import Any
 import httpx
 
 from ..config import PodcastSettings
-from ..models import DateWindow, SourceItem, SourceResult, SourceSpec, is_safe_http_url
+from ..models import DateWindow, MailAttachment, SourceItem, SourceResult, SourceSpec, is_safe_http_url
 
 logger = logging.getLogger("signal_briefs.sources.podcast")
 
@@ -172,3 +172,114 @@ class PodcastAdapter:
                 for q in spec.queries
             ]
             return list(await asyncio.gather(*coros))
+
+    async def fetch_delivered_episodes(
+        self,
+        spec: SourceSpec,
+        window: DateWindow,
+        *,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        """Lightweight poll for delivered episodes (metadata only, no summary text)."""
+        payload: dict[str, Any] = {
+            "from_date": window.from_date,
+            "to_date": window.to_date,
+            "limit": limit,
+            "delivered_only": True,
+            "include_summary": False,
+        }
+        if spec.shows:
+            payload["shows"] = spec.shows
+        if spec.queries:
+            payload["query"] = spec.queries[0].query
+
+        async with self._client() as client:
+            resp = await client.post("/api/episodes/recent", json=payload)
+            resp.raise_for_status()
+            body = resp.json()
+
+        if not isinstance(body, dict) or body.get("ok") is not True:
+            err = body.get("error") or body.get("reason") if isinstance(body, dict) else "invalid"
+            raise RuntimeError(f"podcast_error:{err}")
+
+        raw_eps = body.get("episodes")
+        if not isinstance(raw_eps, list):
+            return []
+
+        out: list[dict[str, Any]] = []
+        for ep in raw_eps[:limit]:
+            if not isinstance(ep, dict):
+                continue
+            feed_url = str(ep.get("feed_url") or "").strip()
+            guid = str(ep.get("guid") or "").strip()
+            if not feed_url or not guid:
+                continue
+            url = str(ep.get("url") or "").strip()
+            out.append(
+                {
+                    "item_key": _podcast_item_key(guid, url),
+                    "feed_url": feed_url,
+                    "guid": guid,
+                    "show": str(ep.get("show") or "Podcast").strip()[:120],
+                    "title": str(ep.get("title") or "Untitled episode").strip()[:240],
+                    "url": url if is_safe_http_url(url) else "",
+                    "published_at": str(ep.get("published_at") or ""),
+                    "emailed_at": str(ep.get("emailed_at") or ""),
+                    "duration_seconds": ep.get("duration_seconds"),
+                }
+            )
+        return out
+
+    async def fetch_episode_envelope(
+        self,
+        *,
+        feed_url: str,
+        guid: str,
+        include_attachments: bool = True,
+    ) -> dict[str, Any] | None:
+        """Fetch one episode's rendered classic email envelope from podcast-digest-mcp."""
+        payload = {
+            "feed_url": feed_url,
+            "guid": guid,
+            "include_attachments": include_attachments,
+        }
+        async with self._client() as client:
+            resp = await client.post("/api/episodes/envelope", json=payload)
+            if resp.status_code == 404:
+                return None
+            resp.raise_for_status()
+            body = resp.json()
+
+        if not isinstance(body, dict) or body.get("ok") is not True:
+            if isinstance(body, dict) and body.get("found") is False:
+                return None
+            err = body.get("error") or body.get("reason") if isinstance(body, dict) else "invalid"
+            raise RuntimeError(f"podcast_envelope_error:{err}")
+
+        attachments: list[MailAttachment] = []
+        for raw_att in body.get("attachments") or []:
+            if not isinstance(raw_att, dict):
+                continue
+            fname = str(raw_att.get("filename") or "").strip()
+            b64 = str(raw_att.get("content_base64") or "").strip()
+            if not fname or not b64:
+                continue
+            ctype = str(raw_att.get("content_type") or "application/octet-stream").strip()
+            attachments.append(
+                MailAttachment(filename=fname, content_type=ctype, content_base64=b64)
+            )
+
+        return {
+            "show": str(body.get("show") or "Podcast"),
+            "title": str(body.get("title") or "Untitled episode"),
+            "guid": str(body.get("guid") or guid),
+            "feed_url": str(body.get("feed_url") or feed_url),
+            "url": str(body.get("url") or ""),
+            "published_at": str(body.get("published_at") or ""),
+            "emailed_at": str(body.get("emailed_at") or ""),
+            "duration_seconds": body.get("duration_seconds"),
+            "subject": str(body.get("subject") or ""),
+            "body_html": str(body.get("body_html") or ""),
+            "summary_text": str(body.get("summary_text") or ""),
+            "attachments": attachments,
+        }

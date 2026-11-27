@@ -15,6 +15,7 @@ import uvicorn
 from .build_identity import BUILD
 from .config import load_curated_briefs, load_settings
 from .engine import extract_legacy_seen_keys
+from .mcp_server import create_mcp, person_context
 from .store import Store
 from .web import create_app
 from .worker import BriefWorker
@@ -45,6 +46,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     hlth = sub.add_parser("health", help="Check database readiness")
     hlth.add_argument("--json", action="store_true", dest="as_json")
+
+    mcp_cmd = sub.add_parser("mcp", help="Run the MCP server over stdio")
+    mcp_cmd.add_argument("--person", default="local", help="Subject identity for stdio sessions")
 
     return ap.parse_args(argv)
 
@@ -136,6 +140,15 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         print(json.dumps(result))
+        return 0
+
+    if args.cmd == "mcp":
+        store = Store(settings.db_path)
+        tok = person_context.set(args.person)
+        try:
+            create_mcp(settings, store).run()
+        finally:
+            person_context.reset(tok)
         return 0
 
     return 2

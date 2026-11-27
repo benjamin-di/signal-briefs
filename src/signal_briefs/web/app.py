@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hmac
 import html
 import json
 import os
 import re
 import uuid
+from contextlib import asynccontextmanager
 from importlib import resources
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -17,10 +19,12 @@ from starlette.applications import Starlette
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
-from starlette.routing import Route
+from starlette.routing import Mount, Route
+from starlette.types import Receive, Scope, Send
 
 from ..build_identity import BUILD
 from ..config import Settings
+from ..mcp_server import create_mcp, person_context
 from ..models import (
     Archetype,
     BriefDefinition,
@@ -901,7 +905,7 @@ def create_app(
     async def health(_request: Request) -> Response:
         return JSONResponse({"status": "ok", "build": BUILD.as_dict()})
 
-    routes: list[Route] = [
+    routes: list[Any] = [
         Route("/", index, methods=["GET"]),
         Route("/health", health, methods=["GET"]),
         Route("/connections/", connections_home, methods=["GET"]),
@@ -919,7 +923,49 @@ def create_app(
     if auth is not None:
         routes.extend(auth.routes())
 
-    app = Starlette(routes=routes)
+    mcp_lifespan = None
+    if settings.serve.mcp_bearer_token:
+        mcp_server = create_mcp(settings, store)
+        mcp_asgi = mcp_server.http_app(path="/")
+        expected_token = settings.serve.mcp_bearer_token
+
+        async def _guarded_mcp(scope: Scope, receive: Receive, send: Send) -> None:
+            if scope["type"] != "http":
+                await mcp_asgi(scope, receive, send)
+                return
+            hdrs = {
+                k.decode("latin-1").lower(): v.decode("latin-1")
+                for k, v in scope.get("headers") or []
+            }
+            auth_hdr = hdrs.get("authorization", "")
+            token = auth_hdr[7:] if auth_hdr.startswith("Bearer ") else ""
+            if len(expected_token) < 32 or not hmac.compare_digest(
+                token.encode(), expected_token.encode()
+            ):
+                resp = JSONResponse({"error": "unauthorized"}, status_code=401)
+                await resp(scope, receive, send)
+                return
+            subject = hdrs.get("x-fleet-subject", "").strip()
+            if not subject:
+                resp = JSONResponse({"error": "missing X-Fleet-Subject"}, status_code=400)
+                await resp(scope, receive, send)
+                return
+            tok = person_context.set(subject)
+            try:
+                await mcp_asgi(scope, receive, send)
+            finally:
+                person_context.reset(tok)
+
+        routes.append(Mount("/mcp", app=_guarded_mcp))
+
+        @asynccontextmanager
+        async def _lifespan(_app: Starlette):
+            async with mcp_asgi.lifespan(_app):
+                yield
+
+        mcp_lifespan = _lifespan
+
+    app = Starlette(routes=routes, lifespan=mcp_lifespan)
     if settings.serve.allowed_hosts:
         app.add_middleware(
             TrustedHostMiddleware,

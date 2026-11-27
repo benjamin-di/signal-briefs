@@ -878,7 +878,7 @@ class Store:
         with self.connect() as conn:
             rows = conn.execute(
                 """
-                SELECT run_id, created_at, gauge_state, gauge_direction, subject
+                SELECT run_id, created_at, gauge_state, gauge_direction, subject, brief_json
                 FROM runs
                 WHERE brief_id = ? AND trigger != 'preview' AND gauge_state IS NOT NULL
                 ORDER BY created_at DESC LIMIT ?
@@ -886,6 +886,73 @@ class Store:
                 (brief_id, limit),
             ).fetchall()
             return list(reversed([dict(r) for r in rows]))
+
+    def list_runs_for_person(
+        self,
+        person_sub: str,
+        *,
+        brief_slug: str | None = None,
+        include_previews: bool = False,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """List recent runs visible to `person_sub` (curated + own personal briefs)."""
+        clauses = ["(b.visibility = 'curated' OR b.owner_sub = ?)"]
+        params: list[Any] = [person_sub]
+        if not include_previews:
+            clauses.append("r.trigger != 'preview'")
+        else:
+            clauses.append("(r.trigger != 'preview' OR r.requested_by = ?)")
+            params.append(person_sub)
+        if brief_slug:
+            clauses.append("b.slug = ?")
+            params.append(brief_slug.strip().lower())
+        params.append(max(1, min(limit, 100)))
+        sql = f"""
+            SELECT r.run_id, r.brief_id, b.slug AS brief_slug, b.title AS brief_title,
+                   b.archetype, r.slot_key, r.trigger, r.state, r.subject,
+                   r.gauge_state, r.gauge_direction, r.n_new, r.created_at, r.finished_at
+            FROM runs r
+            JOIN briefs b ON b.id = r.brief_id
+            WHERE {" AND ".join(clauses)}
+            ORDER BY r.created_at DESC
+            LIMIT ?
+        """
+        with self.connect() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def search_runs_for_person(
+        self,
+        person_sub: str,
+        query: str,
+        *,
+        brief_slug: str | None = None,
+        limit: int = 15,
+    ) -> list[dict[str, Any]]:
+        """Case-insensitive substring search across past report subjects, markdown, and JSON."""
+        needle = f"%{query.strip().lower()}%"
+        clauses = [
+            "(b.visibility = 'curated' OR b.owner_sub = ?)",
+            "r.trigger != 'preview'",
+            "r.state IN ('completed', 'quiet')",
+            "(LOWER(r.subject) LIKE ? OR LOWER(COALESCE(r.rendered_md, '')) LIKE ? OR LOWER(COALESCE(r.brief_json, '')) LIKE ?)",
+        ]
+        params: list[Any] = [person_sub, needle, needle, needle]
+        if brief_slug:
+            clauses.append("b.slug = ?")
+            params.append(brief_slug.strip().lower())
+        params.append(max(1, min(limit, 50)))
+        sql = f"""
+            SELECT r.run_id, r.brief_id, b.slug AS brief_slug, b.title AS brief_title,
+                   b.archetype, r.subject, r.gauge_state, r.gauge_direction,
+                   r.n_new, r.created_at, r.rendered_md
+            FROM runs r
+            JOIN briefs b ON b.id = r.brief_id
+            WHERE {" AND ".join(clauses)}
+            ORDER BY r.created_at DESC
+            LIMIT ?
+        """
+        with self.connect() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
     def record_delivery_intent(
         self,

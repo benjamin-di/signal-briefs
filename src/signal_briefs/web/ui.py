@@ -6,6 +6,8 @@ import html
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
+from signin_window.connections import Suite, SuiteLink
+
 from ..build_identity import BUILD
 from ..models import ScheduleSlot
 
@@ -17,6 +19,20 @@ HUB_CSP = (
     "base-uri 'none'; "
     "form-action 'self'"
 )
+
+_GRID_ICON = (
+    '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<rect x="1" y="1" width="4" height="4" rx="1.2"/>'
+    '<rect x="6" y="1" width="4" height="4" rx="1.2"/>'
+    '<rect x="11" y="1" width="4" height="4" rx="1.2"/>'
+    '<rect x="1" y="6" width="4" height="4" rx="1.2"/>'
+    '<rect x="6" y="6" width="4" height="4" rx="1.2"/>'
+    '<rect x="11" y="6" width="4" height="4" rx="1.2"/>'
+    '<rect x="1" y="11" width="4" height="4" rx="1.2"/>'
+    '<rect x="6" y="11" width="4" height="4" rx="1.2"/>'
+    '<rect x="11" y="11" width="4" height="4" rx="1.2"/></svg>'
+)
+_MARK_HUES = 9
 
 _COMMON_TIMEZONES = (
     "UTC",
@@ -39,6 +55,96 @@ _ALL_IANA_TIMEZONES = tuple(
         if "/" in tz and not tz.startswith("Etc/") and tz not in _COMMON_TIMEZONES
     )
 )
+
+
+def _mark(label: str, *, small: bool = False) -> str:
+    text = label.strip() or "?"
+    hue = sum(text.lower().encode()) % _MARK_HUES
+    size = " sm" if small else ""
+    hue_class = f" h{hue}" if hue else ""
+    return f'<span class="suite-mark{hue_class}{size}" aria-hidden="true">{html.escape(text[0])}</span>'
+
+
+def _suite_bar(
+    account_label: str,
+    *,
+    show_nav: bool,
+    suite: Suite | None,
+) -> str:
+    current = next((link for link in suite.links if link.current), None) if suite else None
+    label = current.label if current else "Signal Briefs"
+    subtitle = suite.name if suite else "Connections"
+    brand_inner = (
+        f'{_mark(label)}<span class="suite-title"><b>{html.escape(label)}</b>'
+        f"<small>{html.escape(subtitle)}</small></span>"
+    )
+    parts = ['<header class="suite-bar"><div class="suite-inner">']
+    if show_nav:
+        parts.append(f'<a class="suite-brand" href="/connections/">{brand_inner}</a>')
+    else:
+        parts.append(f'<div class="suite-brand">{brand_inner}</div>')
+
+    if show_nav and suite is not None:
+        others = [link for link in suite.links if not link.current]
+        if others:
+            parts.append(
+                '<nav class="suite-nav" aria-label="Your apps"><details class="suite-switch">'
+                f'<summary aria-label="Apps">{_GRID_ICON}<span>Apps</span></summary>'
+                '<div class="suite-menu">'
+            )
+            sections: dict[str, list[SuiteLink]] = {}
+            for link in suite.links:
+                sections.setdefault(link.section, []).append(link)
+            for section, links in sections.items():
+                if section:
+                    parts.append(f"<h2>{html.escape(section)}</h2>")
+                parts.append("<ul>")
+                for link in links:
+                    here = ' aria-current="page"' if link.current else ""
+                    description = (
+                        f"<small>{html.escape(link.description)}</small>"
+                        if link.description
+                        else ""
+                    )
+                    target = html.escape(link.url, quote=True)
+                    parts.append(
+                        f'<li><a href="{target}"{here}>{_mark(link.label, small=True)}'
+                        f"<span><b>{html.escape(link.label)}</b>{description}</span></a></li>"
+                    )
+                parts.append("</ul>")
+            parts.append("</div></details></nav>")
+
+    if show_nav:
+        chip_name = (
+            suite.account.strip() if suite and suite.account.strip() else account_label.strip()
+        )
+        if chip_name:
+            parts.append(
+                f'<div class="suite-user"><i aria-hidden="true">{html.escape(chip_name[0])}</i>'
+                f"<span>{html.escape(chip_name)}</span></div>"
+            )
+        parts.append(
+            '<form class="inline-form" method="post" action="/connections/logout">'
+            '<button type="submit" class="button quiet btn-sm">Sign out</button>'
+            "</form>"
+        )
+
+    parts.append("</div></header>")
+    return "".join(parts)
+
+
+def _endpoint(suite: Suite | None) -> str:
+    if suite is None or suite.endpoint is None:
+        return ""
+    endpoint = suite.endpoint
+    return (
+        f'<details class="endpoint"><summary>{html.escape(endpoint.title)}</summary>'
+        + (f"<p>{html.escape(endpoint.help)}</p>" if endpoint.help else "")
+        + f'<div class="address"><code id="connection-suite-endpoint">{html.escape(endpoint.url)}</code>'
+        '<button type="button" class="button secondary" data-copy-code="connection-suite-endpoint" '
+        'data-copied="Address copied">Copy address</button></div>'
+        "</details>"
+    )
 
 
 def render_timezone_select(
@@ -108,7 +214,7 @@ def _identity_footer() -> str:
         f'data-source-revision="{revision}" title="Source revision: {revision}">'
         "<span>Scheduled intelligence briefs with verified citations.</span>"
         f"<details><summary>{service} v{version} · {html.escape(BUILD.short_revision)}</summary>"
-        f"<div>Source revision: <code>{revision}</code></div></details></footer>"
+        f"<p>Source revision: <code>{revision}</code></p></details></footer>"
     )
 
 
@@ -120,8 +226,11 @@ def hub_page(
     active_view: str = "briefs",
     account_label: str = "",
     show_nav: bool = True,
+    suite: Suite | None = None,
+    show_endpoint: bool = False,
 ) -> str:
     asset_v = html.escape(f"{BUILD.version}-{BUILD.short_revision}", quote=True)
+    effective_suite = suite if show_nav else None
     tabs = [
         ("briefs", "Briefs"),
         ("new", "New Brief"),
@@ -134,23 +243,12 @@ def hub_page(
         + f">{html.escape(label)}</a>"
         for key, label in tabs
     )
-    account_html = ""
-    if show_nav:
-        name_span = (
-            f'<span class="account-name">{html.escape(account_label)}</span>'
-            if account_label
-            else ""
-        )
-        account_html = (
-            f'<div class="account">{name_span}'
-            '<form class="inline-form" method="post" action="/connections/logout">'
-            '<button type="submit" class="button subtle btn-sm">Sign out</button>'
-            "</form></div>"
-        )
     nav_html = (
         f'<nav class="app-nav" aria-label="Page sections">{nav_links}</nav>' if show_nav else ""
     )
-    intro_html = f'<p class="muted">{html.escape(intro)}</p>' if intro else ""
+    eyebrow_html = "" if effective_suite else '<div class="eyebrow">Signal Briefs</div>'
+    intro_html = f'<p class="intro">{html.escape(intro)}</p>' if intro else ""
+    endpoint_html = _endpoint(effective_suite) if show_endpoint else ""
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -160,15 +258,14 @@ def hub_page(
         f'<script src="/connections/assets/app.js?v={asset_v}" defer></script>'
         "</head><body>"
         '<a class="skip" href="#main">Skip to content</a>'
+        f"{_suite_bar(account_label, show_nav=show_nav, suite=effective_suite)}"
         '<div class="app-shell">'
-        '<header class="app-header">'
-        '<a class="brand" href="/connections/"><span class="brand-mark" aria-hidden="true">S</span>Signal Briefs</a>'
-        f"{account_html}</header>"
         f"{nav_html}"
         '<main id="main" tabindex="-1">'
-        f'<div class="page-top"><div><div class="eyebrow">Signal Briefs</div><h1>{html.escape(title)}</h1>{intro_html}</div></div>'
-        '<div id="status-banner" class="status-banner" role="status" aria-live="polite"></div>'
-        f"{body}</main>"
+        f'<div class="page-top">{eyebrow_html}<h1>{html.escape(title)}</h1>{intro_html}</div>'
+        '<div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden></div>'
+        f"{body}"
+        f"{endpoint_html}</main>"
         f"{_identity_footer()}"
         "</div></body></html>"
     )

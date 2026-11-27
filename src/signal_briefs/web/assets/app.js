@@ -1,12 +1,49 @@
 /* Progressive enhancement for Signal Briefs Connections UI. */
 "use strict";
 (() => {
+  // Close the Apps switcher on outside click or Escape.
+  const switcher = document.querySelector("details.suite-switch");
+  if (switcher) {
+    document.addEventListener("click", (event) => {
+      if (switcher.open && !switcher.contains(event.target)) {
+        switcher.open = false;
+      }
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || !switcher.open) return;
+      switcher.open = false;
+      switcher.querySelector("summary")?.focus();
+    });
+  }
+
+  // Copy button for the collapsed assistant address row.
+  document.addEventListener("click", async (event) => {
+    const button = event.target.closest("button[data-copy-code]");
+    if (!button) return;
+    const code = document.getElementById(button.dataset.copyCode);
+    if (!code) return;
+    try {
+      await navigator.clipboard.writeText(code.textContent || "");
+      button.textContent = button.dataset.copied || "Address copied";
+    } catch (_) {
+      const range = document.createRange();
+      range.selectNodeContents(code);
+      const sel = window.getSelection();
+      if (sel) {
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+      button.textContent = "Address selected — copy it manually";
+    }
+  });
+
   const statusBanner = document.getElementById("status-banner");
 
   function setStatus(text, kind = "ok") {
     if (!statusBanner) return;
     statusBanner.textContent = text || "";
     statusBanner.classList.remove("ok", "error");
+    statusBanner.hidden = !text;
     if (text) statusBanner.classList.add(kind);
   }
 
@@ -71,11 +108,11 @@
           if (out && typeof state.url === "string" && state.url.startsWith("/connections/runs/")) {
             out.hidden = false;
             const head = document.createElement("div");
-            head.className = "panel-head";
+            head.className = "card-head";
             const heading = document.createElement("h3");
             heading.textContent = "Preview ready";
             const link = document.createElement("a");
-            link.className = "button primary btn-sm";
+            link.className = "button btn-sm";
             link.setAttribute("href", state.url);
             link.textContent = "Open preview";
             head.append(heading, link);

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
+import pytest
 from starlette.testclient import TestClient
 
 from signal_briefs.config import ServeSettings, Settings
@@ -40,10 +42,15 @@ def _make_client(tmp_path: Path):
         sub = request.headers.get("X-Test-Sub")
         if not sub:
             return None
+        groups_hdr = request.headers.get("X-Test-Groups", "")
+        groups = [g.strip() for g in groups_hdr.split(",") if g.strip()]
+        label = request.headers.get("X-Test-Label") or sub.title()
+        email = request.headers.get("X-Test-Email") or f"{sub}@example.com"
         return {
             "sub": sub,
-            "email": f"{sub}@example.com",
-            "label": sub.title(),
+            "email": email,
+            "label": label,
+            "groups": groups,
         }
 
     app = create_app(settings, store, identity_override=fake_identity)
@@ -176,3 +183,215 @@ def test_full_user_flow_and_tenant_isolation(tmp_path: Path) -> None:
     assert client.get("/connections/assets/app.css").status_code == 200
     assert client.get("/connections/assets/app.js").status_code == 200
     assert store.get_person("alice")["timezone"] == "Asia/Hong_Kong"
+
+
+_SAMPLE_SUITE = json.dumps(
+    {
+        "name": "Connect",
+        "endpoint": {
+            "title": "Assistant address (one for all services)",
+            "url": "https://tools.example.com/all/mcp",
+            "help": "Add this address to your assistant once. If you already added it, do not add it again.",
+        },
+        "apps": [
+            {
+                "label": "Briefs",
+                "url": "https://briefs.example.com",
+                "section": "Workspaces",
+                "description": "Scheduled intelligence briefs",
+                "endpoint": True,
+            },
+            {
+                "label": "Filings",
+                "url": "https://filings.example.com",
+                "section": "Workspaces",
+                "description": "Read and compare filings",
+                "groups": ["members"],
+            },
+            {
+                "label": "Admin",
+                "url": "https://admin.example.com",
+                "section": "Operations",
+                "description": "Restricted tools",
+                "groups": ["admins"],
+            },
+        ],
+    }
+)
+
+
+def test_suite_switcher_and_endpoint_visibility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Unset SIGNIN_WINDOW_SUITE -> no switcher, no endpoint row.
+    monkeypatch.delenv("SIGNIN_WINDOW_SUITE", raising=False)
+    client_no_suite, _store_ns, _curated_ns = _make_client(tmp_path / "no_suite")
+    resp_no_suite = client_no_suite.get("/connections/", headers={"X-Test-Sub": "alex"})
+    assert resp_no_suite.status_code == 200
+    assert 'class="suite-switch"' not in resp_no_suite.text
+    assert 'class="endpoint"' not in resp_no_suite.text
+    assert "https://tools.example.com/all/mcp" not in resp_no_suite.text
+
+    # Malformed SIGNIN_WINDOW_SUITE -> safely ignored, page still renders.
+    monkeypatch.setenv("SIGNIN_WINDOW_SUITE", "{not-valid-json")
+    client_bad, _store_b, _curated_b = _make_client(tmp_path / "bad_suite")
+    resp_bad = client_bad.get("/connections/", headers={"X-Test-Sub": "alex"})
+    assert resp_bad.status_code == 200
+    assert 'class="suite-switch"' not in resp_bad.text
+    assert 'class="endpoint"' not in resp_bad.text
+
+    # Valid SIGNIN_WINDOW_SUITE -> switcher (group-filtered) + collapsed endpoint on main page.
+    monkeypatch.setenv("SIGNIN_WINDOW_SUITE", _SAMPLE_SUITE)
+    client, _store, curated = _make_client(tmp_path / "with_suite")
+
+    home = client.get(
+        "/connections/",
+        headers={
+            "X-Test-Sub": "alex",
+            "X-Test-Label": "Alex Example",
+            "X-Test-Groups": "members",
+        },
+    )
+    assert home.status_code == 200
+    assert '<details class="suite-switch">' in home.text
+    assert 'href="https://filings.example.com"' in home.text
+    assert 'href="https://briefs.example.com" aria-current="page"' in home.text
+    assert 'href="https://admin.example.com"' not in home.text
+    assert '<details class="endpoint">' in home.text
+    assert "Assistant address (one for all services)" in home.text
+    assert "https://tools.example.com/all/mcp" in home.text
+    assert 'data-copy-code="connection-suite-endpoint"' in home.text
+    assert "Alex Example" in home.text
+
+    # Signed-out (401) shows NEITHER switcher NOR endpoint.
+    signed_out = client.get("/connections/")
+    assert signed_out.status_code == 401
+    assert 'class="suite-switch"' not in signed_out.text
+    assert 'class="endpoint"' not in signed_out.text
+    assert "https://tools.example.com/all/mcp" not in signed_out.text
+
+    # Create personal brief for Alex so Sam gets 403 on edit.
+    created = client.post(
+        "/connections/briefs",
+        headers={
+            "X-Test-Sub": "alex",
+            "Origin": "https://briefs.example.com",
+            "Accept": "application/json",
+        },
+        data={
+            "title": "Supply Watch",
+            "archetype": "topic",
+            "source_kind": "x_topics",
+            "queries": "q1 | main | semiconductor supply updates",
+            "schedule_timezone": "UTC",
+            "slot_a_hour": "8",
+            "day_pattern": "daily",
+        },
+    )
+    assert created.status_code == 200
+    brief_id = created.json()["id"]
+
+    # Refused (403) shows NEITHER switcher NOR endpoint.
+    refused = client.get(
+        f"/connections/?view=edit&id={brief_id}",
+        headers={"X-Test-Sub": "sam", "X-Test-Groups": "members"},
+    )
+    assert refused.status_code == 403
+    assert 'class="suite-switch"' not in refused.text
+    assert 'class="endpoint"' not in refused.text
+    assert "https://tools.example.com/all/mcp" not in refused.text
+
+    # Not found (404) shows NEITHER switcher NOR endpoint.
+    not_found = client.get(
+        "/connections/?view=edit&id=nonexistent-brief",
+        headers={"X-Test-Sub": "alex", "X-Test-Groups": "members"},
+    )
+    assert not_found.status_code == 404
+    assert 'class="suite-switch"' not in not_found.text
+    assert 'class="endpoint"' not in not_found.text
+
+    # Validation error (400) HTML page shows NEITHER switcher NOR endpoint.
+    bad_form = client.post(
+        "/connections/briefs",
+        headers={"X-Test-Sub": "alex", "Origin": "https://briefs.example.com"},
+        data={
+            "title": "Bad TZ",
+            "archetype": "topic",
+            "source_kind": "x_topics",
+            "queries": "q1 | main | test query",
+            "schedule_timezone": "Invalid/Timezone",
+            "slot_a_hour": "8",
+        },
+    )
+    assert bad_form.status_code == 400
+    assert 'class="suite-switch"' not in bad_form.text
+    assert 'class="endpoint"' not in bad_form.text
+
+    # Secondary views keep forms intact and preserve CSP.
+    assert f'<input type="hidden" name="brief_id" value="{curated.id}">' in home.text
+    assert 'action="/connections/subscription"' in home.text
+    assert 'action="/connections/logout"' in home.text
+    assert "script-src 'self'" in home.headers["content-security-policy"]
+    assert "style-src 'self'" in home.headers["content-security-policy"]
+
+    settings_page = client.get(
+        "/connections/?view=settings",
+        headers={"X-Test-Sub": "alex", "X-Test-Groups": "members"},
+    )
+    assert settings_page.status_code == 200
+    assert 'action="/connections/settings"' in settings_page.text
+    assert '<input type="hidden" name="revision"' in settings_page.text
+    assert '<details class="suite-switch">' in settings_page.text
+
+
+def test_account_controlled_text_is_escaped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SIGNIN_WINDOW_SUITE", _SAMPLE_SUITE)
+    client, _store, _curated = _make_client(tmp_path)
+    xss_label = '<script>alert("name")</script>'
+    xss_email = "xss+<img src=x onerror=alert(1)>@example.com"
+
+    home = client.get(
+        "/connections/",
+        headers={
+            "X-Test-Sub": "xssuser",
+            "X-Test-Label": xss_label,
+            "X-Test-Email": xss_email,
+            "X-Test-Groups": "members",
+        },
+    )
+    assert home.status_code == 200
+    assert xss_label not in home.text
+    assert "<img src=x onerror=alert(1)>" not in home.text
+    assert "&lt;script&gt;alert(&quot;name&quot;)&lt;/script&gt;" in home.text
+    assert "&lt;img src=x onerror=alert(1)&gt;@example.com" in home.text
+
+    # Personal brief title & description are also escaped.
+    created = client.post(
+        "/connections/briefs",
+        headers={
+            "X-Test-Sub": "xssuser",
+            "Origin": "https://briefs.example.com",
+            "Accept": "application/json",
+        },
+        data={
+            "title": '<b>Bold</b> & "quoted"',
+            "description": "<svg onload=alert(1)>",
+            "archetype": "topic",
+            "source_kind": "x_topics",
+            "queries": "q1 | main | semiconductor updates",
+            "schedule_timezone": "UTC",
+            "slot_a_hour": "8",
+            "day_pattern": "daily",
+        },
+    )
+    assert created.status_code == 200
+    after = client.get(
+        "/connections/",
+        headers={"X-Test-Sub": "xssuser", "X-Test-Label": xss_label, "X-Test-Email": xss_email},
+    )
+    assert after.status_code == 200
+    assert "<svg onload=alert(1)>" not in after.text
+    assert "&lt;svg onload=alert(1)&gt;" in after.text
+    assert "&lt;b&gt;Bold&lt;/b&gt; &amp; &quot;quoted&quot;" in after.text

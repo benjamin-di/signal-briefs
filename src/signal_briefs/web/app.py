@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import html
 import json
+import logging
 import os
 import re
 import uuid
@@ -14,6 +15,7 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from signin_window.connections import Suite, SuiteDirectory, badge
 from signin_window.oidc import BrowserAuth, OIDCConfig
 from starlette.applications import Starlette
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -76,18 +78,33 @@ def _slugify(title: str, owner_sub: str) -> str:
     return f"{base}-{suffix}-{uuid.uuid4().hex[:6]}"
 
 
+_LOGGER = logging.getLogger(__name__)
+_SUITE_ENV = "SIGNIN_WINDOW_SUITE"
+
+
+def _suite_from_env() -> SuiteDirectory | None:
+    text = os.environ.get(_SUITE_ENV, "").strip()
+    if not text:
+        return None
+    try:
+        return SuiteDirectory.from_json(text)
+    except ValueError as exc:
+        _LOGGER.warning("Ignoring %s: %s", _SUITE_ENV, exc)
+        return None
+
+
 def _health_pill(health: dict[str, Any] | None) -> str:
     if not health:
-        return '<span class="pill">new</span>'
+        return badge("new", "neutral")
     errs = int(health.get("consecutive_errors") or 0)
     quiet = int(health.get("consecutive_quiet") or 0)
     if errs >= 2:
-        return f'<span class="pill pill-danger">not found ({errs}x)</span>'
+        return badge(f"not found ({errs}x)", "bad")
     if errs == 1:
-        return '<span class="pill pill-warning">error (1x)</span>'
+        return badge("error (1x)", "warn")
     if quiet >= 6:
-        return f'<span class="pill pill-warning">quiet ({quiet}x)</span>'
-    return '<span class="pill pill-success">active</span>'
+        return badge(f"quiet ({quiet}x)", "warn")
+    return badge("active", "ok")
 
 
 def create_app(
@@ -118,6 +135,25 @@ def create_app(
             ),
         )
 
+    fallback_suite_dir = _suite_from_env() if identity_override is not None else None
+
+    def _current_suite(request: Request, ident: dict[str, Any], account_label: str) -> Suite | None:
+        if auth is not None:
+            return auth.suite(request)
+        if fallback_suite_dir is None:
+            return None
+        raw_groups = ident.get("groups")
+        groups = (
+            [g for g in raw_groups if isinstance(g, str)]
+            if isinstance(raw_groups, (list, tuple, set, frozenset))
+            else []
+        )
+        return fallback_suite_dir.suite(
+            groups=groups,
+            current=settings.serve.public_url,
+            account=account_label,
+        )
+
     def _current_identity(request: Request) -> dict[str, Any] | None:
         if identity_override is not None:
             ident = identity_override(request)
@@ -144,7 +180,10 @@ def create_app(
             return _hub_html(
                 hub_page(
                     "Sign in required",
-                    '<p class="muted">Configure OIDC in signal-briefs.toml to sign in.</p>',
+                    '<article class="panel"><div class="callout info">'
+                    "<p>Sign in to manage your scheduled briefs. Configure OIDC in "
+                    "<code>signal-briefs.toml</code> to enable sign-in.</p>"
+                    "</div></article>",
                     show_nav=False,
                 ),
                 status_code=401,
@@ -175,6 +214,33 @@ def create_app(
         email = str(person["email"] or "No email on profile")
         entries = store.list_briefs_for_person(sub)
 
+        active_count = sum(
+            1
+            for item in entries
+            if item["subscribed"] and item["sub_enabled"] and not item["pause_until"]
+        )
+        paused_count = sum(
+            1
+            for item in entries
+            if item["subscribed"] and item["sub_enabled"] and item["pause_until"]
+        )
+        hero_badge = (
+            badge(f"{active_count} active", "ok")
+            if active_count
+            else badge(f"{paused_count} paused", "warn")
+            if paused_count
+            else badge("No active briefs", "neutral")
+        )
+        hero = (
+            '<article class="panel hero">'
+            f'<div class="card-head"><h2>Delivery overview</h2>{hero_badge}</div>'
+            f"<p>Delivering scheduled briefs to <b>{html.escape(email)}</b> ({html.escape(tz)}).</p>"
+            '<div class="actions">'
+            '<a class="button" href="/connections/?view=new">+ New brief</a>'
+            '<a class="button secondary" href="/connections/?view=settings">Delivery settings</a>'
+            "</div></article>"
+        )
+
         curated_cards: list[str] = []
         personal_cards: list[str] = []
 
@@ -182,11 +248,11 @@ def create_app(
             b: BriefDefinition = item["brief"]
             latest = store.latest_run_for_brief(b.id)
             if not item["subscribed"] or not item["sub_enabled"]:
-                pill = '<span class="pill">Off</span>'
+                pill = badge("Off", "neutral")
             elif item["pause_until"]:
-                pill = f'<span class="pill pill-warning">Paused until {html.escape(item["pause_until"])}</span>'
+                pill = badge(f"Paused until {item['pause_until']}", "warn")
             else:
-                pill = '<span class="pill pill-success">Active</span>'
+                pill = badge("Active", "ok")
 
             slots_str = ", ".join(
                 f"{s.label} {format_slot_local(s, b.schedule.timezone, tz)}"
@@ -221,15 +287,17 @@ def create_app(
                 )
 
             edit_link = (
-                f'<a class="button btn-sm" href="/connections/?view=edit&id={html.escape(b.id, quote=True)}">Edit brief</a>'
+                f'<a class="button secondary btn-sm" href="/connections/?view=edit&id={html.escape(b.id, quote=True)}">Edit brief</a>'
                 if b.visibility == Visibility.PERSONAL
                 else ""
             )
             card = (
                 '<article class="panel">'
-                f'<div class="panel-head"><div><h2>{html.escape(b.title)}</h2>'
-                f'<span class="badge">{html.escape(b.archetype.value)}</span> '
-                f'<span class="badge">{html.escape(b.sources.kind)}</span></div>{pill}</div>'
+                f'<div class="card-head"><div><h2>{html.escape(b.title)}</h2>'
+                '<div class="meta-tags">'
+                f'<span class="meta-tag">{html.escape(b.archetype.value)}</span>'
+                f'<span class="meta-tag">{html.escape(b.sources.kind)}</span>'
+                f"</div></div>{pill}</div>"
                 f'<p class="muted small">{html.escape(b.description or b.editorial.focus)}</p>'
                 f'<p class="muted small">Schedule ({html.escape(tz)}): {html.escape(slots_str)} · {html.escape(last_meta)}</p>'
                 '<form method="post" action="/connections/subscription" data-async="reload">'
@@ -250,10 +318,10 @@ def create_app(
                 + '<div class="field"><label>Pause until (optional)</label>'
                 + f'<input type="date" name="pause_until" value="{html.escape(item["pause_until"], quote=True)}"></div>'
                 + '<div class="form-error" role="alert"></div>'
-                + '<div class="actions-row">'
-                + '<button type="submit" class="button primary btn-sm">Save</button>'
+                + '<div class="actions">'
+                + '<button type="submit" class="button btn-sm">Save</button>'
                 + edit_link
-                + f'<button type="button" class="button btn-sm" data-preview-brief="{html.escape(b.id, quote=True)}">Live preview</button>'
+                + f'<button type="button" class="button secondary btn-sm" data-preview-brief="{html.escape(b.id, quote=True)}">Live preview</button>'
                 + "</div></div></form></article>"
             )
             if b.visibility == Visibility.CURATED:
@@ -262,7 +330,7 @@ def create_app(
                 personal_cards.append(card)
 
         curated_section = (
-            '<section class="section"><h2>Curated Briefs</h2>'
+            '<section class="section"><div class="section-head"><h2>Curated Briefs</h2></div>'
             + (
                 f'<div class="cards-grid">{"".join(curated_cards)}</div>'
                 if curated_cards
@@ -272,8 +340,8 @@ def create_app(
         )
         personal_section = (
             '<section class="section">'
-            '<div class="panel-head"><h2>Your Personal Briefs</h2>'
-            '<a class="button primary btn-sm" href="/connections/?view=new">+ New brief</a></div>'
+            '<div class="section-head"><h2>Your Personal Briefs</h2>'
+            '<a class="button secondary btn-sm" href="/connections/?view=new">+ New brief</a></div>'
             + (
                 f'<div class="cards-grid">{"".join(personal_cards)}</div>'
                 if personal_cards
@@ -282,7 +350,7 @@ def create_app(
             + "</section>"
         )
         preview_modal = '<div id="preview-output" class="panel" hidden></div>'
-        return curated_section + personal_section + preview_modal
+        return hero + curated_section + personal_section + preview_modal
 
     def _render_editor_view(person: dict[str, Any], brief: BriefDefinition | None) -> str:
         is_edit = brief is not None
@@ -332,7 +400,7 @@ def create_app(
         if not is_edit:
             builder_panel = (
                 '<article class="panel builder-panel">'
-                '<div class="panel-head"><h2>AI Brief Builder</h2><span class="pill">Recommended</span></div>'
+                f'<div class="card-head"><h2>AI Brief Builder</h2>{badge("Recommended", "info")}</div>'
                 '<p class="muted small">Describe what you want to monitor in 1–2 sentences. '
                 "We will draft balanced queries (including counter-evidence for gauges) and fill the form below.</p>"
                 '<form id="builder-form" method="post" action="/connections/builder">'
@@ -342,7 +410,7 @@ def create_app(
                 '<div class="field"><label for="builder-handles">Optional seed handles (comma-separated)</label>'
                 '<input id="builder-handles" name="seed_handles" type="text" placeholder="@handle1, @handle2"></div>'
                 '<div class="form-error" role="alert"></div>'
-                '<div class="actions-row"><button type="submit" class="button primary">Draft brief with AI</button>'
+                '<div class="actions"><button type="submit" class="button">Draft brief with AI</button>'
                 '<span id="builder-status" class="muted small"></span></div>'
                 "</div></form></article>"
             )
@@ -352,9 +420,11 @@ def create_app(
             if brief
             else "/connections/briefs"
         )
-        delete_btn = (
+        delete_block = (
+            '<details class="manage"><summary>Delete brief…</summary>'
+            "<p>Deleting this brief removes its schedule and settings permanently.</p>"
             f'<form method="post" action="/connections/briefs/{html.escape(brief.id, quote=True)}/delete" class="inline-form">'
-            '<button type="submit" class="button danger">Delete brief</button></form>'
+            '<button type="submit" class="button danger">Delete brief</button></form></details>'
             if brief
             else ""
         )
@@ -413,12 +483,10 @@ def create_app(
             "</div>"
             f'<div class="field"><label for="b-days">Day pattern</label><select id="b-days" name="day_pattern">{day_opts}</select></div>'
             '<div class="form-error" role="alert"></div>'
-            '<div class="actions-row">'
-            f'<button type="submit" class="button primary">{"Save changes" if is_edit else "Create brief"}</button>'
-            '<a class="button" href="/connections/?view=briefs">Cancel</a>'
-            "</div></div></form>"
-            + (f'<div class="danger-zone">{delete_btn}</div>' if delete_btn else "")
-            + "</article>"
+            '<div class="actions">'
+            f'<button type="submit" class="button">{"Save changes" if is_edit else "Create brief"}</button>'
+            '<a class="button secondary" href="/connections/?view=briefs">Cancel</a>'
+            "</div></div></form>" + delete_block + "</article>"
         )
         return builder_panel + health_html + form_html
 
@@ -451,21 +519,21 @@ def create_app(
             rows = []
             for d in deliveries:
                 state = str(d["state"])
-                cls = {
-                    "sent": "pill pill-success",
-                    "possibly_sent": "pill pill-warning",
-                    "failed": "pill pill-danger",
-                }.get(state, "pill")
+                tone = {
+                    "sent": "ok",
+                    "possibly_sent": "warn",
+                    "failed": "bad",
+                }.get(state, "neutral")
                 rows.append(
-                    '<div class="history-row">'
-                    '<div><div class="history-head">'
-                    f'<a href="/connections/runs/{html.escape(d["run_id"], quote=True)}"><b>{html.escape(d["brief_title"])}</b></a> '
-                    f'<span class="{cls}">{html.escape(state)}</span></div>'
+                    "<li>"
+                    '<div class="row-main"><div class="row-head">'
+                    f'<a href="/connections/runs/{html.escape(d["run_id"], quote=True)}"><b>{html.escape(d["brief_title"])}</b></a>'
+                    f"{badge(state, tone)}</div>"
                     f'<p class="muted small">{html.escape(d["subject"] or "(no subject)")}</p></div>'
                     f'<span class="muted small">{html.escape(str(d["created_at"])[:16].replace("T", " "))} UTC</span>'
-                    "</div>"
+                    "</li>"
                 )
-            hist_html = f'<article class="panel"><h2>Recent Deliveries</h2><div class="history-list">{"".join(rows)}</div></article>'
+            hist_html = f'<article class="panel"><h2>Recent Deliveries</h2><ul class="rows">{"".join(rows)}</ul></article>'
         else:
             hist_html = '<article class="panel"><h2>Recent Deliveries</h2><p class="muted small">No deliveries recorded yet.</p></article>'
 
@@ -477,10 +545,13 @@ def create_app(
         budget = settings.quotas.daily_source_call_budget
         return (
             '<article class="panel">'
-            '<div class="panel-head"><h2>Account &amp; Delivery Settings</h2></div>'
-            '<p class="muted small">Delivery email (verified from sign-in): '
-            f"<b>{html.escape(str(person['email'] or 'Not provided'))}</b></p>"
-            f'<p class="muted small">Daily personal source-call usage: <b>{used_calls} / {budget}</b></p>'
+            '<div class="card-head"><h2>Account &amp; Delivery Settings</h2></div>'
+            '<dl class="facts">'
+            "<dt>Delivery email</dt>"
+            f"<dd>{html.escape(str(person['email'] or 'Not provided'))}</dd>"
+            "<dt>Daily source calls</dt>"
+            f"<dd>{used_calls} / {budget}</dd>"
+            "</dl>"
             '<form method="post" action="/connections/settings" data-async="reload">'
             f'<input type="hidden" name="revision" value="{int(person["revision"])}">'
             '<div class="stack">'
@@ -490,7 +561,7 @@ def create_app(
             '<div class="field"><label for="global-pause">Vacation pause until (all briefs)</label>'
             f'<input id="global-pause" type="date" name="global_pause_until" value="{html.escape(str(person["global_pause_until"] or ""), quote=True)}"></div>'
             '<div class="form-error" role="alert"></div>'
-            '<div class="actions-row"><button type="submit" class="button primary">Save settings</button></div>'
+            '<div class="actions"><button type="submit" class="button">Save settings</button></div>'
             "</div></form></article>"
         )
 
@@ -506,6 +577,7 @@ def create_app(
         ident, person = res
         view = request.query_params.get("view", "briefs")
         account_label = str(person.get("display_name") or person.get("email") or ident["sub"])
+        current_suite = _current_suite(request, ident, account_label)
 
         if view == "new":
             return _hub_html(
@@ -515,6 +587,7 @@ def create_app(
                     intro="Use the AI Brief Builder or configure sources and schedule directly.",
                     active_view="new",
                     account_label=account_label,
+                    suite=current_suite,
                 )
             )
         if view == "edit":
@@ -523,12 +596,24 @@ def create_app(
                 brief = store.get_brief(bid, viewer_sub=str(person["subject"]))
             except PermissionDeniedError:
                 return _hub_html(
-                    hub_page("Forbidden", "<p>Access denied.</p>", account_label=account_label),
+                    hub_page(
+                        "Forbidden",
+                        '<article class="panel"><div class="callout bad">'
+                        "<p>Access denied.</p></div></article>",
+                        show_nav=False,
+                    ),
                     status_code=403,
                 )
             if brief is None or brief.visibility != Visibility.PERSONAL:
                 return _hub_html(
-                    hub_page("Not found", "<p>Brief not found.</p>", account_label=account_label),
+                    hub_page(
+                        "Not found",
+                        '<article class="panel"><div class="callout warn">'
+                        "<p>Brief not found.</p></div>"
+                        '<div class="actions"><a class="button secondary" href="/connections/?view=briefs">Back to briefs</a></div>'
+                        "</article>",
+                        show_nav=False,
+                    ),
                     status_code=404,
                 )
             return _hub_html(
@@ -537,6 +622,7 @@ def create_app(
                     _render_editor_view(person, brief),
                     active_view="briefs",
                     account_label=account_label,
+                    suite=current_suite,
                 )
             )
         if view == "history":
@@ -547,6 +633,7 @@ def create_app(
                     intro="Recent deliveries and 30-day gauge trends.",
                     active_view="history",
                     account_label=account_label,
+                    suite=current_suite,
                 )
             )
         if view == "settings":
@@ -556,6 +643,7 @@ def create_app(
                     _render_settings_view(person),
                     active_view="settings",
                     account_label=account_label,
+                    suite=current_suite,
                 )
             )
         return _hub_html(
@@ -565,6 +653,8 @@ def create_app(
                 intro="Subscribe to curated digests or manage your personal scheduled briefs.",
                 active_view="briefs",
                 account_label=account_label,
+                suite=current_suite,
+                show_endpoint=True,
             )
         )
 
@@ -695,7 +785,13 @@ def create_app(
             if _wants_json(request):
                 return JSONResponse({"error": str(exc)}, status_code=status)
             return _hub_html(
-                hub_page("Validation error", f'<p class="error">{html.escape(str(exc))}</p>'),
+                hub_page(
+                    "Validation error",
+                    f'<article class="panel"><div class="callout bad"><p>{html.escape(str(exc))}</p></div>'
+                    '<div class="actions"><a class="button secondary" href="/connections/?view=new">Back to editor</a></div>'
+                    "</article>",
+                    show_nav=False,
+                ),
                 status_code=status,
             )
         if _wants_json(request):
@@ -776,7 +872,9 @@ def create_app(
         res = _require_auth(request)
         if isinstance(res, Response):
             return res
-        _ident, person = res
+        ident, person = res
+        account_label = str(person.get("display_name") or person.get("email") or ident["sub"])
+        current_suite = _current_suite(request, ident, account_label)
         run_id = request.path_params["run_id"]
         try:
             run = store.get_run(run_id, viewer_sub=str(person["subject"]))
@@ -799,9 +897,14 @@ def create_app(
             return _hub_html(
                 hub_page(
                     "Brief run",
+                    '<article class="panel">'
+                    f'<div class="card-head"><h2>Run status</h2>{badge(str(run["state"]), "info")}</div>'
                     f'<p class="muted">Run <code>{html.escape(run_id)}</code> is <b>{html.escape(run["state"])}</b>.</p>'
-                    '<p><a class="button" href="/connections/?view=history">← Back to History</a></p>',
+                    '<div class="actions"><a class="button secondary" href="/connections/?view=history">← Back to History</a></div>'
+                    "</article>",
                     active_view="history",
+                    account_label=account_label,
+                    suite=current_suite,
                 )
             )
         # Render brief HTML inside a sandboxed iframe via srcdoc so brief HTML stays isolated.
@@ -809,9 +912,17 @@ def create_app(
         body = (
             f'<p class="muted small">{html.escape(str(run["subject"]))}</p>'
             f'<iframe class="brief-frame" sandbox="" srcdoc="{escaped_doc}" title="Rendered brief"></iframe>'
-            '<p><a class="button" href="/connections/?view=history">← Back to History</a></p>'
+            '<div class="actions"><a class="button secondary" href="/connections/?view=history">← Back to History</a></div>'
         )
-        return _hub_html(hub_page(str(run["brief_title"]), body, active_view="history"))
+        return _hub_html(
+            hub_page(
+                str(run["brief_title"]),
+                body,
+                active_view="history",
+                account_label=account_label,
+                suite=current_suite,
+            )
+        )
 
     async def enqueue_builder(request: Request) -> Response:
         if err := _check_post(request):

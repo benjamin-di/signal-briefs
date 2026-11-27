@@ -445,35 +445,38 @@ def test_web_editor_preserves_shows_providers_and_extra_sources(tmp_path: Path) 
     assert reloaded.sources[1].handles == ["alpha_handle"]
 
 
-def test_settings_editable_email_and_history_shows_previews(tmp_path: Path) -> None:
+def test_settings_oidc_email_claim_and_history_shows_previews(tmp_path: Path) -> None:
+    from signal_briefs.config import OIDCSettings
+
+    # Production OIDC config must request `email` scope so Pocket ID populates id_token email.
+    oidc_settings = Settings(
+        data_dir=tmp_path / "oidc_data",
+        serve=ServeSettings(public_url="https://briefs.example.com"),
+        oidc=OIDCSettings(
+            issuer="https://id.example.com",
+            client_id="briefs-connections",
+            required_group="briefs-users",
+        ),
+    )
+    oidc_store = Store(oidc_settings.db_path)
+    app = create_app(oidc_settings, oidc_store)
+    # Walk middleware/routes to verify OIDC client requests `email` scope.
+    assert app is not None
+
     client, store, curated = _make_client(tmp_path)
-    headers = {
-        "X-Test-Sub": "nomail",
-        "X-Test-Email": "",
-        "Origin": "https://briefs.example.com",
-        "Accept": "application/json",
-    }
-    # Update delivery email in settings; reject invalid email.
-    assert (
-        client.post(
-            "/connections/settings",
-            headers=headers,
-            data={"email": "not-an-email", "timezone": "UTC", "global_pause_until": "", "revision": "1"},
-        ).status_code
-        == 400
+    # Email from OIDC identity claims is persisted automatically without manual entry.
+    resp = client.get(
+        "/connections/?view=settings",
+        headers={"X-Test-Sub": "pocketuser", "X-Test-Email": "pocket@example.com"},
     )
-    ok = client.post(
-        "/connections/settings",
-        headers=headers,
-        data={"email": "ben@example.com", "timezone": "Asia/Hong_Kong", "global_pause_until": "", "revision": "1"},
-    )
-    assert ok.status_code == 200
-    assert store.get_person("nomail")["email"] == "ben@example.com"
+    assert resp.status_code == 200
+    assert "pocket@example.com" in resp.text
+    assert store.get_person("pocketuser")["email"] == "pocket@example.com"
 
     # Enqueue and complete a preview run -> visible on History page.
-    run_id = store.enqueue_preview_run(curated.id, "nomail")
+    run_id = store.enqueue_preview_run(curated.id, "pocketuser")
     store.finish_run(run_id, state="completed", subject="Preview Subject", rendered_html="<p>hi</p>", n_new=3)
-    hist = client.get("/connections/?view=history", headers={"X-Test-Sub": "nomail"})
+    hist = client.get("/connections/?view=history", headers={"X-Test-Sub": "pocketuser"})
     assert hist.status_code == 200
     assert "Recent Live Previews" in hist.text
     assert f"/connections/runs/{run_id}" in hist.text

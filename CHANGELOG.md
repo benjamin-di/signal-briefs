@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.6.2] - 2026-11-27
+
+### Fixed
+- Request the `email` OIDC scope (`openid profile email groups`) on Pocket ID login so `id_token` populates the user's delivery email automatically without manual entry.
+- Display the Pocket ID delivery email read-only in Settings, with a one-click refresh link if a pre-`0.6.2` session has not loaded it yet.
+
+### Upgrade
+- Action required: None
+- Rollback: Compatible with `0.6.1` with no schema changes.
+
 ## [0.6.1] - 2026-11-27
 
 ### Fixed

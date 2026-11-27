@@ -134,6 +134,8 @@ def create_app(
                 claim_names=("email",),
             ),
         )
+        # Ensure OIDC requests the `email` scope so Pocket ID includes `email` in id_token claims.
+        auth.client.client_kwargs["scope"] = "openid profile email groups"
 
     fallback_suite_dir = _suite_from_env() if identity_override is not None else None
 
@@ -235,9 +237,8 @@ def create_app(
             hero_copy = f"<p>Delivering scheduled briefs to <b>{html.escape(raw_email)}</b> ({html.escape(tz)}).</p>"
         else:
             hero_copy = (
-                '<div class="callout warn"><p><b>Delivery email not set.</b> '
-                'Add your email in <a href="/connections/?view=settings">Delivery settings</a> '
-                "so enabled briefs can be emailed to you.</p></div>"
+                '<div class="callout warn"><p><b>Email not loaded from Pocket ID yet.</b> '
+                '<a href="/connections/login">Sign in again</a> to refresh your email from Pocket ID.</p></div>'
             )
         hero = (
             '<article class="panel hero">'
@@ -302,7 +303,7 @@ def create_app(
             enable_label = (
                 f"Subscribe — email to {html.escape(raw_email)}"
                 if raw_email
-                else "Subscribe — enable this brief (set email in Settings)"
+                else "Subscribe — enable this brief"
             )
             card = (
                 '<article class="panel">'
@@ -602,19 +603,23 @@ def create_app(
         used_calls = store.daily_source_calls_used(sub)
         budget = settings.quotas.daily_source_call_budget
         current_email = str(person["email"] or "").strip()
+        email_dd = (
+            html.escape(current_email)
+            if current_email
+            else 'Not loaded yet — <a href="/connections/login">refresh from Pocket ID</a>'
+        )
         return (
             '<article class="panel">'
             '<div class="card-head"><h2>Account &amp; Delivery Settings</h2></div>'
             '<dl class="facts">'
+            "<dt>Delivery email (from Pocket ID)</dt>"
+            f"<dd>{email_dd}</dd>"
             "<dt>Daily source calls</dt>"
             f"<dd>{used_calls} / {budget}</dd>"
             "</dl>"
             '<form method="post" action="/connections/settings" data-async="reload">'
             f'<input type="hidden" name="revision" value="{int(person["revision"])}">'
             '<div class="stack">'
-            '<div class="field"><label for="pref-email">Delivery email</label>'
-            f'<input id="pref-email" type="email" name="email" placeholder="you@example.com" value="{html.escape(current_email, quote=True)}">'
-            '<span class="muted small">Where your enabled scheduled briefs are emailed.</span></div>'
             '<div class="field"><label for="pref-tz">Default timezone</label>'
             + render_timezone_select(str(person["timezone"] or "UTC"))
             + "</div>"

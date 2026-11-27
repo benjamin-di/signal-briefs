@@ -9,7 +9,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from signal_briefs.config import LLMSettings, MailSettings, Settings, XAISettings
+from signal_briefs.config import LLMSettings, MailSettings, PodcastSettings, Settings, XAISettings
 from signal_briefs.delivery import MCPMailSink, NoopSink, SendOutcomeUnknown
 from signal_briefs.llm import LLMClient
 from signal_briefs.models import (
@@ -369,3 +369,271 @@ def test_preview_respects_daily_source_call_budget(tmp_path: Path) -> None:
     created = store.create_personal_brief("sub-a", defn)
     with pytest.raises(QuotaExceededError, match="daily source call budget"):
         store.enqueue_preview_run(created.id, "sub-a", daily_source_call_budget=3)
+
+
+@pytest.mark.asyncio
+async def test_mcp_mail_sink_wire_contract_accept_and_html_body() -> None:
+    captured: list[tuple[dict[str, str], dict]] = []
+
+    def ben365_handler(req: httpx.Request) -> httpx.Response:
+        if "application/json" not in req.headers.get("accept", ""):
+            return httpx.Response(406, json={"error": "Not Acceptable"})
+        body = json.loads(req.content)
+        captured.append((dict(req.headers), body))
+        args = body["params"]["arguments"]
+        assert "body_html" not in args
+        assert args["content_type"] == "HTML"
+        assert args["body"] == "<p>hello</p>"
+        if args["delivery_key"] == "unknown-k":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": args["delivery_key"],
+                    "result": {"structuredContent": {"ok": False, "outcome": "unknown"}},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": args["delivery_key"],
+                "result": {
+                    "structuredContent": {"ok": True, "internet_message_id": "<msg-42@ben365>"}
+                },
+            },
+        )
+
+    sink = MCPMailSink(
+        MailSettings(sink="mcp_mail", mcp_url="http://ben365-mcp:8000/mcp", mcp_bearer_token="tok"),
+        transport=httpx.MockTransport(ben365_handler),
+    )
+    msg_id = await sink.send(
+        to="a@example.com", subject="Test", html_body="<p>hello</p>", delivery_key="ok-k"
+    )
+    assert msg_id == "<msg-42@ben365>"
+    assert "text/event-stream" in captured[0][0]["accept"]
+
+    with pytest.raises(SendOutcomeUnknown):
+        await sink.send(
+            to="a@example.com", subject="Test", html_body="<p>hello</p>", delivery_key="unknown-k"
+        )
+
+
+@pytest.mark.asyncio
+async def test_reap_stale_running_catchup_schedule_and_quiet_short_circuit(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    store = Store(settings.db_path)
+    store.upsert_person("sub-a", email="a@example.com")
+    brief = store.sync_curated_briefs(
+        [
+            BriefDefinition(
+                slug="catchup-brief",
+                title="Catchup Brief",
+                visibility=Visibility.CURATED,
+                archetype=Archetype.TOPIC,
+                sources=SourceSpec(
+                    kind="x_topics",
+                    queries=[TopicQuerySpec(key="q1", query="AI infrastructure")],
+                ),
+                schedule=ScheduleConfig(
+                    timezone="UTC",
+                    slots=[ScheduleSlot(key="slot_b", hour=19, minute=0, label="PM")],
+                    day_pattern=DayPattern.DAILY,
+                ),
+            )
+        ]
+    )[0]
+
+    # Orphaned running run & builder job are reaped cleanly on startup.
+    orphaned_run = store.claim_scheduled_run(brief.id, "2026-11-26:slot_b")
+    assert orphaned_run is not None
+    job_id = store.enqueue_builder_job("sub-a", "Track memory prices")
+    assert store.claim_next_builder_job() is not None
+    r_cnt, j_cnt = store.reap_stale_running(max_age_minutes=0)
+    assert (r_cnt, j_cnt) == (1, 1)
+    assert store.get_run(orphaned_run)["state"] == "failed"  # type: ignore[index]
+    assert store.get_builder_job(job_id, viewer_sub="sub-a")["state"] == "failed"  # type: ignore[index]
+
+    # Catch-up window: missed 19:00 fires at 19:14 once, not again at 19:20, and LLM is skipped on quiet window.
+    llm_calls = 0
+
+    def counting_llm(_req: httpx.Request) -> httpx.Response:
+        nonlocal llm_calls
+        llm_calls += 1
+        return httpx.Response(500, text="should not be called on quiet window")
+
+    def quiet_xai(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": "No posts found.", "annotations": []}],
+                    }
+                ]
+            },
+        )
+
+    worker = BriefWorker(
+        settings,
+        store,
+        registry=default_registry(settings.xai, transport=httpx.MockTransport(quiet_xai), retry_delay=0.0),
+        llm=LLMClient(settings.llm, transport=httpx.MockTransport(counting_llm)),
+        mail_sink=NoopSink(),
+    )
+    assert await worker.tick_scheduled(datetime(2026, 11, 27, 19, 14, tzinfo=timezone.utc)) == 1
+    assert await worker.tick_scheduled(datetime(2026, 11, 27, 19, 20, tzinfo=timezone.utc)) == 0
+    assert llm_calls == 0
+    latest = store.latest_run_for_brief(brief.id)
+    assert latest is not None and latest["state"] == "quiet"
+    assert latest["synth_provider"] == "quiet-short-circuit"
+
+
+@pytest.mark.asyncio
+async def test_resend_failed_deliveries_never_replays_possibly_sent(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    store = Store(settings.db_path)
+    store.upsert_person("u1", email="u1@example.com")
+    store.upsert_person("u2", email="u2@example.com")
+    store.upsert_person("u3", email="u3@example.com")
+    brief = store.sync_curated_briefs(
+        [
+            BriefDefinition(
+                slug="resend-brief",
+                title="Resend Brief",
+                visibility=Visibility.CURATED,
+                archetype=Archetype.TOPIC,
+                sources=SourceSpec(kind="podcast"),
+            )
+        ]
+    )[0]
+    run_id = store.claim_scheduled_run(brief.id, "2026-11-27:slot_a")
+    assert run_id is not None
+    store.finish_run(run_id, state="completed", subject="Hello", rendered_html="<p>Hi</p>")
+    assert store.record_delivery_intent(
+        run_id=run_id, person_sub="u1", recipient_email="u1@example.com", delivery_key=f"{run_id}:u1"
+    )
+    store.finalize_delivery(delivery_key=f"{run_id}:u1", state="sent", mail_id="m1")
+    assert store.record_delivery_intent(
+        run_id=run_id, person_sub="u2", recipient_email="u2@example.com", delivery_key=f"{run_id}:u2"
+    )  # stays possibly_sent
+    assert store.record_delivery_intent(
+        run_id=run_id, person_sub="u3", recipient_email="u3@example.com", delivery_key=f"{run_id}:u3"
+    )
+    store.finalize_delivery(delivery_key=f"{run_id}:u3", state="failed", error="406")
+
+    sink = NoopSink()
+    worker = BriefWorker(settings, store, mail_sink=sink)
+    res = await worker.resend_failed_deliveries(run_id)
+    assert res == {"attempted": 1, "sent": 1, "unknown": 0, "failed": 0}
+    assert [m["to"] for m in sink.sent] == ["u3@example.com"]
+    assert store.recent_deliveries_for_person("u2")[0]["state"] == "possibly_sent"
+    assert store.recent_deliveries_for_person("u3")[0]["state"] == "sent"
+
+
+@pytest.mark.asyncio
+async def test_multisource_brief_fetches_both_and_blocks_curated_newsclip(tmp_path: Path) -> None:
+    # Curated multi-source brief containing newsclip must be rejected.
+    with pytest.raises(ValueError, match="newsclip briefs must be personal"):
+        BriefDefinition(
+            slug="bad-curated-multi",
+            title="Bad Curated Multi",
+            visibility=Visibility.CURATED,
+            archetype=Archetype.TOPIC,
+            sources=[
+                SourceSpec(kind="podcast"),
+                SourceSpec(kind="newsclip", queries=[TopicQuerySpec(key="q1", query="AI chips")]),
+            ],
+        )
+
+    settings = _make_settings(tmp_path)
+    store = Store(settings.db_path)
+    store.upsert_person("alice", email="alice@example.com")
+    brief = store.create_personal_brief(
+        "alice",
+        BriefDefinition(
+            slug="alice-multi",
+            title="Alice Multi",
+            archetype=Archetype.TOPIC,
+            lookback_days=7,
+            sources=[
+                SourceSpec(kind="x_handles", handles=["operator"]),
+                SourceSpec(kind="podcast", shows=["Acquired"]),
+            ],
+        ),
+    )
+
+    pod_payloads: list[dict] = []
+
+    def pod_handler(req: httpx.Request) -> httpx.Response:
+        pod_payloads.append(json.loads(req.content))
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "episodes": [
+                    {
+                        "guid": "ep-1",
+                        "show": "Acquired",
+                        "title": "NVIDIA Deep Dive",
+                        "url": "https://acquired.fm/episodes/nvidia",
+                        "summary": "Deep dive on CUDA moat.",
+                    }
+                ],
+            },
+        )
+
+    def topic_llm(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "output_text": json.dumps(
+                    {
+                        "top_signal": [
+                            {
+                                "headline": "CUDA + B200",
+                                "rationale": "Cross-source signal",
+                                "citation": {
+                                    "author": "Acquired",
+                                    "url": "https://acquired.fm/episodes/nvidia",
+                                    "tone": "bullish",
+                                },
+                            }
+                        ],
+                        "developments": [],
+                        "notable_takes": [],
+                        "jargon": [],
+                        "tickers": ["$NVDA"],
+                        "subject_themes": ["CUDA"],
+                        "failed_sources": [],
+                        "n_new": 2,
+                    }
+                )
+            },
+        )
+
+    worker = BriefWorker(
+        settings,
+        store,
+        registry=default_registry(
+            settings.xai,
+            podcast_settings=PodcastSettings(url="http://podcast.local"),
+            transport=_mock_xai_transport(),
+            podcast_transport=httpx.MockTransport(pod_handler),
+            retry_delay=0.0,
+        ),
+        llm=LLMClient(settings.llm, transport=httpx.MockTransport(topic_llm)),
+        mail_sink=NoopSink(),
+    )
+    run_id = store.enqueue_preview_run(brief.id, "alice")
+    assert await worker.process_one_preview() is True
+    # Podcast adapter received 7-day lookback window (2026-11-20..2026-11-27 style).
+    assert len(pod_payloads) == 1
+    assert pod_payloads[0]["shows"] == ["Acquired"]
+    run = store.get_run(run_id, viewer_sub="alice")
+    assert run is not None and run["state"] == "completed"
+    assert run["n_new"] == 2
+    assert "@Acquired" not in run["rendered_html"]
+    assert "Acquired</a>" in run["rendered_html"]

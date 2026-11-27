@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import smtplib
 import ssl
 import uuid
 from email.message import EmailMessage
-from typing import Protocol
+from typing import Any, Protocol
 
 import httpx
 
@@ -112,6 +113,23 @@ class MCPMailSink:
         self._settings = settings
         self._transport = transport
 
+    @staticmethod
+    def _extract_tool_payload(result: dict[str, Any]) -> dict[str, Any]:
+        structured = result.get("structuredContent")
+        if isinstance(structured, dict):
+            return structured
+        content = result.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    try:
+                        parsed = json.loads(part["text"])
+                        if isinstance(parsed, dict):
+                            return parsed
+                    except json.JSONDecodeError:
+                        continue
+        return result
+
     async def send(
         self,
         *,
@@ -120,7 +138,10 @@ class MCPMailSink:
         html_body: str,
         delivery_key: str,
     ) -> str | None:
-        headers = {"Content-Type": "application/json"}
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
         if self._settings.mcp_bearer_token:
             headers["Authorization"] = f"Bearer {self._settings.mcp_bearer_token}"
         payload = {
@@ -132,7 +153,8 @@ class MCPMailSink:
                 "arguments": {
                     "to": [to],
                     "subject": subject,
-                    "body_html": html_body,
+                    "body": html_body,
+                    "content_type": "HTML",
                     "delivery_key": delivery_key,
                 },
             },
@@ -153,9 +175,18 @@ class MCPMailSink:
             raise RuntimeError(f"mail backend JSON-RPC error: {body['error']}")
         result = body.get("result")
         if isinstance(result, dict):
+            tool_data = self._extract_tool_payload(result)
+            if str(tool_data.get("outcome") or "").lower() == "unknown":
+                raise SendOutcomeUnknown(f"mail backend reported unknown outcome: {tool_data}")
             if result.get("isError"):
                 raise RuntimeError(f"mail backend tool error: {result.get('content', 'rejected')}")
-            return str(result.get("internet_message_id") or delivery_key)
+            if tool_data.get("ok") is False:
+                raise RuntimeError(f"mail backend tool rejected send: {tool_data}")
+            return str(
+                tool_data.get("internet_message_id")
+                or result.get("internet_message_id")
+                or delivery_key
+            )
         return delivery_key
 
 

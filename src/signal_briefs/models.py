@@ -194,12 +194,19 @@ class BriefDefinition(BaseModel):
     owner_sub: str | None = None
     visibility: Visibility = Visibility.PERSONAL
     archetype: Archetype = Archetype.PEOPLE_THEMES
-    sources: SourceSpec
+    sources: list[SourceSpec] = Field(..., min_length=1, max_length=5)
     editorial: EditorialConfig = Field(default_factory=EditorialConfig)
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
     lookback_days: int = Field(default=2, ge=1, le=14)
     archive_target: str | None = None
     enabled: bool = True
+
+    @field_validator("sources", mode="before")
+    @classmethod
+    def _coerce_sources_list(cls, v: object) -> object:
+        if isinstance(v, (SourceSpec, dict)):
+            return [v]
+        return v
 
     @field_validator("slug")
     @classmethod
@@ -211,9 +218,33 @@ class BriefDefinition(BaseModel):
 
     @model_validator(mode="after")
     def _enforce_newsclip_personal_only(self) -> "BriefDefinition":
-        if self.sources.kind == "newsclip" and self.visibility == Visibility.CURATED:
+        if self.visibility == Visibility.CURATED and any(
+            s.kind == "newsclip" for s in self.sources
+        ):
             raise ValueError("newsclip briefs must be personal (owner-scoped paywall sessions)")
         return self
+
+    @property
+    def primary_source(self) -> SourceSpec:
+        return self.sources[0]
+
+    def source_kinds(self) -> list[str]:
+        seen: list[str] = []
+        for s in self.sources:
+            if s.kind not in seen:
+                seen.append(s.kind)
+        return seen
+
+    def estimated_calls(self) -> int:
+        return sum(s.estimated_calls() for s in self.sources)
+
+    def total_handles(self) -> int:
+        return sum(len(s.handles) for s in self.sources if s.kind == "x_handles")
+
+    def total_queries(self) -> int:
+        return sum(
+            len(s.queries) for s in self.sources if s.kind in {"x_topics", "xai_web", "newsclip"}
+        )
 
 
 # ---------- Source adapter output contracts -------------------------------

@@ -159,8 +159,9 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                     "title": b.title,
                     "visibility": b.visibility.value,
                     "archetype": b.archetype.value,
-                    "source_kind": b.sources.kind,
-                    "source_count": b.sources.estimated_calls(),
+                    "source_kind": b.primary_source.kind,
+                    "source_kinds": b.source_kinds(),
+                    "source_count": b.estimated_calls(),
                     "enabled": b.enabled,
                     "subscribed": entry["sub_enabled"],
                     "slot_mode": entry["slot_mode"],
@@ -359,11 +360,18 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
             )
         except (PermissionDeniedError, StoreError, ValueError) as exc:
             raise ToolError(str(exc)) from exc
-        return {"ok": True, "brief_id": b.id, "slug": b.slug, "enabled": enabled}
+        out: dict[str, Any] = {"ok": True, "brief_id": b.id, "slug": b.slug, "enabled": enabled}
+        person = store.get_person(sub)
+        if enabled and (not person or not str(person.get("email") or "").strip()):
+            out["warning"] = (
+                "No email on profile yet — sign in once via the Signal Briefs web UI "
+                "to activate scheduled email delivery."
+            )
+        return out
 
     @server.tool(
         name="briefs_create",
-        description="Create a new personal scheduled brief (supports x_handles, x_topics, xai_web, newsclip, podcast and people_themes, gauge, topic archetypes).",
+        description="Create a new personal scheduled brief (supports single or multi-source specs across x_handles, x_topics, xai_web, newsclip, podcast).",
         annotations={"openWorldHint": False},
     )
     def briefs_create(
@@ -372,9 +380,15 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
             Literal["people_themes", "gauge", "topic"], Field(description="Brief archetype")
         ],
         source_kind: Annotated[
-            Literal["x_handles", "x_topics", "xai_web", "newsclip", "podcast"],
-            Field(description="Source adapter kind"),
-        ],
+            Literal["x_handles", "x_topics", "xai_web", "newsclip", "podcast"] | None,
+            Field(description="Primary source adapter kind (omit when providing `sources` list)"),
+        ] = None,
+        sources: Annotated[
+            list[dict[str, Any]] | None,
+            Field(
+                description="Optional list of 1-5 SourceSpec objects for multi-source briefs (overrides flat source_kind/handles/queries)"
+            ),
+        ] = None,
         handles: Annotated[list[str] | None, Field(description="X handles (for x_handles)")] = None,
         queries: Annotated[
             list[dict[str, Any]] | None,
@@ -420,14 +434,21 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
             for idx, h in enumerate(hours)
         ]
         try:
-            parsed_queries = [TopicQuerySpec.model_validate(q) for q in (queries or [])]
-            sources = SourceSpec(
-                kind=source_kind,
-                handles=handles or [],
-                queries=parsed_queries,
-                providers=providers or [],
-                shows=shows or [],
-            )
+            if sources is not None:
+                parsed_sources = [SourceSpec.model_validate(s) for s in sources]
+            else:
+                if source_kind is None:
+                    raise ValueError("Provide either `source_kind` or `sources`.")
+                parsed_queries = [TopicQuerySpec.model_validate(q) for q in (queries or [])]
+                parsed_sources = [
+                    SourceSpec(
+                        kind=source_kind,
+                        handles=handles or [],
+                        queries=parsed_queries,
+                        providers=providers or [],
+                        shows=shows or [],
+                    )
+                ]
             ed_defaults = EditorialConfig()
             editorial = EditorialConfig(
                 focus=focus.strip() or ed_defaults.focus,
@@ -441,7 +462,7 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                 owner_sub=sub,
                 visibility=Visibility.PERSONAL,
                 archetype=Archetype(archetype),
-                sources=sources,
+                sources=parsed_sources,
                 editorial=editorial,
                 schedule=ScheduleConfig(
                     timezone=timezone_name,
@@ -462,15 +483,26 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
 
     @server.tool(
         name="briefs_update",
-        description="Update an owned personal brief (handles, queries, editorial focus, schedule, or enabled state).",
+        description="Update an owned personal brief (sources, handles, queries, providers, shows, editorial, schedule, or enabled state).",
         annotations={"idempotentHint": True, "openWorldHint": False},
     )
     def briefs_update(
         slug: Annotated[str, Field(description="Slug of your personal brief")],
         title: Annotated[str | None, Field()] = None,
+        sources: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="Optional replacement list of 1-5 SourceSpec objects"),
+        ] = None,
         handles: Annotated[list[str] | None, Field()] = None,
         queries: Annotated[list[dict[str, Any]] | None, Field()] = None,
+        providers: Annotated[list[str] | None, Field()] = None,
+        shows: Annotated[list[str] | None, Field()] = None,
         focus: Annotated[str | None, Field()] = None,
+        signal_bar: Annotated[str | None, Field()] = None,
+        noise_filter: Annotated[str | None, Field()] = None,
+        timezone_name: Annotated[str | None, Field()] = None,
+        fire_hours: Annotated[list[int] | None, Field()] = None,
+        day_pattern: Annotated[Literal["daily", "weekdays", "market_week"] | None, Field()] = None,
         enabled: Annotated[bool | None, Field()] = None,
     ) -> dict[str, Any]:
         sub = _caller()
@@ -478,24 +510,70 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
             existing = _resolve_brief_for_caller(store, sub, slug=slug)
             if existing.visibility != Visibility.PERSONAL or existing.owner_sub != sub:
                 raise PermissionDeniedError("Only your own personal briefs can be updated.")
-            new_sources = existing.sources.model_copy(
+            if sources is not None:
+                new_sources = [SourceSpec.model_validate(s) for s in sources]
+            else:
+                primary = existing.primary_source.model_copy(
+                    update={
+                        "handles": handles if handles is not None else existing.primary_source.handles,
+                        "queries": [TopicQuerySpec.model_validate(q) for q in queries]
+                        if queries is not None
+                        else existing.primary_source.queries,
+                        "providers": providers
+                        if providers is not None
+                        else existing.primary_source.providers,
+                        "shows": shows if shows is not None else existing.primary_source.shows,
+                    }
+                )
+                SourceSpec.model_validate(primary.model_dump())
+                new_sources = [primary, *existing.sources[1:]]
+
+            new_editorial = existing.editorial.model_copy(
                 update={
-                    "handles": handles if handles is not None else existing.sources.handles,
-                    "queries": [TopicQuerySpec.model_validate(q) for q in queries]
-                    if queries is not None
-                    else existing.sources.queries,
+                    "focus": focus.strip() if focus is not None else existing.editorial.focus,
+                    "signal_bar": signal_bar.strip()
+                    if signal_bar is not None
+                    else existing.editorial.signal_bar,
+                    "noise_filter": noise_filter.strip()
+                    if noise_filter is not None
+                    else existing.editorial.noise_filter,
                 }
             )
-            # Re-validate source constraints
-            SourceSpec.model_validate(new_sources.model_dump())
-            new_editorial = existing.editorial.model_copy(
-                update={"focus": focus.strip() if focus is not None else existing.editorial.focus}
-            )
-            patched = existing.model_copy(
-                update={
+            new_schedule = existing.schedule
+            if timezone_name is not None or fire_hours is not None or day_pattern is not None:
+                tz = timezone_name if timezone_name is not None else existing.schedule.timezone
+                try:
+                    ZoneInfo(tz)
+                except (ValueError, ZoneInfoNotFoundError) as exc:
+                    raise ValueError(f"Invalid timezone: {tz}") from exc
+                if fire_hours is not None:
+                    if not (1 <= len(fire_hours) <= 2):
+                        raise ValueError("fire_hours must contain 1 or 2 hours.")
+                    slots = [
+                        ScheduleSlot(
+                            key="slot_a" if idx == 0 else "slot_b",
+                            hour=h,
+                            minute=0,
+                            label="AM" if h < 12 else "PM",
+                        )
+                        for idx, h in enumerate(fire_hours)
+                    ]
+                else:
+                    slots = existing.schedule.slots
+                new_schedule = ScheduleConfig(
+                    timezone=tz,
+                    slots=slots,
+                    day_pattern=DayPattern(day_pattern)
+                    if day_pattern is not None
+                    else existing.schedule.day_pattern,
+                )
+            patched = BriefDefinition.model_validate(
+                {
+                    **existing.model_dump(),
                     "title": title.strip() if title is not None else existing.title,
-                    "sources": new_sources,
-                    "editorial": new_editorial,
+                    "sources": [s.model_dump() for s in new_sources],
+                    "editorial": new_editorial.model_dump(),
+                    "schedule": new_schedule.model_dump(),
                     "enabled": enabled if enabled is not None else existing.enabled,
                 }
             )

@@ -395,3 +395,51 @@ def test_account_controlled_text_is_escaped(
     assert "<svg onload=alert(1)>" not in after.text
     assert "&lt;svg onload=alert(1)&gt;" in after.text
     assert "&lt;b&gt;Bold&lt;/b&gt; &amp; &quot;quoted&quot;" in after.text
+
+
+def test_web_editor_preserves_shows_providers_and_extra_sources(tmp_path: Path) -> None:
+    client, store, _curated = _make_client(tmp_path)
+    store.upsert_person("alice", email="alice@example.com")
+    created = store.create_personal_brief(
+        "alice",
+        BriefDefinition(
+            slug="alice-blend",
+            title="Alice Blend",
+            archetype=Archetype.TOPIC,
+            sources=[
+                SourceSpec(kind="podcast", shows=["Acquired", "BG2"]),
+                SourceSpec(kind="x_handles", handles=["alpha_handle"]),
+            ],
+        ),
+    )
+
+    edit_page = client.get(f"/connections/?view=edit&id={created.id}", headers={"X-Test-Sub": "alice"})
+    assert edit_page.status_code == 200
+    assert "Acquired" in edit_page.text
+    assert "additional source(s)" in edit_page.text
+
+    save = client.post(
+        f"/connections/briefs/{created.id}",
+        headers={
+            "X-Test-Sub": "alice",
+            "Origin": "https://briefs.example.com",
+            "Accept": "application/json",
+        },
+        data={
+            "title": "Alice Blend Updated",
+            "archetype": "topic",
+            "source_kind": "podcast",
+            "shows": "Acquired\nDwarkesh Podcast",
+            "schedule_timezone": "UTC",
+            "slot_a_hour": "8",
+            "day_pattern": "daily",
+        },
+    )
+    assert save.status_code == 200
+    reloaded = store.get_brief(created.id, viewer_sub="alice")
+    assert reloaded is not None
+    assert reloaded.title == "Alice Blend Updated"
+    assert len(reloaded.sources) == 2
+    assert reloaded.sources[0].shows == ["Acquired", "Dwarkesh Podcast"]
+    assert reloaded.sources[1].kind == "x_handles"
+    assert reloaded.sources[1].handles == ["alpha_handle"]

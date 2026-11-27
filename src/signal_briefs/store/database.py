@@ -297,7 +297,21 @@ class Store:
     # ---------- Briefs ----------------------------------------------------
 
     @staticmethod
-    def _row_to_brief(row: sqlite3.Row) -> BriefDefinition:
+    def _dump_sources(sources: list[SourceSpec]) -> str:
+        """Persist single-source briefs as a JSON object (0.5.0-compatible) and multi-source as a JSON array."""
+        if len(sources) == 1:
+            return sources[0].model_dump_json()
+        return json.dumps([s.model_dump(mode="json") for s in sources])
+
+    @staticmethod
+    def _load_sources(raw_json: str) -> list[SourceSpec]:
+        parsed = json.loads(raw_json)
+        if isinstance(parsed, list):
+            return [SourceSpec.model_validate(item) for item in parsed]
+        return [SourceSpec.model_validate(parsed)]
+
+    @classmethod
+    def _row_to_brief(cls, row: sqlite3.Row) -> BriefDefinition:
         return BriefDefinition(
             id=row["id"],
             slug=row["slug"],
@@ -306,7 +320,7 @@ class Store:
             title=row["title"],
             description=row["description"],
             archetype=Archetype(row["archetype"]),
-            sources=SourceSpec.model_validate_json(row["sources_json"]),
+            sources=cls._load_sources(row["sources_json"]),
             editorial=EditorialConfig.model_validate_json(row["editorial_json"]),
             schedule=ScheduleConfig.model_validate_json(row["schedule_json"]),
             lookback_days=int(row["lookback_days"]),
@@ -337,7 +351,7 @@ class Store:
                             b.title,
                             b.description,
                             b.archetype.value,
-                            b.sources.model_dump_json(),
+                            self._dump_sources(b.sources),
                             b.editorial.model_dump_json(),
                             b.schedule.model_dump_json(),
                             b.lookback_days,
@@ -362,7 +376,7 @@ class Store:
                             b.title,
                             b.description,
                             b.archetype.value,
-                            b.sources.model_dump_json(),
+                            self._dump_sources(b.sources),
                             b.editorial.model_dump_json(),
                             b.schedule.model_dump_json(),
                             b.lookback_days,
@@ -386,12 +400,9 @@ class Store:
         max_handles: int = 20,
         max_queries: int = 5,
     ) -> BriefDefinition:
-        if brief.sources.kind == "x_handles" and len(brief.sources.handles) > max_handles:
+        if brief.total_handles() > max_handles:
             raise QuotaExceededError(f"maximum {max_handles} handles per brief")
-        if (
-            brief.sources.kind in {"x_topics", "xai_web", "newsclip"}
-            and len(brief.sources.queries) > max_queries
-        ):
+        if brief.total_queries() > max_queries:
             raise QuotaExceededError(f"maximum {max_queries} queries per brief")
 
         now = _now_iso()
@@ -420,7 +431,7 @@ class Store:
                     brief.title,
                     brief.description,
                     brief.archetype.value,
-                    brief.sources.model_dump_json(),
+                    self._dump_sources(brief.sources),
                     brief.editorial.model_dump_json(),
                     brief.schedule.model_dump_json(),
                     brief.lookback_days,
@@ -450,12 +461,9 @@ class Store:
         max_handles: int = 20,
         max_queries: int = 5,
     ) -> BriefDefinition:
-        if brief.sources.kind == "x_handles" and len(brief.sources.handles) > max_handles:
+        if brief.total_handles() > max_handles:
             raise QuotaExceededError(f"maximum {max_handles} handles per brief")
-        if (
-            brief.sources.kind in {"x_topics", "xai_web", "newsclip"}
-            and len(brief.sources.queries) > max_queries
-        ):
+        if brief.total_queries() > max_queries:
             raise QuotaExceededError(f"maximum {max_queries} queries per brief")
 
         now = _now_iso()
@@ -475,7 +483,7 @@ class Store:
                     brief.title,
                     brief.description,
                     brief.archetype.value,
-                    brief.sources.model_dump_json(),
+                    self._dump_sources(brief.sources),
                     brief.editorial.model_dump_json(),
                     brief.schedule.model_dump_json(),
                     brief.lookback_days,
@@ -768,7 +776,7 @@ class Store:
                 """,
                 (person_sub, person_sub, one_day_ago),
             ).fetchone()
-            estimated = SourceSpec.model_validate_json(b["sources_json"]).estimated_calls()
+            estimated = sum(s.estimated_calls() for s in self._load_sources(b["sources_json"]))
             used = int(used_row["total"]) if used_row else 0
             if used + estimated > daily_source_call_budget:
                 raise QuotaExceededError("daily source call budget exceeded")
@@ -1111,3 +1119,85 @@ class Store:
             if row["person_sub"] != viewer_sub:
                 raise PermissionDeniedError("cannot view another user's builder job")
             return dict(row)
+
+    # ---------- Recovery & Delivery Retry ---------------------------------
+
+    def reap_stale_running(
+        self,
+        *,
+        max_age_minutes: int = 0,
+        reason: str = "worker restarted during execution",
+    ) -> tuple[int, int]:
+        """Transition orphaned `running` runs and builder jobs to `failed`.
+
+        Pass `max_age_minutes=0` on worker startup to reap all left-over `running` rows
+        from a previous process; pass e.g. `30` during periodic ticks.
+        """
+        now = _now_iso()
+        cutoff = (
+            (datetime.now(timezone.utc) - timedelta(minutes=max_age_minutes)).isoformat()
+            if max_age_minutes > 0
+            else None
+        )
+        with self.connect(immediate=True) as conn:
+            if cutoff is None:
+                r_cur = conn.execute(
+                    """
+                    UPDATE runs
+                    SET state = 'failed', error = ?, finished_at = ?
+                    WHERE state = 'running'
+                    """,
+                    (reason[:500], now),
+                )
+                j_cur = conn.execute(
+                    """
+                    UPDATE builder_jobs
+                    SET state = 'failed', error = ?, finished_at = ?
+                    WHERE state = 'running'
+                    """,
+                    (reason[:400], now),
+                )
+            else:
+                r_cur = conn.execute(
+                    """
+                    UPDATE runs
+                    SET state = 'failed', error = ?, finished_at = ?
+                    WHERE state = 'running' AND created_at < ?
+                    """,
+                    (reason[:500], now, cutoff),
+                )
+                j_cur = conn.execute(
+                    """
+                    UPDATE builder_jobs
+                    SET state = 'failed', error = ?, finished_at = ?
+                    WHERE state = 'running' AND created_at < ?
+                    """,
+                    (reason[:400], now, cutoff),
+                )
+            return r_cur.rowcount, j_cur.rowcount
+
+    def failed_deliveries_for_run(self, run_id: str) -> list[dict[str, Any]]:
+        """Return only definitively `failed` deliveries for `run_id` (never `sent`/`possibly_sent`)."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM deliveries
+                WHERE run_id = ? AND state = 'failed'
+                ORDER BY id ASC
+                """,
+                (run_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def claim_failed_delivery_for_retry(self, delivery_key: str) -> bool:
+        """Atomically transition a `failed` delivery to `possibly_sent` before retrying transport."""
+        with self.connect(immediate=True) as conn:
+            cur = conn.execute(
+                """
+                UPDATE deliveries
+                SET state = 'possibly_sent', error = ''
+                WHERE delivery_key = ? AND state = 'failed'
+                """,
+                (delivery_key,),
+            )
+            return cur.rowcount == 1

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..models import BriefDefinition, DayPattern, ScheduleSlot
@@ -32,20 +32,41 @@ def _day_pattern_allows(local_dt: datetime, slot_label: str, pattern: DayPattern
 def due_slots_for_brief(
     brief: BriefDefinition,
     now_utc: datetime,
+    *,
+    grace_minutes: int = 30,
 ) -> list[tuple[ScheduleSlot, str, datetime]]:
-    """Return `[(slot, canonical_slot_key, local_dt)]` due at `now_utc` (minute precision)."""
+    """Return `[(slot, canonical_slot_key, local_dt)]` due at `now_utc` within `grace_minutes`.
+
+    Using a bounded catch-up window (default 30 min) prevents missed runs when a preview,
+    builder job, or container restart overlaps `:00`. The unique index on
+    `runs(brief_id, slot_key)` ensures at-most-once execution per slot.
+    """
     if not brief.enabled:
         return []
     tz = _safe_tz(brief.schedule.timezone)
     local_dt = now_utc.astimezone(tz)
+    grace = timedelta(minutes=max(1, grace_minutes))
+    candidate_dates = [local_dt.date()]
+    if local_dt.hour == 0 and local_dt.minute < grace_minutes:
+        candidate_dates.append(local_dt.date() - timedelta(days=1))
+
     out: list[tuple[ScheduleSlot, str, datetime]] = []
-    for slot in brief.schedule.slots:
-        if local_dt.hour != slot.hour or local_dt.minute != slot.minute:
-            continue
-        if not _day_pattern_allows(local_dt, slot.label, brief.schedule.day_pattern):
-            continue
-        slot_key = f"{local_dt.date().isoformat()}:{slot.key}"
-        out.append((slot, slot_key, local_dt))
+    seen_keys: set[str] = set()
+    for day in candidate_dates:
+        for slot in brief.schedule.slots:
+            slot_dt = datetime(
+                day.year, day.month, day.day, slot.hour, slot.minute, tzinfo=tz
+            )
+            delta = local_dt - slot_dt
+            if not (timedelta(0) <= delta < grace):
+                continue
+            if not _day_pattern_allows(slot_dt, slot.label, brief.schedule.day_pattern):
+                continue
+            slot_key = f"{day.isoformat()}:{slot.key}"
+            if slot_key in seen_keys:
+                continue
+            seen_keys.add(slot_key)
+            out.append((slot, slot_key, slot_dt))
     return out
 
 

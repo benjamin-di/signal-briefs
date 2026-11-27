@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Protocol
+import asyncio
+from typing import Callable, Protocol
 
 from ..models import DateWindow, FilteredSources, SourceItem, SourceResult, SourceSpec
 
@@ -43,6 +44,24 @@ class SourceRegistry:
         owner_sub: str | None = None,
     ) -> list[SourceResult]:
         return await self.get(spec.kind).fetch(spec, window, owner_sub=owner_sub)
+
+    async def fetch_all(
+        self,
+        specs: list[SourceSpec],
+        window_for_spec: Callable[[SourceSpec], DateWindow],
+        *,
+        owner_sub: str | None = None,
+    ) -> list[SourceResult]:
+        """Fetch one or more SourceSpecs concurrently and flatten results in order."""
+        if len(specs) == 1:
+            return await self.fetch(specs[0], window_for_spec(specs[0]), owner_sub=owner_sub)
+        batches = await asyncio.gather(
+            *(self.fetch(sp, window_for_spec(sp), owner_sub=owner_sub) for sp in specs)
+        )
+        out: list[SourceResult] = []
+        for batch in batches:
+            out.extend(batch)
+        return out
 
 
 def filter_sources(
@@ -85,7 +104,7 @@ def filter_sources(
         filtered.append(
             SourceResult(
                 key=res.key,
-                summary=res.summary,
+                summary=res.summary if kept_items else "",
                 items=kept_items,
                 error=res.error,
             )

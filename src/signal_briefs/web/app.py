@@ -21,8 +21,8 @@ from starlette.applications import Starlette
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
-from starlette.routing import Mount, Route
-from starlette.types import Receive, Scope, Send
+from starlette.routing import Route
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from ..build_identity import BUILD
 from ..config import Settings
@@ -296,7 +296,7 @@ def create_app(
                 f'<div class="card-head"><div><h2>{html.escape(b.title)}</h2>'
                 '<div class="meta-tags">'
                 f'<span class="meta-tag">{html.escape(b.archetype.value)}</span>'
-                f'<span class="meta-tag">{html.escape(b.sources.kind)}</span>'
+                f'<span class="meta-tag">{html.escape(" + ".join(b.source_kinds()))}</span>'
                 f"</div></div>{pill}</div>"
                 f'<p class="muted small">{html.escape(b.description or b.editorial.focus)}</p>'
                 f'<p class="muted small">Schedule ({html.escape(tz)}): {html.escape(slots_str)} · {html.escape(last_meta)}</p>'
@@ -358,18 +358,22 @@ def create_app(
         title_val = brief.title if brief else ""
         desc_val = brief.description if brief else ""
         arch_val = brief.archetype.value if brief else Archetype.PEOPLE_THEMES.value
-        kind_val = brief.sources.kind if brief else "x_handles"
-        handles_val = "\n".join(brief.sources.handles) if brief else ""
+        primary_src = brief.primary_source if brief else None
+        extra_sources = brief.sources[1:] if brief and len(brief.sources) > 1 else []
+        kind_val = primary_src.kind if primary_src else "x_handles"
+        handles_val = "\n".join(primary_src.handles) if primary_src else ""
         tmpl_val = (
-            brief.sources.query_template if brief else "latest substantive posts from @{handle}"
+            primary_src.query_template if primary_src else "latest substantive posts from @{handle}"
         )
-        excl_val = ", ".join(brief.sources.excluded_handles) if brief else "grok"
+        excl_val = ", ".join(primary_src.excluded_handles) if primary_src else "grok"
+        providers_val = ", ".join(primary_src.providers) if primary_src else ""
+        shows_val = "\n".join(primary_src.shows) if primary_src else ""
         queries_val = (
             "\n".join(
                 f"{q.key} | {'counter' if q.is_counter_evidence else 'main'} | {q.query}"
-                for q in brief.sources.queries
+                for q in primary_src.queries
             )
-            if brief
+            if primary_src
             else ""
         )
         ed = brief.editorial if brief else EditorialConfig()
@@ -384,17 +388,30 @@ def create_app(
         health_html = ""
         if brief is not None:
             hmap = store.get_source_health(brief.id)
-            keys = (
-                brief.sources.handles
-                if brief.sources.kind == "x_handles"
-                else [q.key for q in brief.sources.queries]
-            )
+            keys: list[str] = []
+            for src in brief.sources:
+                if src.kind == "x_handles":
+                    keys.extend(src.handles)
+                elif src.kind == "podcast" and not src.queries:
+                    keys.append("podcasts")
+                else:
+                    keys.extend(q.key for q in src.queries)
             if keys:
                 chips = "".join(
                     f'<span class="chip">{html.escape(k)} {_health_pill(hmap.get(k))}</span>'
                     for k in keys
                 )
                 health_html = f'<div class="panel"><h3>Source Health</h3><div class="chips">{chips}</div></div>'
+
+        extra_sources_note = ""
+        if extra_sources:
+            extra_labels = ", ".join(html.escape(s.kind) for s in extra_sources)
+            extra_sources_note = (
+                '<div class="callout info">'
+                f"<p>This brief also includes {len(extra_sources)} additional source(s) "
+                f"(<b>{extra_labels}</b>) configured via MCP/TOML. Saving changes below edits "
+                "the primary source and preserves those additional sources intact.</p></div>"
+            )
 
         builder_panel = ""
         if not is_edit:
@@ -471,7 +488,12 @@ def create_app(
             '<div class="field"><label for="b-queries">Topic queries (one per line: <code>key | main|counter | query text</code>)</label>'
             f'<textarea id="b-queries" name="queries" rows="5" placeholder="procurement | main | Firsthand GPU rental reports...&#10;easing | counter | Evidence scarcity is easing...">{html.escape(queries_val)}</textarea></div>'
             f'<div class="field"><label for="b-excl">Excluded handles</label><input id="b-excl" name="excluded_handles" value="{html.escape(excl_val, quote=True)}"></div>'
-            '<div class="field"><label for="b-focus">Editorial focus</label>'
+            '<div class="row-2">'
+            f'<div class="field"><label for="b-providers">Newsclip providers (comma-separated, optional)</label><input id="b-providers" name="providers" placeholder="ft, wsj, bloomberg" value="{html.escape(providers_val, quote=True)}"></div>'
+            f'<div class="field"><label for="b-shows">Podcast shows (one per line or comma-separated, optional)</label><textarea id="b-shows" name="shows" rows="2" placeholder="All shows if blank">{html.escape(shows_val)}</textarea></div>'
+            "</div>"
+            + extra_sources_note
+            + '<div class="field"><label for="b-focus">Editorial focus</label>'
             f'<textarea id="b-focus" name="focus" rows="2">{html.escape(ed.focus)}</textarea></div>'
             '<div class="row-2">'
             f'<div class="field"><label for="b-signal">Top-signal bar</label><input id="b-signal" name="signal_bar" value="{html.escape(ed.signal_bar, quote=True)}"></div>'
@@ -690,7 +712,11 @@ def create_app(
         return RedirectResponse("/connections/?view=briefs", status_code=303)
 
     def _parse_brief_form(
-        form: Any, *, owner_sub: str, existing_slug: str | None = None
+        form: Any,
+        *,
+        owner_sub: str,
+        existing_slug: str | None = None,
+        extra_sources: list[SourceSpec] | None = None,
     ) -> BriefDefinition:
         title = str(form.get("title") or "").strip()
         desc = str(form.get("description") or "").strip()
@@ -700,6 +726,10 @@ def create_app(
         handles = [h.strip().lstrip("@") for h in raw_handles if h.strip()]
         raw_excl = re.split(r"[\n,]+", str(form.get("excluded_handles") or "grok"))
         excluded = [h.strip().lstrip("@") for h in raw_excl if h.strip()]
+        raw_providers = re.split(r"[\n,]+", str(form.get("providers") or ""))
+        providers = [p.strip() for p in raw_providers if p.strip()]
+        raw_shows = re.split(r"[\n,]+", str(form.get("shows") or ""))
+        shows = [s.strip() for s in raw_shows if s.strip()]
 
         queries: list[TopicQuerySpec] = []
         for idx, line in enumerate(str(form.get("queries") or "").splitlines(), start=1):
@@ -719,7 +749,7 @@ def create_app(
             else:
                 queries.append(TopicQuerySpec(key=f"q{idx}", query=stripped))
 
-        sources = SourceSpec(
+        primary_source = SourceSpec(
             kind=kind,  # type: ignore[arg-type]
             handles=handles,
             query_template=str(
@@ -727,7 +757,10 @@ def create_app(
             ).strip(),
             queries=queries,
             excluded_handles=excluded,
+            providers=providers,
+            shows=shows,
         )
+        all_sources = [primary_source, *(extra_sources or [])]
         editorial = EditorialConfig(
             focus=str(form.get("focus") or EditorialConfig().focus).strip(),
             signal_bar=str(form.get("signal_bar") or EditorialConfig().signal_bar).strip(),
@@ -759,7 +792,7 @@ def create_app(
             owner_sub=owner_sub,
             visibility=Visibility.PERSONAL,
             archetype=archetype,
-            sources=sources,
+            sources=all_sources,
             editorial=editorial,
             schedule=schedule,
         )
@@ -813,7 +846,10 @@ def create_app(
             if existing is None:
                 return JSONResponse({"error": "brief not found"}, status_code=404)
             updated = _parse_brief_form(
-                form, owner_sub=str(person["subject"]), existing_slug=existing.slug
+                form,
+                owner_sub=str(person["subject"]),
+                existing_slug=existing.slug,
+                extra_sources=existing.sources[1:] if len(existing.sources) > 1 else None,
             )
             store.update_personal_brief(
                 str(person["subject"]),
@@ -1037,9 +1073,10 @@ def create_app(
         routes.extend(auth.routes())
 
     mcp_lifespan = None
+    mcp_guarded: ASGIApp | None = None
     if settings.serve.mcp_bearer_token:
         mcp_server = create_mcp(settings, store)
-        mcp_asgi = mcp_server.http_app(path="/")
+        mcp_asgi = mcp_server.http_app(path="/mcp", stateless_http=True, json_response=True)
         expected_token = settings.serve.mcp_bearer_token
 
         async def _guarded_mcp(scope: Scope, receive: Receive, send: Send) -> None:
@@ -1065,11 +1102,11 @@ def create_app(
                 return
             tok = person_context.set(subject)
             try:
-                await mcp_asgi(scope, receive, send)
+                await mcp_asgi(dict(scope, path="/mcp"), receive, send)
             finally:
                 person_context.reset(tok)
 
-        routes.append(Mount("/mcp", app=_guarded_mcp))
+        mcp_guarded = _guarded_mcp
 
         @asynccontextmanager
         async def _lifespan(_app: Starlette):
@@ -1079,6 +1116,20 @@ def create_app(
         mcp_lifespan = _lifespan
 
     app = Starlette(routes=routes, lifespan=mcp_lifespan)
+    if mcp_guarded is not None:
+        guarded = mcp_guarded
+
+        class _MCPDispatchMiddleware:
+            def __init__(self, inner: ASGIApp) -> None:
+                self.inner = inner
+
+            async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+                if scope["type"] == "http" and scope.get("path") in ("/mcp", "/mcp/"):
+                    await guarded(scope, receive, send)
+                    return
+                await self.inner(scope, receive, send)
+
+        app.add_middleware(_MCPDispatchMiddleware)
     if settings.serve.allowed_hosts:
         app.add_middleware(
             TrustedHostMiddleware,

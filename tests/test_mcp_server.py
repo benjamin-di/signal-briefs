@@ -177,7 +177,7 @@ async def test_mcp_tool_surface_reports_and_crud(tmp_path: Path) -> None:
                 .content[0]
                 .text
             )
-            assert updated["brief"]["sources"]["handles"] == ["alpha", "beta", "gamma"]
+            assert updated["brief"]["sources"][0]["handles"] == ["alpha", "beta", "gamma"]
 
             prev = json.loads(
                 (await client.call_tool("briefs_preview", {"slug": alice_slug})).content[0].text
@@ -220,13 +220,19 @@ async def test_mcp_tool_surface_reports_and_crud(tmp_path: Path) -> None:
 def test_http_mcp_auth_boundary(tmp_path: Path) -> None:
     settings, store, _curated = _seed_store(tmp_path)
     app = create_app(settings, store)
-    with TestClient(app) as client:
-        # Missing bearer -> 401
+    valid_headers = {
+        "Authorization": f"Bearer {'a' * 40}",
+        "X-Fleet-Subject": "alice",
+        "Accept": "application/json, text/event-stream",
+    }
+    with TestClient(app, follow_redirects=False) as client:
+        # Missing bearer -> 401 (no 307 redirect on exact /mcp)
+        assert client.post("/mcp", json={}).status_code == 401
         assert client.post("/mcp/", json={}).status_code == 401
         # Wrong bearer -> 401
         assert (
             client.post(
-                "/mcp/",
+                "/mcp",
                 headers={"Authorization": "Bearer wrong", "X-Fleet-Subject": "alice"},
                 json={},
             ).status_code
@@ -235,9 +241,102 @@ def test_http_mcp_auth_boundary(tmp_path: Path) -> None:
         # Valid bearer but missing X-Fleet-Subject -> 400
         assert (
             client.post(
-                "/mcp/",
+                "/mcp",
                 headers={"Authorization": f"Bearer {'a' * 40}"},
                 json={},
             ).status_code
             == 400
         )
+        # Untrusted Host -> 400
+        assert (
+            client.post(
+                "/mcp",
+                headers={**valid_headers, "Host": "evil.example"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            ).status_code
+            == 400
+        )
+        # Exact POST /mcp (and /mcp/) returns 200 JSON-RPC with all 11 tools, zero 307 redirects.
+        for path in ("/mcp", "/mcp/"):
+            resp = client.post(
+                path,
+                headers=valid_headers,
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            )
+            assert resp.status_code == 200
+            tools = resp.json()["result"]["tools"]
+            assert {t["name"] for t in tools} == EXPECTED_TOOLS
+
+
+@pytest.mark.asyncio
+async def test_mcp_multisource_and_empty_email_warning(tmp_path: Path) -> None:
+    settings, store, _curated = _seed_store(tmp_path)
+    mcp = create_mcp(settings, store)
+
+    # Charlie has never logged in via browser -> email is empty -> warning on subscribe.
+    tok = person_context.set("charlie-no-email")
+    try:
+        async with Client(mcp) as client:
+            sub = json.loads(
+                (
+                    await client.call_tool(
+                        "briefs_subscribe",
+                        {"slug": "compute-watch", "enabled": True},
+                    )
+                )
+                .content[0]
+                .text
+            )
+            assert sub["ok"] is True
+            assert "warning" in sub and "No email" in sub["warning"]
+
+            created = json.loads(
+                (
+                    await client.call_tool(
+                        "briefs_create",
+                        {
+                            "title": "AI Investing Blend",
+                            "archetype": "topic",
+                            "sources": [
+                                {"kind": "x_handles", "handles": ["alpha"]},
+                                {"kind": "podcast", "shows": ["Acquired"]},
+                            ],
+                            "timezone_name": "Asia/Hong_Kong",
+                            "fire_hours": [8],
+                        },
+                    )
+                )
+                .content[0]
+                .text
+            )
+            slug = created["brief"]["slug"]
+            assert len(created["brief"]["sources"]) == 2
+
+            updated = json.loads(
+                (
+                    await client.call_tool(
+                        "briefs_update",
+                        {
+                            "slug": slug,
+                            "fire_hours": [9, 21],
+                            "day_pattern": "weekdays",
+                        },
+                    )
+                )
+                .content[0]
+                .text
+            )
+            assert [s["hour"] for s in updated["brief"]["schedule"]["slots"]] == [9, 21]
+            assert updated["brief"]["schedule"]["day_pattern"] == "weekdays"
+            assert len(updated["brief"]["sources"]) == 2
+
+            # Empty or >5 sources in briefs_update must be rejected by BriefDefinition validation.
+            with pytest.raises(ToolError):
+                await client.call_tool("briefs_update", {"slug": slug, "sources": []})
+            with pytest.raises(ToolError):
+                await client.call_tool(
+                    "briefs_update",
+                    {"slug": slug, "sources": [{"kind": "podcast"}] * 6},
+                )
+    finally:
+        person_context.reset(tok)

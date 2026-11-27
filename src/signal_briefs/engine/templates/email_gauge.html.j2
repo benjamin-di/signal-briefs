@@ -21,20 +21,20 @@
 <h2 class="rule" style="margin:18px 0 8px 0;font-size:16px;font-weight:600;border-bottom:1px solid #dce1e5;padding-bottom:4px;">Top signal</h2>
 <ul style="margin:0 0 14px 18px;padding:0;">
 {% for ts in brief.top_signal %}
-  <li style="margin-bottom:8px;"><b>{{ ts.headline }}</b> {{ tone_mark(ts.citation.tone) }}<br><span class="secondary" style="color:#444;">{{ ts.rationale }}</span><br><a href="{{ ts.citation.url }}" style="color:#1a73e8;text-decoration:none;">@{{ ts.citation.author }}</a></li>
+  <li style="margin-bottom:8px;"><b>{{ ts.headline }}</b> {{ tone_mark(ts.citation.tone) }}<br><span class="secondary" style="color:#444;">{{ ts.rationale }}</span><br><a href="{{ ts.citation.url }}" style="color:#1a73e8;text-decoration:none;">{{ format_author(ts.citation) }}</a></li>
 {% endfor %}
 </ul>
 {% endif %}
 {% if brief.metric_bullets %}
 <h2 class="rule" style="margin:18px 0 8px 0;font-size:16px;font-weight:600;border-bottom:1px solid #dce1e5;padding-bottom:4px;">Key prints &amp; metrics</h2>
 <ul style="margin:0 0 14px 18px;padding:0;">
-{% for p in brief.metric_bullets %}<li style="margin-bottom:6px;">{{ p.bullet }} {{ tone_mark(p.citation.tone) }} <a href="{{ p.citation.url }}" style="color:#1a73e8;text-decoration:none;">@{{ p.citation.author }}</a></li>{% endfor %}
+{% for p in brief.metric_bullets %}<li style="margin-bottom:6px;">{{ p.bullet }} {{ tone_mark(p.citation.tone) }} <a href="{{ p.citation.url }}" style="color:#1a73e8;text-decoration:none;">{{ format_author(p.citation) }}</a></li>{% endfor %}
 </ul>
 {% endif %}
 <h2 class="rule" style="margin:18px 0 8px 0;font-size:16px;font-weight:600;border-bottom:1px solid #dce1e5;padding-bottom:4px;">Primary evidence</h2>
 {% if brief.evidence_for %}
 <ul style="margin:0 0 14px 18px;padding:0;">
-{% for e in brief.evidence_for %}<li style="margin-bottom:6px;">{{ e.bullet }} {{ tone_mark(e.citation.tone) }} <a href="{{ e.citation.url }}" style="color:#1a73e8;text-decoration:none;">@{{ e.citation.author }}</a></li>{% endfor %}
+{% for e in brief.evidence_for %}<li style="margin-bottom:6px;">{{ e.bullet }} {{ tone_mark(e.citation.tone) }} <a href="{{ e.citation.url }}" style="color:#1a73e8;text-decoration:none;">{{ format_author(e.citation) }}</a></li>{% endfor %}
 </ul>
 {% else %}
 <p class="muted" style="color:#62676f;"><em>No new primary evidence this window.</em></p>
@@ -42,7 +42,7 @@
 <h2 class="rule" style="margin:18px 0 8px 0;font-size:16px;font-weight:600;border-bottom:1px solid #dce1e5;padding-bottom:4px;">Counter-evidence</h2>
 {% if brief.evidence_against %}
 <ul style="margin:0 0 14px 18px;padding:0;">
-{% for e in brief.evidence_against %}<li style="margin-bottom:6px;">{{ e.bullet }} {{ tone_mark(e.citation.tone) }} <a href="{{ e.citation.url }}" style="color:#1a73e8;text-decoration:none;">@{{ e.citation.author }}</a></li>{% endfor %}
+{% for e in brief.evidence_against %}<li style="margin-bottom:6px;">{{ e.bullet }} {{ tone_mark(e.citation.tone) }} <a href="{{ e.citation.url }}" style="color:#1a73e8;text-decoration:none;">{{ format_author(e.citation) }}</a></li>{% endfor %}
 </ul>
 {% else %}
 <p class="muted" style="color:#62676f;"><em>None found — counter-evidence query ran and surfaced no counter-signals.</em></p>

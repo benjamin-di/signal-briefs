@@ -10,12 +10,14 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoes
 from ..build_identity import BUILD
 from ..models import (
     AnyBrief,
+    BriefCitation,
     BriefDefinition,
     GaugeBrief,
     PeopleBrief,
     TONE_MARK,
     Tone,
     TopicBrief,
+    extract_x_status_id,
 )
 
 _TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
@@ -48,6 +50,15 @@ def _gauge_color(state: str, labels: tuple[str, str, str]) -> str:
     return "#b58900"
 
 
+def _format_author(citation: BriefCitation | Any) -> str:
+    """Prepend `@` only for X/Twitter citations; render podcast/news/web authors plainly."""
+    author = str(getattr(citation, "author", "") or "").strip() or "source"
+    url = str(getattr(citation, "url", "") or "")
+    if extract_x_status_id(url) is not None:
+        return author if author.startswith("@") else f"@{author}"
+    return author.lstrip("@")
+
+
 def _make_env(*, autoescape: bool) -> Environment:
     env = Environment(
         loader=FileSystemLoader(str(_TEMPLATE_DIR)),
@@ -59,6 +70,7 @@ def _make_env(*, autoescape: bool) -> Environment:
     env.globals["tone_mark"] = _tone_mark
     env.globals["direction_mark"] = _direction_mark
     env.globals["gauge_color"] = _gauge_color
+    env.globals["format_author"] = _format_author
     return env
 
 

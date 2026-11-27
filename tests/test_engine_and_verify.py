@@ -32,6 +32,7 @@ from signal_briefs.models import (
     SourceSpec,
     Tone,
     TopSignal,
+    TopicBrief,
     TopicQuerySpec,
 )
 
@@ -240,3 +241,37 @@ def test_extract_legacy_seen_keys(tmp_path: Path) -> None:
     (tmp_path / "malformed.md").write_text("no frontmatter here", encoding="utf-8")
     keys = extract_legacy_seen_keys(tmp_path)
     assert keys == ["x:1234567890", "x:9876543210"]
+
+
+def test_format_author_only_prepends_at_for_x_citations() -> None:
+    defn = BriefDefinition(
+        slug="mixed-render",
+        title="Mixed Render",
+        archetype=Archetype.TOPIC,
+        sources=[SourceSpec(kind="x_handles", handles=["founder"]), SourceSpec(kind="podcast")],
+    )
+    brief = TopicBrief(
+        top_signal=[
+            TopSignal(
+                headline="X take",
+                rationale="Direct post",
+                citation=BriefCitation(author="founder", url="https://x.com/founder/status/123"),
+            ),
+            TopSignal(
+                headline="Podcast take",
+                rationale="Episode quote",
+                citation=BriefCitation(author="Acquired", url="https://acquired.fm/ep1"),
+            ),
+        ],
+        n_new=2,
+    )
+    html_out = render_email_html(
+        defn, brief, label="AM", today="2026-11-27", n_new=2, n_seen=0, n_sources=2, model="m", run_id="r1"
+    )
+    md_out = render_archive_markdown(
+        defn, brief, label="AM", today="2026-11-27", n_new=2, n_seen=0, n_sources=2, model="m", run_id="r1"
+    )
+    assert "@founder</a>" in html_out
+    assert ">Acquired</a>" in html_out and "@Acquired" not in html_out
+    assert "[@founder](https://x.com/founder/status/123)" in md_out
+    assert "[Acquired](https://acquired.fm/ep1)" in md_out and "@Acquired" not in md_out

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import sys
 import uuid
 from datetime import datetime, timezone
@@ -38,6 +39,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     once.add_argument("--slug", required=True)
     once.add_argument("--preview", action="store_true")
 
+    resend = sub.add_parser(
+        "resend", help="Retry definitively failed email deliveries for a completed run"
+    )
+    resend.add_argument("--run-id", required=True)
+
     imp = sub.add_parser(
         "import-legacy", help="Import seen X status_ids from legacy Markdown archives"
     )
@@ -51,6 +57,15 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     mcp_cmd.add_argument("--person", default="local", help="Subject identity for stdio sessions")
 
     return ap.parse_args(argv)
+
+
+def _configure_logging() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        stream=sys.stderr,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        force=True,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -100,6 +115,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "worker":
+        _configure_logging()
         store = Store(settings.db_path)
         if settings.curated_config and settings.curated_config.is_file():
             store.sync_curated_briefs(load_curated_briefs(settings.curated_config))
@@ -107,7 +123,20 @@ def main(argv: list[str] | None = None) -> int:
         asyncio.run(worker.serve_forever())
         return 0
 
+    if args.cmd == "resend":
+        _configure_logging()
+        store = Store(settings.db_path)
+        worker = BriefWorker(settings, store)
+        try:
+            summary = asyncio.run(worker.resend_failed_deliveries(args.run_id))
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        print(json.dumps(summary))
+        return 0
+
     if args.cmd == "run-once":
+        _configure_logging()
         store = Store(settings.db_path)
         brief = store.get_brief_by_slug(args.slug)
         if brief is None:

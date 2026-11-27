@@ -143,9 +143,10 @@ def build_synthesis_prompts(
     else:
         sys_prompt = _topic_system_prompt(brief)
 
-    per_handle = brief.sources.kind == "x_handles"
+    handle_keys = {h.lower() for s in brief.sources if s.kind == "x_handles" for h in s.handles}
     entries: list[dict[str, Any]] = []
     for res in filtered.results:
+        is_handle = res.key.lower() in handle_keys
         entries.append(
             {
                 "key": res.key,
@@ -156,7 +157,7 @@ def build_synthesis_prompts(
                         "url": item.url,
                         "item_key": item.item_key,
                         "author": (item.author or res.key)
-                        if per_handle
+                        if is_handle
                         else (item.author or "unknown"),
                         "title": item.title,
                         "index": item.index,

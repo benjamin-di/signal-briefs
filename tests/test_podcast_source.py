@@ -68,10 +68,10 @@ async def test_podcast_adapter_fetches_all_recent_and_dedups_by_guid() -> None:
         archetype=Archetype.TOPIC,
         sources=SourceSpec(kind="podcast"),
     )
-    assert brief.sources.estimated_calls() == 1
+    assert brief.estimated_calls() == 1
 
     res = await adapter.fetch(
-        brief.sources, DateWindow(from_date="2026-11-26", to_date="2026-11-27")
+        brief.primary_source, DateWindow(from_date="2026-11-26", to_date="2026-11-27")
     )
     assert len(res) == 1
     assert len(res[0].items) == 1

@@ -9,7 +9,7 @@ _Run `{{ run_id }}` · {{ n_new }} new items · {{ n_sources }} sources · model
 {% if brief.top_signal %}
 ## Top signal
 {% for ts in brief.top_signal %}
-- **{{ ts.headline }}** — {{ ts.rationale }} ([@{{ ts.citation.author }}]({{ ts.citation.url }}))
+- **{{ ts.headline }}** — {{ ts.rationale }} ([{{ format_author(ts.citation) }}]({{ ts.citation.url }}))
 {% endfor %}
 
 {% endif %}
@@ -24,20 +24,20 @@ _Run `{{ run_id }}` · {{ n_new }} new items · {{ n_sources }} sources · model
 {% if brief.metric_bullets %}
 ## Metrics
 {% for m in brief.metric_bullets %}
-- {{ m.bullet }} ([@{{ m.citation.author }}]({{ m.citation.url }}))
+- {{ m.bullet }} ([{{ format_author(m.citation) }}]({{ m.citation.url }}))
 {% endfor %}
 
 {% endif %}
 ## Primary evidence
 {% for e in brief.evidence_for %}
-- {{ e.bullet }} ([@{{ e.citation.author }}]({{ e.citation.url }}))
+- {{ e.bullet }} ([{{ format_author(e.citation) }}]({{ e.citation.url }}))
 {% else %}
 - None this window.
 {% endfor %}
 
 ## Counter-evidence
 {% for e in brief.evidence_against %}
-- {{ e.bullet }} ([@{{ e.citation.author }}]({{ e.citation.url }}))
+- {{ e.bullet }} ([{{ format_author(e.citation) }}]({{ e.citation.url }}))
 {% else %}
 - None found.
 {% endfor %}

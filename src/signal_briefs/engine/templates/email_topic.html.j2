@@ -15,7 +15,7 @@
 <h2 class="rule" style="margin:18px 0 8px 0;font-size:16px;font-weight:600;border-bottom:1px solid #dce1e5;padding-bottom:4px;">Top signal</h2>
 <ul style="margin:0 0 14px 18px;padding:0;">
 {% for ts in brief.top_signal %}
-  <li style="margin-bottom:8px;"><b>{{ ts.headline }}</b> {{ tone_mark(ts.citation.tone) }}<br><span class="secondary" style="color:#444;">{{ ts.rationale }}</span><br><a href="{{ ts.citation.url }}" style="color:#1a73e8;text-decoration:none;">@{{ ts.citation.author }}</a></li>
+  <li style="margin-bottom:8px;"><b>{{ ts.headline }}</b> {{ tone_mark(ts.citation.tone) }}<br><span class="secondary" style="color:#444;">{{ ts.rationale }}</span><br><a href="{{ ts.citation.url }}" style="color:#1a73e8;text-decoration:none;">{{ format_author(ts.citation) }}</a></li>
 {% endfor %}
 </ul>
 {% endif %}
@@ -25,7 +25,7 @@
 {% for d in brief.developments %}
   <li style="margin-bottom:10px;"><b>{{ d.label }}.</b> {{ d.summary }}
   {% if d.implication %}<br><span class="secondary" style="color:#444;"><em>Implication:</em> {{ d.implication }}</span>{% endif %}
-  {% if d.contributors %}<br><span class="muted" style="color:#62676f;font-size:13px;">Cited: {% for c in d.contributors %}<a href="{{ c.url }}" style="color:#1a73e8;text-decoration:none;">@{{ c.author }}</a>{% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}
+  {% if d.contributors %}<br><span class="muted" style="color:#62676f;font-size:13px;">Cited: {% for c in d.contributors %}<a href="{{ c.url }}" style="color:#1a73e8;text-decoration:none;">{{ format_author(c) }}</a>{% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}
   </li>
 {% endfor %}
 </ul>
@@ -33,7 +33,7 @@
 {% if brief.notable_takes %}
 <h2 class="rule" style="margin:18px 0 8px 0;font-size:16px;font-weight:600;border-bottom:1px solid #dce1e5;padding-bottom:4px;">Notable takes</h2>
 <ul style="margin:0 0 14px 18px;padding:0;">
-{% for t in brief.notable_takes %}<li style="margin-bottom:6px;">{{ t.bullet }} {{ tone_mark(t.citation.tone) }} <a href="{{ t.citation.url }}" style="color:#1a73e8;text-decoration:none;">@{{ t.citation.author }}</a></li>{% endfor %}
+{% for t in brief.notable_takes %}<li style="margin-bottom:6px;">{{ t.bullet }} {{ tone_mark(t.citation.tone) }} <a href="{{ t.citation.url }}" style="color:#1a73e8;text-decoration:none;">{{ format_author(t.citation) }}</a></li>{% endfor %}
 </ul>
 {% endif %}
 {% if brief.jargon %}

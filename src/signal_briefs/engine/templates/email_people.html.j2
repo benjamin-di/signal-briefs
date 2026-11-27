@@ -20,7 +20,7 @@
   <li style="margin-bottom:8px;">
     <b>{{ ts.headline }}</b> {{ tone_mark(ts.citation.tone) }}{% if ts.citation.unverified %} <span class="warn" style="color:#a83232;">[unverified]</span>{% endif %}<br>
     <span class="secondary" style="color:#444;">{{ ts.rationale }}</span><br>
-    <a href="{{ ts.citation.url }}" style="color:#1a73e8;text-decoration:none;">@{{ ts.citation.author }}</a>
+    <a href="{{ ts.citation.url }}" style="color:#1a73e8;text-decoration:none;">{{ format_author(ts.citation) }}</a>
   </li>
 {% endfor %}
 </ul>
@@ -32,7 +32,7 @@
   <li style="margin-bottom:10px;">
     <b>{{ th.label }}.</b> {{ th.summary }}
     {% if th.implication %}<br><span class="secondary" style="color:#444;"><em>Implication:</em> {{ th.implication }}</span>{% endif %}
-    {% if th.contributors %}<br><span class="muted" style="color:#62676f;font-size:13px;">Cited: {% for c in th.contributors %}<a href="{{ c.url }}" style="color:#1a73e8;text-decoration:none;">@{{ c.author }}</a>{{ tone_mark(c.tone) }}{% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}
+    {% if th.contributors %}<br><span class="muted" style="color:#62676f;font-size:13px;">Cited: {% for c in th.contributors %}<a href="{{ c.url }}" style="color:#1a73e8;text-decoration:none;">{{ format_author(c) }}</a>{{ tone_mark(c.tone) }}{% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}
   </li>
 {% endfor %}
 </ul>

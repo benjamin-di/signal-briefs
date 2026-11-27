@@ -23,12 +23,100 @@ from ..engine import (
     verify_citations,
 )
 from ..llm import LLMClient
-from ..models import BriefDefinition, BuilderDraft, DateWindow, GaugeBrief
+from ..models import (
+    AnyBrief,
+    Archetype,
+    AuthorEntry,
+    BriefDefinition,
+    BuilderDraft,
+    DateWindow,
+    FilteredSources,
+    GaugeBrief,
+    GaugeReading,
+    PeopleBrief,
+    SourceSpec,
+    TopicBrief,
+)
 from ..sources import SourceRegistry, default_registry, filter_sources
 from ..store import Store
 from .schedule import due_slots_for_brief, subscriber_should_receive
 
 logger = logging.getLogger("signal_briefs.worker")
+
+
+def _window_for_spec(spec: SourceSpec, brief: BriefDefinition, now_utc: datetime) -> DateWindow:
+    days = brief.lookback_days if spec.kind in {"podcast", "newsclip"} else 1
+    today = now_utc.date().isoformat()
+    start = (now_utc.date() - timedelta(days=days)).isoformat()
+    return DateWindow(from_date=start, to_date=today)
+
+
+def _quiet_brief(brief: BriefDefinition, filtered: FilteredSources) -> AnyBrief:
+    """Deterministically build a quiet-window brief without spending an LLM call."""
+    if brief.archetype == Archetype.PEOPLE_THEMES:
+        per_author = [AuthorEntry(author=k, status="quiet", posts=[]) for k in filtered.quiet_keys]
+        return PeopleBrief(
+            per_author=per_author,
+            subject_themes=["quiet window"],
+            failed_sources=list(filtered.failed_keys),
+            n_new=0,
+        )
+    if brief.archetype == Archetype.GAUGE:
+        _, s_mid, _ = brief.editorial.gauge_labels
+        _, d_flat, _ = brief.editorial.gauge_direction_labels
+        return GaugeBrief(
+            gauge=GaugeReading(
+                state=s_mid,
+                direction=d_flat,
+                one_line="Quiet window — no new substantive items found.",
+            ),
+            subject_themes=["quiet window"],
+            failed_sources=list(filtered.failed_keys),
+            n_new=0,
+        )
+    return TopicBrief(
+        subject_themes=["quiet window"],
+        failed_sources=list(filtered.failed_keys),
+        n_new=0,
+    )
+
+
+def _count_citations(brief: AnyBrief) -> int:
+    if isinstance(brief, PeopleBrief):
+        return (
+            len(brief.top_signal)
+            + sum(len(t.contributors) for t in brief.themes)
+            + sum(len(a.posts) for a in brief.per_author)
+        )
+    if isinstance(brief, GaugeBrief):
+        return (
+            len(brief.top_signal)
+            + len(brief.metric_bullets)
+            + len(brief.evidence_for)
+            + len(brief.evidence_against)
+        )
+    return (
+        len(brief.top_signal)
+        + sum(len(d.contributors) for d in brief.developments)
+        + len(brief.notable_takes)
+    )
+
+
+def _has_verified_content(brief: AnyBrief) -> bool:
+    if isinstance(brief, PeopleBrief):
+        return bool(
+            brief.top_signal
+            or brief.themes
+            or any(a.status == "new_posts" and a.posts for a in brief.per_author)
+        )
+    if isinstance(brief, GaugeBrief):
+        return bool(
+            brief.top_signal
+            or brief.metric_bullets
+            or brief.evidence_for
+            or brief.evidence_against
+        )
+    return bool(brief.top_signal or brief.developments or brief.notable_takes)
 
 
 class BriefWorker:
@@ -64,12 +152,24 @@ class BriefWorker:
         slot_key_name: str = "slot_b",
     ) -> dict[str, Any]:
         """Run retrieval -> filter -> tool-free synth -> citation verify -> render -> deliver."""
+        logger.info(
+            "run.start run_id=%s brief=%s label=%s preview=%s sources=%s",
+            run_id,
+            brief.slug,
+            label,
+            preview,
+            ",".join(brief.source_kinds()),
+        )
         today = now_utc.date().isoformat()
         yesterday = (now_utc.date() - timedelta(days=1)).isoformat()
         window = DateWindow(from_date=yesterday, to_date=today)
 
         seen_keys = self.store.load_seen_keys(brief.id, brief.lookback_days)
-        raw_results = await self.registry.fetch(brief.sources, window, owner_sub=brief.owner_sub)
+        raw_results = await self.registry.fetch_all(
+            brief.sources,
+            lambda sp: _window_for_spec(sp, brief, now_utc),
+            owner_sub=brief.owner_sub,
+        )
         filtered = filter_sources(raw_results, seen_keys)
         source_calls = len(raw_results)
 
@@ -91,22 +191,36 @@ class BriefWorker:
                 failed_keys=failed_map,
             )
 
-        sys_prompt, user_prompt = build_synthesis_prompts(
-            brief,
-            filtered,
-            label=label,
-            today=today,
-            window=window,
-            n_seen=len(seen_keys),
-        )
-        schema_cls = BRIEF_SCHEMA_BY_ARCHETYPE[brief.archetype]
-        raw_brief, model_used, _repaired = await self.llm.complete_json(
-            system_prompt=sys_prompt,
-            user_prompt=user_prompt,
-            schema=schema_cls,
-        )
-        verified = verify_citations(raw_brief, filtered.allowed_urls)
-        verified = verified.model_copy(update={"n_new": filtered.n_new})
+        dropped_citations = 0
+        if filtered.n_new == 0:
+            verified = _quiet_brief(brief, filtered)
+            model_used = "quiet-short-circuit"
+        else:
+            sys_prompt, user_prompt = build_synthesis_prompts(
+                brief,
+                filtered,
+                label=label,
+                today=today,
+                window=window,
+                n_seen=len(seen_keys),
+            )
+            schema_cls = BRIEF_SCHEMA_BY_ARCHETYPE[brief.archetype]
+            raw_brief, model_used, _repaired = await self.llm.complete_json(
+                system_prompt=sys_prompt,
+                user_prompt=user_prompt,
+                schema=schema_cls,
+            )
+            before_cites = _count_citations(raw_brief)
+            verified = verify_citations(raw_brief, filtered.allowed_urls)
+            dropped_citations = max(0, before_cites - _count_citations(verified))
+            verified = verified.model_copy(update={"n_new": filtered.n_new})
+            if dropped_citations:
+                logger.warning(
+                    "run.citations_dropped run_id=%s brief=%s dropped=%d",
+                    run_id,
+                    brief.slug,
+                    dropped_citations,
+                )
 
         subject = render_subject(brief, verified, label=label, today=today)
         html_body = render_email_html(
@@ -134,7 +248,7 @@ class BriefWorker:
 
         gauge_state = verified.gauge.state if isinstance(verified, GaugeBrief) else None
         gauge_dir = verified.gauge.direction if isinstance(verified, GaugeBrief) else None
-        is_quiet = filtered.n_new == 0
+        is_quiet = filtered.n_new == 0 or not _has_verified_content(verified)
 
         self.store.finish_run(
             run_id,
@@ -149,6 +263,16 @@ class BriefWorker:
             n_dropped=filtered.n_dropped,
             source_calls=source_calls,
             synth_provider=model_used,
+        )
+        logger.info(
+            "run.done run_id=%s brief=%s state=%s n_new=%d n_dropped=%d dropped_cites=%d model=%s",
+            run_id,
+            brief.slug,
+            "quiet" if is_quiet else "completed",
+            filtered.n_new,
+            filtered.n_dropped,
+            dropped_citations,
+            model_used,
         )
 
         if preview:
@@ -259,7 +383,7 @@ class BriefWorker:
         if requester:
             used = self.store.daily_source_calls_used(str(requester))
             if (
-                used + brief.sources.estimated_calls()
+                used + brief.estimated_calls()
                 > self.settings.quotas.daily_source_call_budget
             ):
                 self.store.finish_run(
@@ -317,7 +441,7 @@ class BriefWorker:
                 if brief.owner_sub is not None:
                     used = self.store.daily_source_calls_used(brief.owner_sub)
                     if (
-                        used + brief.sources.estimated_calls()
+                        used + brief.estimated_calls()
                         > self.settings.quotas.daily_source_call_budget
                     ):
                         self.store.finish_run(
@@ -341,6 +465,46 @@ class BriefWorker:
                     self.store.finish_run(run_id, state="failed", error=str(exc))
         return ran
 
+    async def resend_failed_deliveries(self, run_id: str) -> dict[str, int]:
+        """Retry only definitively `failed` deliveries for a completed run (never `possibly_sent`)."""
+        run = self.store.get_run(run_id)
+        if run is None or not run.get("rendered_html"):
+            raise ValueError(f"run not found or has no rendered HTML: {run_id}")
+        failed = self.store.failed_deliveries_for_run(run_id)
+        sent = 0
+        unknown = 0
+        still_failed = 0
+        for row in failed:
+            delivery_key = str(row["delivery_key"])
+            if not self.store.claim_failed_delivery_for_retry(delivery_key):
+                continue
+            try:
+                mail_id = await self.mail_sink.send(
+                    to=str(row["recipient_email"]),
+                    subject=str(run["subject"]),
+                    html_body=str(run["rendered_html"]),
+                    delivery_key=delivery_key,
+                )
+                self.store.finalize_delivery(
+                    delivery_key=delivery_key,
+                    state="sent",
+                    mail_id=mail_id,
+                )
+                logger.info("delivery.resent key=%s", delivery_key)
+                sent += 1
+            except SendOutcomeUnknown as exc:
+                logger.error("delivery.resend_unknown key=%s err=%s", delivery_key, exc)
+                unknown += 1
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("delivery.resend_failed key=%s", delivery_key)
+                self.store.finalize_delivery(
+                    delivery_key=delivery_key,
+                    state="failed",
+                    error=str(exc),
+                )
+                still_failed += 1
+        return {"attempted": len(failed), "sent": sent, "unknown": unknown, "failed": still_failed}
+
     async def _ping_healthchecks(self, suffix: str = "") -> None:
         if not self.settings.healthchecks_url:
             return
@@ -351,6 +515,12 @@ class BriefWorker:
             pass
 
     async def serve_forever(self, *, poll_seconds: float = 2.0) -> None:
+        reaped_runs, reaped_jobs = self.store.reap_stale_running(max_age_minutes=0)
+        logger.info(
+            "worker.start reaped_runs=%d reaped_jobs=%d",
+            reaped_runs,
+            reaped_jobs,
+        )
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -366,6 +536,12 @@ class BriefWorker:
             minute_key = now.strftime("%Y-%m-%dT%H:%M")
             if minute_key != last_minute_key:
                 last_minute_key = minute_key
+                r_stale, j_stale = self.store.reap_stale_running(
+                    max_age_minutes=30,
+                    reason="timed out after 30 minutes",
+                )
+                if r_stale or j_stale:
+                    logger.warning("worker.reaped_stale runs=%d jobs=%d", r_stale, j_stale)
                 await self.tick_scheduled(now)
                 await self._ping_healthchecks()
             if not did_work:

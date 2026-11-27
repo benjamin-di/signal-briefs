@@ -1,0 +1,205 @@
+"""Configuration loading from TOML + environment overrides."""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .models import BriefDefinition, Visibility
+
+
+@dataclass(frozen=True)
+class OIDCSettings:
+    issuer: str = ""
+    client_id: str = ""
+    client_secret: str | None = None
+    required_group: str = ""
+    cookie_name: str = "__Host-signal-briefs"
+
+
+@dataclass(frozen=True)
+class ServeSettings:
+    public_url: str = "http://127.0.0.1:8080"
+    allowed_hosts: tuple[str, ...] = ("localhost", "127.0.0.1")
+
+
+@dataclass(frozen=True)
+class XAISettings:
+    base_url: str = "https://api.x.ai/v1"
+    api_key: str = ""
+    model: str = "grok-4.3"
+    timeout_seconds: float = 45.0
+
+
+@dataclass(frozen=True)
+class LLMSettings:
+    base_url: str = "https://api.openai.com/v1"
+    api_key: str = ""
+    model: str = "gpt-4.1"
+    timeout_seconds: float = 180.0
+
+
+@dataclass(frozen=True)
+class MailSettings:
+    sink: str = "noop"  # smtp | mcp_mail | noop
+    from_address: str = "briefs@example.com"
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_use_tls: bool = True
+    mcp_url: str = ""
+    mcp_bearer_token: str = ""
+
+
+@dataclass(frozen=True)
+class QuotaSettings:
+    max_personal_briefs: int = 5
+    max_handles_per_brief: int = 20
+    max_queries_per_brief: int = 5
+    daily_source_call_budget: int = 60
+    previews_per_hour: int = 6
+    builder_drafts_per_hour: int = 12
+
+
+@dataclass(frozen=True)
+class Settings:
+    data_dir: Path
+    curated_config: Path | None = None
+    archive_root: Path | None = None
+    healthchecks_url: str = ""
+    serve: ServeSettings = field(default_factory=ServeSettings)
+    oidc: OIDCSettings = field(default_factory=OIDCSettings)
+    xai: XAISettings = field(default_factory=XAISettings)
+    llm: LLMSettings = field(default_factory=LLMSettings)
+    mail: MailSettings = field(default_factory=MailSettings)
+    quotas: QuotaSettings = field(default_factory=QuotaSettings)
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "signal-briefs.db"
+
+    @property
+    def session_dir(self) -> Path:
+        return self.data_dir / "browser-sessions"
+
+
+def _read_secret_file(path_str: str) -> str:
+    if not path_str:
+        return ""
+    p = Path(path_str)
+    return p.read_text(encoding="utf-8").strip() if p.is_file() else ""
+
+
+def load_settings(config_path: Path | None = None) -> Settings:
+    raw: dict = {}
+    env_cfg = os.environ.get("SIGNAL_BRIEFS_CONFIG", "").strip()
+    resolved = config_path or (Path(env_cfg) if env_cfg else None)
+    if resolved and resolved.is_file():
+        raw = tomllib.loads(resolved.read_text(encoding="utf-8"))
+
+    paths = raw.get("paths", {})
+    data_dir = Path(
+        os.environ.get("SIGNAL_BRIEFS_DATA_DIR", "").strip() or paths.get("data_dir", "/data")
+    )
+    curated_raw = os.environ.get("SIGNAL_BRIEFS_CURATED_CONFIG", "").strip() or paths.get(
+        "curated_config", ""
+    )
+    archive_raw = os.environ.get("SIGNAL_BRIEFS_ARCHIVE_ROOT", "").strip() or paths.get(
+        "archive_root", ""
+    )
+
+    serve_raw = raw.get("serve", {})
+    serve = ServeSettings(
+        public_url=os.environ.get("SIGNAL_BRIEFS_PUBLIC_URL", "").strip()
+        or str(serve_raw.get("public_url", "http://127.0.0.1:8080")),
+        allowed_hosts=tuple(serve_raw.get("allowed_hosts") or ("localhost", "127.0.0.1")),
+    )
+
+    oidc_raw = raw.get("oidc", {})
+    oidc = OIDCSettings(
+        issuer=os.environ.get("SIGNAL_BRIEFS_OIDC_ISSUER", "").strip()
+        or str(oidc_raw.get("issuer", "")),
+        client_id=os.environ.get("SIGNAL_BRIEFS_OIDC_CLIENT_ID", "").strip()
+        or str(oidc_raw.get("client_id", "")),
+        client_secret=os.environ.get("SIGNAL_BRIEFS_OIDC_CLIENT_SECRET", "").strip()
+        or oidc_raw.get("client_secret")
+        or None,
+        required_group=os.environ.get("SIGNAL_BRIEFS_OIDC_REQUIRED_GROUP", "").strip()
+        or str(oidc_raw.get("required_group", "")),
+        cookie_name=str(oidc_raw.get("cookie_name", "__Host-signal-briefs")),
+    )
+
+    xai_raw = raw.get("xai", {})
+    xai = XAISettings(
+        base_url=os.environ.get("XAI_BASE_URL", "").strip()
+        or str(xai_raw.get("base_url", "https://api.x.ai/v1")),
+        api_key=os.environ.get("XAI_API_KEY", "").strip()
+        or _read_secret_file(os.environ.get("XAI_API_KEY_FILE", "").strip()),
+        model=os.environ.get("XAI_MODEL", "").strip() or str(xai_raw.get("model", "grok-4.3")),
+        timeout_seconds=float(xai_raw.get("timeout_seconds", 45.0)),
+    )
+
+    llm_raw = raw.get("llm", {})
+    llm = LLMSettings(
+        base_url=os.environ.get("SIGNAL_BRIEFS_LLM_BASE_URL", "").strip()
+        or str(llm_raw.get("base_url", "https://api.openai.com/v1")),
+        api_key=os.environ.get("SIGNAL_BRIEFS_LLM_API_KEY", "").strip()
+        or _read_secret_file(os.environ.get("SIGNAL_BRIEFS_LLM_KEY_FILE", "").strip()),
+        model=os.environ.get("SIGNAL_BRIEFS_LLM_MODEL", "").strip()
+        or str(llm_raw.get("model", "gpt-4.1")),
+        timeout_seconds=float(llm_raw.get("timeout_seconds", 180.0)),
+    )
+
+    mail_raw = raw.get("mail", {})
+    mail = MailSettings(
+        sink=os.environ.get("SIGNAL_BRIEFS_MAIL_SINK", "").strip()
+        or str(mail_raw.get("sink", "noop")),
+        from_address=str(mail_raw.get("from_address", "briefs@example.com")),
+        smtp_host=os.environ.get("SMTP_HOST", "").strip() or str(mail_raw.get("smtp_host", "")),
+        smtp_port=int(os.environ.get("SMTP_PORT", "") or mail_raw.get("smtp_port", 587)),
+        smtp_username=os.environ.get("SMTP_USERNAME", "").strip()
+        or str(mail_raw.get("smtp_username", "")),
+        smtp_password=os.environ.get("SMTP_PASSWORD", "").strip(),
+        smtp_use_tls=bool(mail_raw.get("smtp_use_tls", True)),
+        mcp_url=os.environ.get("SIGNAL_BRIEFS_MAIL_MCP_URL", "").strip()
+        or str(mail_raw.get("mcp_url", "")),
+        mcp_bearer_token=os.environ.get("SIGNAL_BRIEFS_MAIL_MCP_BEARER", "").strip(),
+    )
+
+    q_raw = raw.get("quotas", {})
+    quotas = QuotaSettings(
+        max_personal_briefs=int(q_raw.get("max_personal_briefs", 5)),
+        max_handles_per_brief=int(q_raw.get("max_handles_per_brief", 20)),
+        max_queries_per_brief=int(q_raw.get("max_queries_per_brief", 5)),
+        daily_source_call_budget=int(q_raw.get("daily_source_call_budget", 60)),
+        previews_per_hour=int(q_raw.get("previews_per_hour", 6)),
+        builder_drafts_per_hour=int(q_raw.get("builder_drafts_per_hour", 12)),
+    )
+
+    return Settings(
+        data_dir=data_dir,
+        curated_config=Path(curated_raw) if curated_raw else None,
+        archive_root=Path(archive_raw) if archive_raw else None,
+        healthchecks_url=os.environ.get("SIGNAL_BRIEFS_HEALTHCHECKS_URL", "").strip(),
+        serve=serve,
+        oidc=oidc,
+        xai=xai,
+        llm=llm,
+        mail=mail,
+        quotas=quotas,
+    )
+
+
+def load_curated_briefs(path: Path) -> list[BriefDefinition]:
+    """Load operator-curated brief definitions from a TOML file."""
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    briefs: list[BriefDefinition] = []
+    for entry in data.get("briefs", []):
+        entry_copy = dict(entry)
+        entry_copy["visibility"] = Visibility.CURATED
+        entry_copy["owner_sub"] = None
+        briefs.append(BriefDefinition.model_validate(entry_copy))
+    return briefs

@@ -1,0 +1,1046 @@
+"""SQLite WAL store owning people, briefs, subscriptions, runs, deliveries, dedup, health, and jobs."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from ..models import (
+    Archetype,
+    BriefDefinition,
+    EditorialConfig,
+    ScheduleConfig,
+    SlotMode,
+    SourceSpec,
+    Visibility,
+)
+
+SCHEMA_VERSION = 1
+
+_DDL = """
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS people (
+    subject TEXT PRIMARY KEY,
+    email TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL DEFAULT '',
+    timezone TEXT NOT NULL DEFAULT 'UTC',
+    global_pause_until TEXT NOT NULL DEFAULT '',
+    revision INTEGER NOT NULL DEFAULT 1,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS briefs (
+    id TEXT PRIMARY KEY,
+    slug TEXT NOT NULL UNIQUE,
+    owner_sub TEXT,
+    visibility TEXT NOT NULL CHECK (visibility IN ('curated', 'personal')),
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    archetype TEXT NOT NULL CHECK (archetype IN ('people_themes', 'gauge', 'topic')),
+    sources_json TEXT NOT NULL,
+    editorial_json TEXT NOT NULL,
+    schedule_json TEXT NOT NULL,
+    lookback_days INTEGER NOT NULL DEFAULT 2,
+    archive_target TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (owner_sub) REFERENCES people(subject) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS subscriptions (
+    brief_id TEXT NOT NULL,
+    person_sub TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    slot_mode TEXT NOT NULL DEFAULT 'all' CHECK (slot_mode IN ('all', 'slot_a', 'slot_b')),
+    weekdays_only INTEGER NOT NULL DEFAULT 0,
+    pause_until TEXT NOT NULL DEFAULT '',
+    skip_quiet INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (brief_id, person_sub),
+    FOREIGN KEY (brief_id) REFERENCES briefs(id) ON DELETE CASCADE,
+    FOREIGN KEY (person_sub) REFERENCES people(subject) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY,
+    brief_id TEXT NOT NULL,
+    slot_key TEXT NOT NULL,
+    trigger TEXT NOT NULL CHECK (trigger IN ('scheduled', 'manual', 'preview')),
+    requested_by TEXT,
+    state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'completed', 'quiet', 'failed')),
+    subject TEXT NOT NULL DEFAULT '',
+    brief_json TEXT,
+    rendered_html TEXT,
+    rendered_md TEXT,
+    gauge_state TEXT,
+    gauge_direction TEXT,
+    n_new INTEGER NOT NULL DEFAULT 0,
+    n_dropped INTEGER NOT NULL DEFAULT 0,
+    source_calls INTEGER NOT NULL DEFAULT 0,
+    synth_provider TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    finished_at TEXT,
+    FOREIGN KEY (brief_id) REFERENCES briefs(id) ON DELETE CASCADE
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_scheduled_slot
+    ON runs (brief_id, slot_key)
+    WHERE trigger = 'scheduled';
+
+CREATE INDEX IF NOT EXISTS idx_runs_brief_created
+    ON runs (brief_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS deliveries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    person_sub TEXT NOT NULL,
+    recipient_email TEXT NOT NULL,
+    delivery_key TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK (state IN ('pending', 'sent', 'possibly_sent', 'suppressed', 'failed')),
+    mail_id TEXT,
+    error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    sent_at TEXT,
+    UNIQUE (run_id, person_sub),
+    FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE,
+    FOREIGN KEY (person_sub) REFERENCES people(subject) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_deliveries_person_created
+    ON deliveries (person_sub, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS seen_items (
+    brief_id TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    first_seen_at TEXT NOT NULL,
+    PRIMARY KEY (brief_id, item_key),
+    FOREIGN KEY (brief_id) REFERENCES briefs(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_seen_items_brief_ts
+    ON seen_items (brief_id, first_seen_at);
+
+CREATE TABLE IF NOT EXISTS source_health (
+    brief_id TEXT NOT NULL,
+    source_key TEXT NOT NULL,
+    last_ok_at TEXT,
+    last_post_at TEXT,
+    consecutive_quiet INTEGER NOT NULL DEFAULT 0,
+    consecutive_errors INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (brief_id, source_key),
+    FOREIGN KEY (brief_id) REFERENCES briefs(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS builder_jobs (
+    job_id TEXT PRIMARY KEY,
+    person_sub TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    seed_handles_json TEXT NOT NULL DEFAULT '[]',
+    state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'completed', 'failed')),
+    draft_json TEXT,
+    error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    finished_at TEXT,
+    FOREIGN KEY (person_sub) REFERENCES people(subject) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_builder_jobs_person_created
+    ON builder_jobs (person_sub, created_at DESC);
+"""
+
+
+class StoreError(RuntimeError):
+    """Base store error."""
+
+
+class PermissionDeniedError(StoreError):
+    """Actor is not permitted to access or mutate this resource."""
+
+
+class QuotaExceededError(StoreError):
+    """Actor exceeded a configured usage or rate quota."""
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class Store:
+    """Thread-safe / process-safe SQLite store (WAL + explicit transactions)."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.init_schema()
+
+    @contextmanager
+    def connect(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=5.0,
+            isolation_level=None,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        try:
+            conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+            yield conn
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def init_schema(self) -> None:
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        try:
+            conn.executescript(_DDL)
+            conn.execute(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)",
+                (str(SCHEMA_VERSION),),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    # ---------- People ----------------------------------------------------
+
+    def upsert_person(
+        self,
+        subject: str,
+        *,
+        email: str = "",
+        display_name: str = "",
+        active: bool = True,
+    ) -> dict[str, Any]:
+        now = _now_iso()
+        with self.connect(immediate=True) as conn:
+            row = conn.execute("SELECT * FROM people WHERE subject = ?", (subject,)).fetchone()
+            if row is None:
+                conn.execute(
+                    """
+                    INSERT INTO people (subject, email, display_name, active, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (subject, email, display_name, int(active), now, now),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE people
+                    SET email = CASE WHEN ? != '' THEN ? ELSE email END,
+                        display_name = CASE WHEN ? != '' THEN ? ELSE display_name END,
+                        active = ?,
+                        updated_at = ?
+                    WHERE subject = ?
+                    """,
+                    (email, email, display_name, display_name, int(active), now, subject),
+                )
+            updated = conn.execute("SELECT * FROM people WHERE subject = ?", (subject,)).fetchone()
+            assert updated is not None
+            return dict(updated)
+
+    def get_person(self, subject: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM people WHERE subject = ?", (subject,)).fetchone()
+            return dict(row) if row else None
+
+    def update_person_settings(
+        self,
+        subject: str,
+        *,
+        timezone_name: str,
+        global_pause_until: str,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        now = _now_iso()
+        with self.connect(immediate=True) as conn:
+            row = conn.execute("SELECT * FROM people WHERE subject = ?", (subject,)).fetchone()
+            if row is None:
+                raise PermissionDeniedError("unknown person")
+            if expected_revision is not None and int(row["revision"]) != expected_revision:
+                raise StoreError("stale revision")
+            conn.execute(
+                """
+                UPDATE people
+                SET timezone = ?, global_pause_until = ?, revision = revision + 1, updated_at = ?
+                WHERE subject = ?
+                """,
+                (timezone_name, global_pause_until, now, subject),
+            )
+            out = conn.execute("SELECT * FROM people WHERE subject = ?", (subject,)).fetchone()
+            assert out is not None
+            return dict(out)
+
+    # ---------- Briefs ----------------------------------------------------
+
+    @staticmethod
+    def _row_to_brief(row: sqlite3.Row) -> BriefDefinition:
+        return BriefDefinition(
+            id=row["id"],
+            slug=row["slug"],
+            owner_sub=row["owner_sub"],
+            visibility=Visibility(row["visibility"]),
+            title=row["title"],
+            description=row["description"],
+            archetype=Archetype(row["archetype"]),
+            sources=SourceSpec.model_validate_json(row["sources_json"]),
+            editorial=EditorialConfig.model_validate_json(row["editorial_json"]),
+            schedule=ScheduleConfig.model_validate_json(row["schedule_json"]),
+            lookback_days=int(row["lookback_days"]),
+            archive_target=row["archive_target"],
+            enabled=bool(row["enabled"]),
+        )
+
+    def sync_curated_briefs(self, briefs: list[BriefDefinition]) -> list[BriefDefinition]:
+        """Upsert operator-curated briefs from curated.toml without clobbering subscriptions."""
+        now = _now_iso()
+        out: list[BriefDefinition] = []
+        with self.connect(immediate=True) as conn:
+            for b in briefs:
+                existing = conn.execute(
+                    "SELECT id FROM briefs WHERE slug = ? AND visibility = 'curated'", (b.slug,)
+                ).fetchone()
+                bid = existing["id"] if existing else f"brief_{uuid.uuid4().hex[:12]}"
+                if existing:
+                    conn.execute(
+                        """
+                        UPDATE briefs
+                        SET title = ?, description = ?, archetype = ?, sources_json = ?,
+                            editorial_json = ?, schedule_json = ?, lookback_days = ?,
+                            archive_target = ?, enabled = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            b.title,
+                            b.description,
+                            b.archetype.value,
+                            b.sources.model_dump_json(),
+                            b.editorial.model_dump_json(),
+                            b.schedule.model_dump_json(),
+                            b.lookback_days,
+                            b.archive_target,
+                            int(b.enabled),
+                            now,
+                            bid,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO briefs (
+                            id, slug, owner_sub, visibility, title, description, archetype,
+                            sources_json, editorial_json, schedule_json, lookback_days,
+                            archive_target, enabled, created_at, updated_at
+                        ) VALUES (?, ?, NULL, 'curated', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            bid,
+                            b.slug,
+                            b.title,
+                            b.description,
+                            b.archetype.value,
+                            b.sources.model_dump_json(),
+                            b.editorial.model_dump_json(),
+                            b.schedule.model_dump_json(),
+                            b.lookback_days,
+                            b.archive_target,
+                            int(b.enabled),
+                            now,
+                            now,
+                        ),
+                    )
+                row = conn.execute("SELECT * FROM briefs WHERE id = ?", (bid,)).fetchone()
+                assert row is not None
+                out.append(self._row_to_brief(row))
+        return out
+
+    def create_personal_brief(
+        self,
+        owner_sub: str,
+        brief: BriefDefinition,
+        *,
+        max_personal_briefs: int = 5,
+        max_handles: int = 20,
+        max_queries: int = 5,
+    ) -> BriefDefinition:
+        if brief.sources.kind == "x_handles" and len(brief.sources.handles) > max_handles:
+            raise QuotaExceededError(f"maximum {max_handles} handles per brief")
+        if (
+            brief.sources.kind in {"x_topics", "xai_web"}
+            and len(brief.sources.queries) > max_queries
+        ):
+            raise QuotaExceededError(f"maximum {max_queries} queries per brief")
+
+        now = _now_iso()
+        bid = f"brief_{uuid.uuid4().hex[:12]}"
+        with self.connect(immediate=True) as conn:
+            count_row = conn.execute(
+                "SELECT COUNT(*) AS n FROM briefs WHERE owner_sub = ? AND visibility = 'personal'",
+                (owner_sub,),
+            ).fetchone()
+            assert count_row is not None
+            if int(count_row["n"]) >= max_personal_briefs:
+                raise QuotaExceededError(f"maximum {max_personal_briefs} personal briefs reached")
+
+            conn.execute(
+                """
+                INSERT INTO briefs (
+                    id, slug, owner_sub, visibility, title, description, archetype,
+                    sources_json, editorial_json, schedule_json, lookback_days,
+                    archive_target, enabled, created_at, updated_at
+                ) VALUES (?, ?, ?, 'personal', ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+                """,
+                (
+                    bid,
+                    brief.slug,
+                    owner_sub,
+                    brief.title,
+                    brief.description,
+                    brief.archetype.value,
+                    brief.sources.model_dump_json(),
+                    brief.editorial.model_dump_json(),
+                    brief.schedule.model_dump_json(),
+                    brief.lookback_days,
+                    int(brief.enabled),
+                    now,
+                    now,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO subscriptions (
+                    brief_id, person_sub, enabled, slot_mode, weekdays_only, pause_until, skip_quiet, updated_at
+                ) VALUES (?, ?, 1, 'all', 0, '', 1, ?)
+                """,
+                (bid, owner_sub, now),
+            )
+            row = conn.execute("SELECT * FROM briefs WHERE id = ?", (bid,)).fetchone()
+            assert row is not None
+            return self._row_to_brief(row)
+
+    def update_personal_brief(
+        self,
+        owner_sub: str,
+        brief_id: str,
+        brief: BriefDefinition,
+        *,
+        max_handles: int = 20,
+        max_queries: int = 5,
+    ) -> BriefDefinition:
+        if brief.sources.kind == "x_handles" and len(brief.sources.handles) > max_handles:
+            raise QuotaExceededError(f"maximum {max_handles} handles per brief")
+        if (
+            brief.sources.kind in {"x_topics", "xai_web"}
+            and len(brief.sources.queries) > max_queries
+        ):
+            raise QuotaExceededError(f"maximum {max_queries} queries per brief")
+
+        now = _now_iso()
+        with self.connect(immediate=True) as conn:
+            row = conn.execute("SELECT * FROM briefs WHERE id = ?", (brief_id,)).fetchone()
+            if row is None or row["visibility"] != "personal" or row["owner_sub"] != owner_sub:
+                raise PermissionDeniedError("cannot edit brief owned by another user or curated")
+            conn.execute(
+                """
+                UPDATE briefs
+                SET title = ?, description = ?, archetype = ?, sources_json = ?,
+                    editorial_json = ?, schedule_json = ?, lookback_days = ?, enabled = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    brief.title,
+                    brief.description,
+                    brief.archetype.value,
+                    brief.sources.model_dump_json(),
+                    brief.editorial.model_dump_json(),
+                    brief.schedule.model_dump_json(),
+                    brief.lookback_days,
+                    int(brief.enabled),
+                    now,
+                    brief_id,
+                ),
+            )
+            updated = conn.execute("SELECT * FROM briefs WHERE id = ?", (brief_id,)).fetchone()
+            assert updated is not None
+            return self._row_to_brief(updated)
+
+    def delete_personal_brief(self, owner_sub: str, brief_id: str) -> None:
+        with self.connect(immediate=True) as conn:
+            row = conn.execute("SELECT * FROM briefs WHERE id = ?", (brief_id,)).fetchone()
+            if row is None or row["visibility"] != "personal" or row["owner_sub"] != owner_sub:
+                raise PermissionDeniedError("cannot delete brief")
+            conn.execute("DELETE FROM briefs WHERE id = ?", (brief_id,))
+
+    def get_brief(self, brief_id: str, *, viewer_sub: str | None = None) -> BriefDefinition | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM briefs WHERE id = ?", (brief_id,)).fetchone()
+            if row is None:
+                return None
+            if (
+                viewer_sub is not None
+                and row["visibility"] == "personal"
+                and row["owner_sub"] != viewer_sub
+            ):
+                raise PermissionDeniedError("cannot access another user's personal brief")
+            return self._row_to_brief(row)
+
+    def get_brief_by_slug(self, slug: str) -> BriefDefinition | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM briefs WHERE slug = ?", (slug,)).fetchone()
+            return self._row_to_brief(row) if row else None
+
+    def list_briefs_for_person(self, person_sub: str) -> list[dict[str, Any]]:
+        """Return curated briefs and this person's personal briefs with subscription state."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT b.*,
+                       s.enabled AS sub_enabled,
+                       s.slot_mode AS sub_slot_mode,
+                       s.weekdays_only AS sub_weekdays_only,
+                       s.pause_until AS sub_pause_until,
+                       s.skip_quiet AS sub_skip_quiet
+                FROM briefs b
+                LEFT JOIN subscriptions s
+                  ON s.brief_id = b.id AND s.person_sub = ?
+                WHERE b.visibility = 'curated' OR b.owner_sub = ?
+                ORDER BY b.visibility ASC, b.title ASC
+                """,
+                (person_sub, person_sub),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                out.append(
+                    {
+                        "brief": self._row_to_brief(r),
+                        "subscribed": r["sub_enabled"] is not None,
+                        "sub_enabled": bool(r["sub_enabled"])
+                        if r["sub_enabled"] is not None
+                        else False,
+                        "slot_mode": r["sub_slot_mode"] or "all",
+                        "weekdays_only": bool(r["sub_weekdays_only"])
+                        if r["sub_weekdays_only"] is not None
+                        else False,
+                        "pause_until": r["sub_pause_until"] or "",
+                        "skip_quiet": bool(r["sub_skip_quiet"])
+                        if r["sub_skip_quiet"] is not None
+                        else True,
+                    }
+                )
+            return out
+
+    def list_all_enabled_briefs(self) -> list[BriefDefinition]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM briefs WHERE enabled = 1 ORDER BY visibility ASC, slug ASC"
+            ).fetchall()
+            return [self._row_to_brief(r) for r in rows]
+
+    # ---------- Subscriptions ---------------------------------------------
+
+    def upsert_subscription(
+        self,
+        brief_id: str,
+        person_sub: str,
+        *,
+        enabled: bool = True,
+        slot_mode: SlotMode = SlotMode.ALL,
+        weekdays_only: bool = False,
+        pause_until: str = "",
+        skip_quiet: bool = True,
+    ) -> None:
+        now = _now_iso()
+        with self.connect(immediate=True) as conn:
+            row = conn.execute("SELECT * FROM briefs WHERE id = ?", (brief_id,)).fetchone()
+            if row is None:
+                raise StoreError("brief not found")
+            if row["visibility"] == "personal" and row["owner_sub"] != person_sub:
+                raise PermissionDeniedError("cannot subscribe to another user's personal brief")
+            conn.execute(
+                """
+                INSERT INTO subscriptions (
+                    brief_id, person_sub, enabled, slot_mode, weekdays_only, pause_until, skip_quiet, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(brief_id, person_sub) DO UPDATE SET
+                    enabled = excluded.enabled,
+                    slot_mode = excluded.slot_mode,
+                    weekdays_only = excluded.weekdays_only,
+                    pause_until = excluded.pause_until,
+                    skip_quiet = excluded.skip_quiet,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    brief_id,
+                    person_sub,
+                    int(enabled),
+                    slot_mode.value,
+                    int(weekdays_only),
+                    pause_until,
+                    int(skip_quiet),
+                    now,
+                ),
+            )
+
+    def active_subscribers(self, brief_id: str) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.*, p.email, p.timezone, p.global_pause_until, p.display_name
+                FROM subscriptions s
+                JOIN people p ON p.subject = s.person_sub
+                WHERE s.brief_id = ? AND s.enabled = 1 AND p.active = 1
+                """,
+                (brief_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ---------- Dedup (seen_items) & Source Health ------------------------
+
+    def load_seen_keys(self, brief_id: str, lookback_days: int) -> set[str]:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=lookback_days)).isoformat()
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT item_key FROM seen_items WHERE brief_id = ? AND first_seen_at >= ?",
+                (brief_id, cutoff),
+            ).fetchall()
+            return {r["item_key"] for r in rows}
+
+    def record_seen_keys(
+        self, brief_id: str, item_keys: list[str], *, prune_older_than_days: int = 30
+    ) -> None:
+        now = _now_iso()
+        prune_cutoff = (
+            datetime.now(timezone.utc) - timedelta(days=prune_older_than_days)
+        ).isoformat()
+        with self.connect(immediate=True) as conn:
+            conn.executemany(
+                "INSERT OR IGNORE INTO seen_items (brief_id, item_key, first_seen_at) VALUES (?, ?, ?)",
+                [(brief_id, k, now) for k in item_keys],
+            )
+            conn.execute(
+                "DELETE FROM seen_items WHERE brief_id = ? AND first_seen_at < ?",
+                (brief_id, prune_cutoff),
+            )
+
+    def update_source_health(
+        self,
+        brief_id: str,
+        *,
+        active_keys: list[str],
+        quiet_keys: list[str],
+        failed_keys: dict[str, str],
+    ) -> None:
+        now = _now_iso()
+        with self.connect(immediate=True) as conn:
+            for key in active_keys:
+                conn.execute(
+                    """
+                    INSERT INTO source_health (
+                        brief_id, source_key, last_ok_at, last_post_at,
+                        consecutive_quiet, consecutive_errors, last_error, updated_at
+                    ) VALUES (?, ?, ?, ?, 0, 0, '', ?)
+                    ON CONFLICT(brief_id, source_key) DO UPDATE SET
+                        last_ok_at = excluded.last_ok_at,
+                        last_post_at = excluded.last_post_at,
+                        consecutive_quiet = 0,
+                        consecutive_errors = 0,
+                        last_error = '',
+                        updated_at = excluded.updated_at
+                    """,
+                    (brief_id, key, now, now, now),
+                )
+            for key in quiet_keys:
+                conn.execute(
+                    """
+                    INSERT INTO source_health (
+                        brief_id, source_key, last_ok_at, consecutive_quiet,
+                        consecutive_errors, last_error, updated_at
+                    ) VALUES (?, ?, ?, 1, 0, '', ?)
+                    ON CONFLICT(brief_id, source_key) DO UPDATE SET
+                        last_ok_at = excluded.last_ok_at,
+                        consecutive_quiet = source_health.consecutive_quiet + 1,
+                        consecutive_errors = 0,
+                        last_error = '',
+                        updated_at = excluded.updated_at
+                    """,
+                    (brief_id, key, now, now),
+                )
+            for key, err in failed_keys.items():
+                conn.execute(
+                    """
+                    INSERT INTO source_health (
+                        brief_id, source_key, consecutive_quiet,
+                        consecutive_errors, last_error, updated_at
+                    ) VALUES (?, ?, 0, 1, ?, ?)
+                    ON CONFLICT(brief_id, source_key) DO UPDATE SET
+                        consecutive_errors = source_health.consecutive_errors + 1,
+                        last_error = excluded.last_error,
+                        updated_at = excluded.updated_at
+                    """,
+                    (brief_id, key, err[:300], now),
+                )
+
+    def get_source_health(self, brief_id: str) -> dict[str, dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM source_health WHERE brief_id = ?", (brief_id,)
+            ).fetchall()
+            return {r["source_key"]: dict(r) for r in rows}
+
+    # ---------- Runs, Preview Queue, Deliveries & Gauge History -----------
+
+    def claim_scheduled_run(self, brief_id: str, slot_key: str) -> str | None:
+        """Atomically claim a scheduled slot; returns run_id or None if already claimed."""
+        run_id = uuid.uuid4().hex[:12]
+        now = _now_iso()
+        with self.connect(immediate=True) as conn:
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO runs (run_id, brief_id, slot_key, trigger, state, created_at)
+                    VALUES (?, ?, ?, 'scheduled', 'running', ?)
+                    """,
+                    (run_id, brief_id, slot_key, now),
+                )
+            except sqlite3.IntegrityError:
+                return None
+            return run_id
+
+    def enqueue_preview_run(
+        self,
+        brief_id: str,
+        person_sub: str,
+        *,
+        previews_per_hour: int = 6,
+        daily_source_call_budget: int = 60,
+    ) -> str:
+        one_hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        one_day_ago = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+        run_id = uuid.uuid4().hex[:12]
+        now = _now_iso()
+        with self.connect(immediate=True) as conn:
+            b = conn.execute("SELECT * FROM briefs WHERE id = ?", (brief_id,)).fetchone()
+            if b is None:
+                raise StoreError("brief not found")
+            if b["visibility"] == "personal" and b["owner_sub"] != person_sub:
+                raise PermissionDeniedError("cannot preview another user's personal brief")
+            cnt = conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM runs
+                WHERE requested_by = ? AND trigger = 'preview' AND created_at >= ?
+                """,
+                (person_sub, one_hour_ago),
+            ).fetchone()
+            assert cnt is not None
+            if int(cnt["n"]) >= previews_per_hour:
+                raise QuotaExceededError(f"maximum {previews_per_hour} previews per hour")
+            used_row = conn.execute(
+                """
+                SELECT COALESCE(SUM(r.source_calls), 0) AS total
+                FROM runs r
+                JOIN briefs br ON br.id = r.brief_id
+                WHERE (br.owner_sub = ? OR r.requested_by = ?)
+                  AND r.created_at >= ?
+                """,
+                (person_sub, person_sub, one_day_ago),
+            ).fetchone()
+            estimated = SourceSpec.model_validate_json(b["sources_json"]).estimated_calls()
+            used = int(used_row["total"]) if used_row else 0
+            if used + estimated > daily_source_call_budget:
+                raise QuotaExceededError("daily source call budget exceeded")
+            conn.execute(
+                """
+                INSERT INTO runs (
+                    run_id, brief_id, slot_key, trigger, requested_by, state, created_at
+                ) VALUES (?, ?, ?, 'preview', ?, 'queued', ?)
+                """,
+                (run_id, brief_id, f"preview:{run_id}", person_sub, now),
+            )
+            return run_id
+
+    def claim_next_queued_preview(self) -> dict[str, Any] | None:
+        with self.connect(immediate=True) as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM runs
+                WHERE trigger = 'preview' AND state = 'queued'
+                ORDER BY created_at ASC LIMIT 1
+                """
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute("UPDATE runs SET state = 'running' WHERE run_id = ?", (row["run_id"],))
+            return dict(row)
+
+    def finish_run(
+        self,
+        run_id: str,
+        *,
+        state: str,
+        subject: str = "",
+        brief_json: str | None = None,
+        rendered_html: str | None = None,
+        rendered_md: str | None = None,
+        gauge_state: str | None = None,
+        gauge_direction: str | None = None,
+        n_new: int = 0,
+        n_dropped: int = 0,
+        source_calls: int = 0,
+        synth_provider: str = "",
+        error: str = "",
+    ) -> None:
+        now = _now_iso()
+        with self.connect(immediate=True) as conn:
+            conn.execute(
+                """
+                UPDATE runs
+                SET state = ?, subject = ?, brief_json = ?, rendered_html = ?,
+                    rendered_md = ?, gauge_state = ?, gauge_direction = ?,
+                    n_new = ?, n_dropped = ?, source_calls = ?, synth_provider = ?,
+                    error = ?, finished_at = ?
+                WHERE run_id = ?
+                """,
+                (
+                    state,
+                    subject,
+                    brief_json,
+                    rendered_html,
+                    rendered_md,
+                    gauge_state,
+                    gauge_direction,
+                    n_new,
+                    n_dropped,
+                    source_calls,
+                    synth_provider,
+                    error[:500],
+                    now,
+                    run_id,
+                ),
+            )
+
+    def get_run(self, run_id: str, *, viewer_sub: str | None = None) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT r.*, b.visibility, b.owner_sub, b.title AS brief_title, b.archetype
+                FROM runs r
+                JOIN briefs b ON b.id = r.brief_id
+                WHERE r.run_id = ?
+                """,
+                (run_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            if viewer_sub is not None:
+                if row["visibility"] == "personal" and row["owner_sub"] != viewer_sub:
+                    raise PermissionDeniedError("cannot view another user's run")
+                if row["trigger"] == "preview" and row["requested_by"] not in (None, viewer_sub):
+                    raise PermissionDeniedError("cannot view another user's preview")
+            return dict(row)
+
+    def latest_run_for_brief(self, brief_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM runs
+                WHERE brief_id = ? AND trigger != 'preview'
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (brief_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def gauge_history(self, brief_id: str, *, limit: int = 30) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT run_id, created_at, gauge_state, gauge_direction, subject
+                FROM runs
+                WHERE brief_id = ? AND trigger != 'preview' AND gauge_state IS NOT NULL
+                ORDER BY created_at DESC LIMIT ?
+                """,
+                (brief_id, limit),
+            ).fetchall()
+            return list(reversed([dict(r) for r in rows]))
+
+    def record_delivery_intent(
+        self,
+        *,
+        run_id: str,
+        person_sub: str,
+        recipient_email: str,
+        delivery_key: str,
+    ) -> bool:
+        """Persist `possibly_sent` intent BEFORE calling mail transport.
+
+        Returns False if a delivery row for (run_id, person_sub) already exists,
+        preventing blind replays of uncertain or completed sends.
+        """
+        now = _now_iso()
+        with self.connect(immediate=True) as conn:
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO deliveries (
+                        run_id, person_sub, recipient_email, delivery_key, state, created_at
+                    ) VALUES (?, ?, ?, ?, 'possibly_sent', ?)
+                    """,
+                    (run_id, person_sub, recipient_email, delivery_key, now),
+                )
+            except sqlite3.IntegrityError:
+                return False
+            return True
+
+    def finalize_delivery(
+        self,
+        *,
+        delivery_key: str,
+        state: str,
+        mail_id: str | None = None,
+        error: str = "",
+    ) -> None:
+        now = _now_iso() if state == "sent" else None
+        with self.connect(immediate=True) as conn:
+            conn.execute(
+                """
+                UPDATE deliveries
+                SET state = ?, mail_id = COALESCE(?, mail_id), error = ?, sent_at = COALESCE(?, sent_at)
+                WHERE delivery_key = ?
+                """,
+                (state, mail_id, error[:400], now, delivery_key),
+            )
+
+    def recent_deliveries_for_person(
+        self, person_sub: str, *, limit: int = 30
+    ) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT d.*, r.subject, r.n_new, r.gauge_state, r.gauge_direction,
+                       b.title AS brief_title, b.id AS brief_id, b.archetype
+                FROM deliveries d
+                JOIN runs r ON r.run_id = d.run_id
+                JOIN briefs b ON b.id = r.brief_id
+                WHERE d.person_sub = ?
+                ORDER BY d.created_at DESC LIMIT ?
+                """,
+                (person_sub, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def daily_source_calls_used(self, person_sub: str) -> int:
+        day_ago = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COALESCE(SUM(r.source_calls), 0) AS total
+                FROM runs r
+                JOIN briefs b ON b.id = r.brief_id
+                WHERE (b.owner_sub = ? OR r.requested_by = ?)
+                  AND r.created_at >= ?
+                """,
+                (person_sub, person_sub, day_ago),
+            ).fetchone()
+            return int(row["total"]) if row else 0
+
+    # ---------- AI Brief Builder Job Queue --------------------------------
+
+    def enqueue_builder_job(
+        self,
+        person_sub: str,
+        prompt: str,
+        *,
+        seed_handles: list[str] | None = None,
+        drafts_per_hour: int = 12,
+    ) -> str:
+        one_hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        job_id = f"bld_{uuid.uuid4().hex[:12]}"
+        now = _now_iso()
+        with self.connect(immediate=True) as conn:
+            cnt = conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM builder_jobs
+                WHERE person_sub = ? AND created_at >= ?
+                """,
+                (person_sub, one_hour_ago),
+            ).fetchone()
+            assert cnt is not None
+            if int(cnt["n"]) >= drafts_per_hour:
+                raise QuotaExceededError(f"maximum {drafts_per_hour} builder drafts per hour")
+            conn.execute(
+                """
+                INSERT INTO builder_jobs (
+                    job_id, person_sub, prompt, seed_handles_json, state, created_at
+                ) VALUES (?, ?, ?, ?, 'queued', ?)
+                """,
+                (job_id, person_sub, prompt.strip(), json.dumps(seed_handles or []), now),
+            )
+            return job_id
+
+    def claim_next_builder_job(self) -> dict[str, Any] | None:
+        with self.connect(immediate=True) as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM builder_jobs
+                WHERE state = 'queued'
+                ORDER BY created_at ASC LIMIT 1
+                """
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                "UPDATE builder_jobs SET state = 'running' WHERE job_id = ?", (row["job_id"],)
+            )
+            return dict(row)
+
+    def finish_builder_job(
+        self,
+        job_id: str,
+        *,
+        state: str,
+        draft_json: str | None = None,
+        error: str = "",
+    ) -> None:
+        now = _now_iso()
+        with self.connect(immediate=True) as conn:
+            conn.execute(
+                """
+                UPDATE builder_jobs
+                SET state = ?, draft_json = ?, error = ?, finished_at = ?
+                WHERE job_id = ?
+                """,
+                (state, draft_json, error[:400], now, job_id),
+            )
+
+    def get_builder_job(self, job_id: str, *, viewer_sub: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM builder_jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if row is None:
+                return None
+            if row["person_sub"] != viewer_sub:
+                raise PermissionDeniedError("cannot view another user's builder job")
+            return dict(row)

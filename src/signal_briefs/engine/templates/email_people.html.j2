@@ -1,0 +1,68 @@
+{% set font = 'font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;' %}
+{% set active_authors = brief.per_author | selectattr('status', 'equalto', 'new_posts') | list %}
+{% set quiet_authors = brief.per_author | selectattr('status', 'equalto', 'quiet') | list %}
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark"><meta name="supported-color-schemes" content="light dark">
+<style>
+@media(max-width:480px){.content{padding:20px 14px!important}}
+@media(prefers-color-scheme:dark){body,.surface{background:#202124!important;color:#e8eaed!important}.muted{color:#adb4bd!important}.secondary{color:#cfd4dc!important}.rule{border-color:#3c4043!important}.warn{color:#f28b82!important}a{color:#8ab4f8!important}}
+</style><title>{{ definition.title }} — {{ label }} {{ today }}</title></head>
+<body class="surface" style="margin:0;background:#fff;{{ font }}font-size:14px;line-height:1.5;color:#20252a;">
+<table role="presentation" width="100%" align="center" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:640px;border-collapse:collapse;margin:0 auto;"><tr><td class="surface content" style="padding:24px 20px;{{ font }}font-size:14px;line-height:1.5;color:#20252a;">
+<p class="muted" style="margin:0 0 12px 0;color:#62676f;font-size:13px;">
+<em>{{ definition.title }} · {{ label }} {{ today }} · {{ n_new }} new items · {{ n_sources }} sources ({{ n_seen }} seen).</em>
+</p>
+{% if brief.tickers %}<p style="margin:0 0 14px 0;"><b>Tickers:</b> {{ brief.tickers|join(', ') }}</p>{% endif %}
+{% if brief.top_signal %}
+<h2 class="rule" style="margin:18px 0 8px 0;font-size:16px;font-weight:600;border-bottom:1px solid #dce1e5;padding-bottom:4px;">Top signal</h2>
+<ul style="margin:0 0 14px 18px;padding:0;">
+{% for ts in brief.top_signal %}
+  <li style="margin-bottom:8px;">
+    <b>{{ ts.headline }}</b> {{ tone_mark(ts.citation.tone) }}{% if ts.citation.unverified %} <span class="warn" style="color:#a83232;">[unverified]</span>{% endif %}<br>
+    <span class="secondary" style="color:#444;">{{ ts.rationale }}</span><br>
+    <a href="{{ ts.citation.url }}" style="color:#1a73e8;text-decoration:none;">@{{ ts.citation.author }}</a>
+  </li>
+{% endfor %}
+</ul>
+{% endif %}
+{% if brief.themes %}
+<h2 class="rule" style="margin:18px 0 8px 0;font-size:16px;font-weight:600;border-bottom:1px solid #dce1e5;padding-bottom:4px;">Themes</h2>
+<ul style="margin:0 0 14px 18px;padding:0;">
+{% for th in brief.themes %}
+  <li style="margin-bottom:10px;">
+    <b>{{ th.label }}.</b> {{ th.summary }}
+    {% if th.implication %}<br><span class="secondary" style="color:#444;"><em>Implication:</em> {{ th.implication }}</span>{% endif %}
+    {% if th.contributors %}<br><span class="muted" style="color:#62676f;font-size:13px;">Cited: {% for c in th.contributors %}<a href="{{ c.url }}" style="color:#1a73e8;text-decoration:none;">@{{ c.author }}</a>{{ tone_mark(c.tone) }}{% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}
+  </li>
+{% endfor %}
+</ul>
+{% endif %}
+{% if active_authors %}
+<h2 class="rule" style="margin:18px 0 8px 0;font-size:16px;font-weight:600;border-bottom:1px solid #dce1e5;padding-bottom:4px;">Per-source</h2>
+<ul style="margin:0 0 14px 18px;padding:0;">
+{% for a in active_authors %}
+  <li style="margin-bottom:6px;"><b>@{{ a.author }}</b>
+    <ul style="margin:4px 0 0 18px;padding:0;">
+    {% for p in a.posts %}
+      <li>{{ p.bullet }} {{ tone_mark(p.citation.tone) }} <a href="{{ p.citation.url }}" style="color:#1a73e8;text-decoration:none;">↗</a></li>
+    {% endfor %}
+    </ul>
+  </li>
+{% endfor %}
+</ul>
+{% endif %}
+{% if brief.jargon %}
+<h2 class="rule" style="margin:18px 0 8px 0;font-size:16px;font-weight:600;border-bottom:1px solid #dce1e5;padding-bottom:4px;">Jargon</h2>
+<ul style="margin:0 0 14px 18px;padding:0;">
+{% for j in brief.jargon %}<li style="margin-bottom:4px;"><b>{{ j.term }}</b> — {{ j.definition }}</li>{% endfor %}
+</ul>
+{% endif %}
+{% if not brief.top_signal and not brief.themes and not active_authors %}
+<p class="muted" style="color:#62676f;"><em>Quiet window. No new substantive posts since the last run.</em></p>
+{% endif %}
+<p class="muted rule" style="color:#62676f;font-size:12px;border-top:1px solid #dce1e5;padding-top:12px;margin:20px 0 0 0;">
+{% if quiet_authors %}Quiet: {% for a in quiet_authors %}@{{ a.author }}{% if not loop.last %}, {% endif %}{% endfor %}<br>{% endif %}
+<em>Failed sources: {{ brief.failed_sources|join(', ') if brief.failed_sources else 'none' }}. Model: {{ model }}. Run: {{ run_id }}.</em><br>
+{{ footer_line }}
+</p>
+</td></tr></table></body></html>

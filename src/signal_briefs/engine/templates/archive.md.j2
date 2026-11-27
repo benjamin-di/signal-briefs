@@ -1,0 +1,50 @@
+# {{ definition.title }} — {{ label }} {{ today }}
+
+_Run `{{ run_id }}` · {{ n_new }} new items · {{ n_sources }} sources · model `{{ model }}`_
+
+{% if archetype == 'gauge' %}
+> **Gauge:** {{ brief.gauge.state|upper }} ({{ brief.gauge.direction }}) — {{ brief.gauge.one_line }}
+
+{% endif %}
+{% if brief.top_signal %}
+## Top signal
+{% for ts in brief.top_signal %}
+- **{{ ts.headline }}** — {{ ts.rationale }} ([@{{ ts.citation.author }}]({{ ts.citation.url }}))
+{% endfor %}
+
+{% endif %}
+{% if archetype == 'people_themes' and brief.themes %}
+## Themes
+{% for th in brief.themes %}
+- **{{ th.label }}**: {{ th.summary }}
+{% endfor %}
+
+{% endif %}
+{% if archetype == 'gauge' %}
+{% if brief.metric_bullets %}
+## Metrics
+{% for m in brief.metric_bullets %}
+- {{ m.bullet }} ([@{{ m.citation.author }}]({{ m.citation.url }}))
+{% endfor %}
+
+{% endif %}
+## Primary evidence
+{% for e in brief.evidence_for %}
+- {{ e.bullet }} ([@{{ e.citation.author }}]({{ e.citation.url }}))
+{% else %}
+- None this window.
+{% endfor %}
+
+## Counter-evidence
+{% for e in brief.evidence_against %}
+- {{ e.bullet }} ([@{{ e.citation.author }}]({{ e.citation.url }}))
+{% else %}
+- None found.
+{% endfor %}
+{% endif %}
+{% if archetype == 'topic' and brief.developments %}
+## Key developments
+{% for d in brief.developments %}
+- **{{ d.label }}**: {{ d.summary }}
+{% endfor %}
+{% endif %}

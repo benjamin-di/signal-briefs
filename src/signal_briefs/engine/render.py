@@ -1,0 +1,147 @@
+"""Render validated briefs to Outlook-safe HTML email, Markdown archive, and subject lines."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
+
+from ..build_identity import BUILD
+from ..models import (
+    AnyBrief,
+    BriefDefinition,
+    GaugeBrief,
+    PeopleBrief,
+    TONE_MARK,
+    Tone,
+    TopicBrief,
+)
+
+_TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
+
+
+def _tone_mark(tone: Any) -> str:
+    if isinstance(tone, Tone):
+        return TONE_MARK.get(tone, "•")
+    try:
+        return TONE_MARK.get(Tone(tone), "•")
+    except (ValueError, KeyError):
+        return "•"
+
+
+def _direction_mark(direction: str, labels: tuple[str, str, str]) -> str:
+    low = direction.strip().lower()
+    if low == labels[0].lower() or low in {"tightening", "rising", "up"}:
+        return "↑"
+    if low == labels[2].lower() or low in {"easing", "falling", "down"}:
+        return "↓"
+    return "→"
+
+
+def _gauge_color(state: str, labels: tuple[str, str, str]) -> str:
+    low = state.strip().lower()
+    if low == labels[0].lower():
+        return "#a83232"
+    if low == labels[2].lower():
+        return "#2e7d32"
+    return "#b58900"
+
+
+def _make_env(*, autoescape: bool) -> Environment:
+    env = Environment(
+        loader=FileSystemLoader(str(_TEMPLATE_DIR)),
+        autoescape=select_autoescape(["html", "j2"]) if autoescape else False,
+        undefined=StrictUndefined,
+        trim_blocks=True,
+        lstrip_blocks=True,
+    )
+    env.globals["tone_mark"] = _tone_mark
+    env.globals["direction_mark"] = _direction_mark
+    env.globals["gauge_color"] = _gauge_color
+    return env
+
+
+def _clean_subject(text: str) -> str:
+    return " ".join(text.replace("\r", " ").replace("\n", " ").split())[:96]
+
+
+def render_subject(
+    definition: BriefDefinition,
+    brief: AnyBrief,
+    *,
+    label: str,
+    today: str,
+) -> str:
+    if isinstance(brief, GaugeBrief):
+        arrow = _direction_mark(brief.gauge.direction, definition.editorial.gauge_direction_labels)
+        base = f"{definition.title} — {brief.gauge.state.upper()} {arrow} · {today}"
+        themes = brief.subject_themes[:2]
+        return _clean_subject(f"{base} · {', '.join(themes)}" if themes else base)
+    themes = brief.subject_themes or (["quiet window"] if brief.n_new == 0 else [])
+    base = f"{definition.title} — {label} {today}"
+    return _clean_subject(f"{base} · {', '.join(themes)}" if themes else base)
+
+
+def render_email_html(
+    definition: BriefDefinition,
+    brief: AnyBrief,
+    *,
+    label: str,
+    today: str,
+    n_new: int,
+    n_seen: int,
+    n_sources: int,
+    model: str,
+    run_id: str,
+) -> str:
+    env = _make_env(autoescape=True)
+    if isinstance(brief, PeopleBrief):
+        tmpl = env.get_template("email_people.html.j2")
+    elif isinstance(brief, GaugeBrief):
+        tmpl = env.get_template("email_gauge.html.j2")
+    elif isinstance(brief, TopicBrief):
+        tmpl = env.get_template("email_topic.html.j2")
+    else:
+        raise TypeError(f"unsupported brief type: {type(brief)!r}")
+
+    return tmpl.render(
+        definition=definition,
+        brief=brief,
+        label=label,
+        today=today,
+        n_new=n_new,
+        n_seen=n_seen,
+        n_sources=n_sources,
+        model=model,
+        run_id=run_id,
+        footer_line=BUILD.email_footer(),
+    )
+
+
+def render_archive_markdown(
+    definition: BriefDefinition,
+    brief: AnyBrief,
+    *,
+    label: str,
+    today: str,
+    n_new: int,
+    n_seen: int,
+    n_sources: int,
+    model: str,
+    run_id: str,
+) -> str:
+    env = _make_env(autoescape=False)
+    tmpl = env.get_template("archive.md.j2")
+    return tmpl.render(
+        definition=definition,
+        brief=brief,
+        archetype=definition.archetype.value,
+        label=label,
+        today=today,
+        n_new=n_new,
+        n_seen=n_seen,
+        n_sources=n_sources,
+        model=model,
+        run_id=run_id,
+    )

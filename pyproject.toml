@@ -1,0 +1,69 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "signal-briefs"
+version = "0.1.0"
+description = "Multi-user scheduled X & web intelligence briefs with pluggable sources, structured synthesis, and an OIDC web UI"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE", "NOTICE"]
+readme = "README.md"
+authors = [{ name = "benjamin-di" }]
+dependencies = [
+    "pydantic>=2.11,<3",
+    "httpx>=0.28,<1",
+    "jinja2>=3.1,<4",
+    "pyyaml>=6,<7",
+    "tzdata>=2024.1",
+    "signin-window[oidc]==0.4.17",
+    "python-multipart>=0.0.20,<1",
+    "uvicorn>=0.34,<1",
+]
+
+[project.scripts]
+signal-briefs = "signal_briefs.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/benjamin-di/signal-briefs"
+Repository = "https://github.com/benjamin-di/signal-briefs"
+Issues = "https://github.com/benjamin-di/signal-briefs/issues"
+
+[dependency-groups]
+dev = [
+    "pytest>=8,<10",
+    "pytest-asyncio>=0.25",
+    "pytest-cov>=6",
+    "hypothesis>=6.120,<7",
+    "ruff>=0.12,<1",
+    "mypy>=1.18,<2",
+    "types-PyYAML",
+    "build",
+]
+
+[tool.hatch.build]
+artifacts = ["src/signal_briefs/build_identity.json"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/signal_briefs"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+markers = [
+    "live: requires external API keys and network",
+    "browser: requires Playwright Chromium",
+]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+check_untyped_defs = true

@@ -1,0 +1,930 @@
+"""Starlette Connections UI for Signal Briefs (OIDC, strict CSP, zero worker credentials)."""
+
+from __future__ import annotations
+
+import html
+import json
+import os
+import re
+import uuid
+from importlib import resources
+from typing import Any, Callable
+from urllib.parse import urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from signin_window.oidc import BrowserAuth, OIDCConfig
+from starlette.applications import Starlette
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.routing import Route
+
+from ..build_identity import BUILD
+from ..config import Settings
+from ..models import (
+    Archetype,
+    BriefDefinition,
+    DayPattern,
+    EditorialConfig,
+    ScheduleConfig,
+    ScheduleSlot,
+    SlotMode,
+    SourceSpec,
+    TopicQuerySpec,
+    Visibility,
+)
+from ..store import PermissionDeniedError, QuotaExceededError, Store, StoreError
+from .ui import HUB_CSP, format_slot_local, hub_page, render_hour_select, render_timezone_select
+
+_STATIC_ASSETS = {
+    "app.css": "text/css; charset=utf-8",
+    "app.js": "text/javascript; charset=utf-8",
+}
+
+IdentityProvider = Callable[[Request], dict[str, Any] | None]
+
+
+def _hub_html(content: str, status_code: int = 200) -> HTMLResponse:
+    return HTMLResponse(
+        content,
+        status_code=status_code,
+        headers={
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+            "Content-Security-Policy": HUB_CSP,
+        },
+    )
+
+
+def _wants_json(request: Request) -> bool:
+    return "application/json" in request.headers.get("accept", "").lower()
+
+
+def _origin_ok(request: Request, public_url: str) -> bool:
+    expected = urlparse(public_url)
+    expected_origin = f"{expected.scheme}://{expected.netloc}"
+    return request.headers.getlist("origin") == [expected_origin]
+
+
+def _slugify(title: str, owner_sub: str) -> str:
+    base = re.sub(r"[^a-z0-9]+", "-", title.strip().lower()).strip("-")[:36] or "brief"
+    suffix = re.sub(r"[^a-z0-9]+", "", owner_sub.lower())[:6] or "u"
+    return f"{base}-{suffix}-{uuid.uuid4().hex[:6]}"
+
+
+def _health_pill(health: dict[str, Any] | None) -> str:
+    if not health:
+        return '<span class="pill">new</span>'
+    errs = int(health.get("consecutive_errors") or 0)
+    quiet = int(health.get("consecutive_quiet") or 0)
+    if errs >= 2:
+        return f'<span class="pill pill-danger">not found ({errs}x)</span>'
+    if errs == 1:
+        return '<span class="pill pill-warning">error (1x)</span>'
+    if quiet >= 6:
+        return f'<span class="pill pill-warning">quiet ({quiet}x)</span>'
+    return '<span class="pill pill-success">active</span>'
+
+
+def create_app(
+    settings: Settings,
+    store: Store,
+    *,
+    identity_override: IdentityProvider | None = None,
+) -> Starlette:
+    """Build the Connections Starlette application.
+
+    In production, configures `signin-window[oidc]` `BrowserAuth`.
+    In offline tests, `identity_override` supplies synthetic verified identities.
+    """
+    auth: BrowserAuth | None = None
+    if identity_override is None and settings.oidc.issuer and settings.oidc.client_id:
+        settings.session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(settings.session_dir, 0o700)
+        auth = BrowserAuth(
+            OIDCConfig(
+                issuer=settings.oidc.issuer,
+                client_id=settings.oidc.client_id,
+                client_secret=settings.oidc.client_secret,
+                public_url=settings.serve.public_url,
+                state_dir=settings.session_dir,
+                cookie_name=settings.oidc.cookie_name,
+                required_group=settings.oidc.required_group,
+                claim_names=("email",),
+            ),
+        )
+
+    def _current_identity(request: Request) -> dict[str, Any] | None:
+        if identity_override is not None:
+            ident = identity_override(request)
+        elif auth is not None:
+            ident = auth.identity(request)
+        else:
+            ident = None
+        if ident is not None:
+            store.upsert_person(
+                str(ident["sub"]),
+                email=str(ident.get("email") or (ident.get("claims") or {}).get("email") or ""),
+                display_name=str(ident.get("label") or ident.get("name") or ""),
+                active=True,
+            )
+        return ident
+
+    def _require_auth(request: Request) -> tuple[dict[str, Any], dict[str, Any]] | Response:
+        ident = _current_identity(request)
+        if ident is None:
+            if _wants_json(request):
+                return JSONResponse({"error": "authentication required"}, status_code=401)
+            if auth is not None:
+                return RedirectResponse("/connections/login", status_code=303)
+            return _hub_html(
+                hub_page(
+                    "Sign in required",
+                    '<p class="muted">Configure OIDC in signal-briefs.toml to sign in.</p>',
+                    show_nav=False,
+                ),
+                status_code=401,
+            )
+        sub = str(ident["sub"])
+        person = store.get_person(sub)
+        if person is None:
+            person = store.upsert_person(
+                sub,
+                email=str(ident.get("email") or (ident.get("claims") or {}).get("email") or ""),
+                display_name=str(ident.get("label") or ident.get("name") or ""),
+            )
+        return ident, person
+
+    def _check_post(request: Request) -> Response | None:
+        if auth is not None:
+            if not auth.origin_ok(request):
+                return JSONResponse({"error": "invalid origin"}, status_code=403)
+        elif not _origin_ok(request, settings.serve.public_url):
+            return JSONResponse({"error": "invalid origin"}, status_code=403)
+        return None
+
+    # ---------- View renderers --------------------------------------------
+
+    def _render_briefs_view(person: dict[str, Any]) -> str:
+        sub = str(person["subject"])
+        tz = str(person["timezone"] or "UTC")
+        email = str(person["email"] or "No email on profile")
+        entries = store.list_briefs_for_person(sub)
+
+        curated_cards: list[str] = []
+        personal_cards: list[str] = []
+
+        for item in entries:
+            b: BriefDefinition = item["brief"]
+            latest = store.latest_run_for_brief(b.id)
+            if not item["subscribed"] or not item["sub_enabled"]:
+                pill = '<span class="pill">Off</span>'
+            elif item["pause_until"]:
+                pill = f'<span class="pill pill-warning">Paused until {html.escape(item["pause_until"])}</span>'
+            else:
+                pill = '<span class="pill pill-success">Active</span>'
+
+            slots_str = ", ".join(
+                f"{s.label} {format_slot_local(s, b.schedule.timezone, tz)}"
+                for s in b.schedule.slots
+            )
+            last_meta = "No runs yet"
+            if latest:
+                if latest.get("gauge_state"):
+                    last_meta = (
+                        f"Last: {latest['gauge_state'].upper()} ({latest['gauge_direction']}) · "
+                        f"{latest['n_new']} new"
+                    )
+                else:
+                    last_meta = f"Last: {latest['n_new']} new items ({latest['state']})"
+
+            slot_radios = ""
+            if len(b.schedule.slots) >= 2:
+                opts = [
+                    ("all", f"All slots ({slots_str})"),
+                    ("slot_a", f"{b.schedule.slots[0].label} only"),
+                    ("slot_b", f"{b.schedule.slots[1].label} only"),
+                ]
+                slot_radios = (
+                    '<fieldset class="radios"><legend>Cadence</legend>'
+                    + "".join(
+                        f'<label class="check"><input type="radio" name="slot_mode" value="{val}"'
+                        + (" checked" if item["slot_mode"] == val else "")
+                        + f"> {html.escape(lbl)}</label>"
+                        for val, lbl in opts
+                    )
+                    + "</fieldset>"
+                )
+
+            edit_link = (
+                f'<a class="button btn-sm" href="/connections/?view=edit&id={html.escape(b.id, quote=True)}">Edit brief</a>'
+                if b.visibility == Visibility.PERSONAL
+                else ""
+            )
+            card = (
+                '<article class="panel">'
+                f'<div class="panel-head"><div><h2>{html.escape(b.title)}</h2>'
+                f'<span class="badge">{html.escape(b.archetype.value)}</span> '
+                f'<span class="badge">{html.escape(b.sources.kind)}</span></div>{pill}</div>'
+                f'<p class="muted small">{html.escape(b.description or b.editorial.focus)}</p>'
+                f'<p class="muted small">Schedule ({html.escape(tz)}): {html.escape(slots_str)} · {html.escape(last_meta)}</p>'
+                '<form method="post" action="/connections/subscription" data-async="reload">'
+                f'<input type="hidden" name="brief_id" value="{html.escape(b.id, quote=True)}">'
+                '<div class="stack">'
+                '<label class="check"><input type="checkbox" name="enabled"'
+                + (" checked" if item["sub_enabled"] else "")
+                + "> Deliver to "
+                + html.escape(email)
+                + "</label>"
+                + slot_radios
+                + '<label class="check"><input type="checkbox" name="weekdays_only"'
+                + (" checked" if item["weekdays_only"] else "")
+                + "> Weekdays only</label>"
+                + '<label class="check"><input type="checkbox" name="skip_quiet"'
+                + (" checked" if item["skip_quiet"] else "")
+                + "> Skip quiet windows</label>"
+                + '<div class="field"><label>Pause until (optional)</label>'
+                + f'<input type="date" name="pause_until" value="{html.escape(item["pause_until"], quote=True)}"></div>'
+                + '<div class="form-error" role="alert"></div>'
+                + '<div class="actions-row">'
+                + '<button type="submit" class="button primary btn-sm">Save</button>'
+                + edit_link
+                + f'<button type="button" class="button btn-sm" data-preview-brief="{html.escape(b.id, quote=True)}">Live preview</button>'
+                + "</div></div></form></article>"
+            )
+            if b.visibility == Visibility.CURATED:
+                curated_cards.append(card)
+            else:
+                personal_cards.append(card)
+
+        curated_section = (
+            '<section class="section"><h2>Curated Briefs</h2>'
+            + (
+                f'<div class="cards-grid">{"".join(curated_cards)}</div>'
+                if curated_cards
+                else '<p class="muted small">No curated briefs configured.</p>'
+            )
+            + "</section>"
+        )
+        personal_section = (
+            '<section class="section">'
+            '<div class="panel-head"><h2>Your Personal Briefs</h2>'
+            '<a class="button primary btn-sm" href="/connections/?view=new">+ New brief</a></div>'
+            + (
+                f'<div class="cards-grid">{"".join(personal_cards)}</div>'
+                if personal_cards
+                else '<p class="muted small">You have no personal briefs yet. Create one with the AI Brief Builder.</p>'
+            )
+            + "</section>"
+        )
+        preview_modal = '<div id="preview-output" class="panel" hidden></div>'
+        return curated_section + personal_section + preview_modal
+
+    def _render_editor_view(person: dict[str, Any], brief: BriefDefinition | None) -> str:
+        is_edit = brief is not None
+        tz = brief.schedule.timezone if brief else str(person["timezone"] or "UTC")
+        title_val = brief.title if brief else ""
+        desc_val = brief.description if brief else ""
+        arch_val = brief.archetype.value if brief else Archetype.PEOPLE_THEMES.value
+        kind_val = brief.sources.kind if brief else "x_handles"
+        handles_val = "\n".join(brief.sources.handles) if brief else ""
+        tmpl_val = (
+            brief.sources.query_template if brief else "latest substantive posts from @{handle}"
+        )
+        excl_val = ", ".join(brief.sources.excluded_handles) if brief else "grok"
+        queries_val = (
+            "\n".join(
+                f"{q.key} | {'counter' if q.is_counter_evidence else 'main'} | {q.query}"
+                for q in brief.sources.queries
+            )
+            if brief
+            else ""
+        )
+        ed = brief.editorial if brief else EditorialConfig()
+        slot_a_hour = (
+            brief.schedule.slots[0].hour if brief and len(brief.schedule.slots) >= 1 else 8
+        )
+        slot_b_hour = (
+            brief.schedule.slots[1].hour if brief and len(brief.schedule.slots) >= 2 else None
+        )
+        day_pattern = brief.schedule.day_pattern.value if brief else DayPattern.DAILY.value
+
+        health_html = ""
+        if brief is not None:
+            hmap = store.get_source_health(brief.id)
+            keys = (
+                brief.sources.handles
+                if brief.sources.kind == "x_handles"
+                else [q.key for q in brief.sources.queries]
+            )
+            if keys:
+                chips = "".join(
+                    f'<span class="chip">{html.escape(k)} {_health_pill(hmap.get(k))}</span>'
+                    for k in keys
+                )
+                health_html = f'<div class="panel"><h3>Source Health</h3><div class="chips">{chips}</div></div>'
+
+        builder_panel = ""
+        if not is_edit:
+            builder_panel = (
+                '<article class="panel builder-panel">'
+                '<div class="panel-head"><h2>AI Brief Builder</h2><span class="pill">Recommended</span></div>'
+                '<p class="muted small">Describe what you want to monitor in 1–2 sentences. '
+                "We will draft balanced queries (including counter-evidence for gauges) and fill the form below.</p>"
+                '<form id="builder-form" method="post" action="/connections/builder">'
+                '<div class="stack">'
+                '<div class="field"><label for="builder-goal">What do you want to track?</label>'
+                '<textarea id="builder-goal" name="goal" rows="2" placeholder="e.g. Track whether datacenter GPU rental scarcity is easing or tightening"></textarea></div>'
+                '<div class="field"><label for="builder-handles">Optional seed handles (comma-separated)</label>'
+                '<input id="builder-handles" name="seed_handles" type="text" placeholder="@handle1, @handle2"></div>'
+                '<div class="form-error" role="alert"></div>'
+                '<div class="actions-row"><button type="submit" class="button primary">Draft brief with AI</button>'
+                '<span id="builder-status" class="muted small"></span></div>'
+                "</div></form></article>"
+            )
+
+        action = (
+            f"/connections/briefs/{html.escape(brief.id, quote=True)}"
+            if brief
+            else "/connections/briefs"
+        )
+        delete_btn = (
+            f'<form method="post" action="/connections/briefs/{html.escape(brief.id, quote=True)}/delete" class="inline-form">'
+            '<button type="submit" class="button danger">Delete brief</button></form>'
+            if brief
+            else ""
+        )
+
+        arch_opts = "".join(
+            f'<option value="{v}"' + (" selected" if arch_val == v else "") + f">{lbl}</option>"
+            for v, lbl in [
+                ("people_themes", "People & Themes (follow accounts)"),
+                ("gauge", "Signal Gauge (3-state dial + counter-evidence)"),
+                ("topic", "Topic Digest (general developments)"),
+            ]
+        )
+        kind_opts = "".join(
+            f'<option value="{v}"' + (" selected" if kind_val == v else "") + f">{lbl}</option>"
+            for v, lbl in [
+                ("x_handles", "X Handles (one search per handle)"),
+                ("x_topics", "X Topic Queries (open firehose)"),
+                ("xai_web", "Web Search Queries"),
+            ]
+        )
+        day_opts = "".join(
+            f'<option value="{v}"' + (" selected" if day_pattern == v else "") + f">{lbl}</option>"
+            for v, lbl in [
+                ("daily", "Every day (7 days)"),
+                ("weekdays", "Weekdays only (Mon–Fri)"),
+                ("market_week", "Market week (Sun PM – Fri PM)"),
+            ]
+        )
+
+        form_html = (
+            f'<article class="panel"><form id="brief-editor-form" method="post" action="{action}">'
+            '<div class="stack">'
+            f'<div class="field"><label for="b-title">Title</label><input id="b-title" name="title" required value="{html.escape(title_val, quote=True)}"></div>'
+            f'<div class="field"><label for="b-desc">Short description</label><input id="b-desc" name="description" value="{html.escape(desc_val, quote=True)}"></div>'
+            '<div class="row-2">'
+            f'<div class="field"><label for="b-arch">Report archetype</label><select id="b-arch" name="archetype">{arch_opts}</select></div>'
+            f'<div class="field"><label for="b-kind">Source adapter</label><select id="b-kind" name="source_kind">{kind_opts}</select></div>'
+            "</div>"
+            '<div class="field"><label for="b-handles">X Handles (one per line or comma-separated, for x_handles)</label>'
+            f'<textarea id="b-handles" name="handles" rows="4" placeholder="handle1&#10;handle2">{html.escape(handles_val)}</textarea></div>'
+            f'<div class="field"><label for="b-qtmpl">Per-handle query template</label><input id="b-qtmpl" name="query_template" value="{html.escape(tmpl_val, quote=True)}"></div>'
+            '<div class="field"><label for="b-queries">Topic queries (one per line: <code>key | main|counter | query text</code>)</label>'
+            f'<textarea id="b-queries" name="queries" rows="5" placeholder="procurement | main | Firsthand GPU rental reports...&#10;easing | counter | Evidence scarcity is easing...">{html.escape(queries_val)}</textarea></div>'
+            f'<div class="field"><label for="b-excl">Excluded handles</label><input id="b-excl" name="excluded_handles" value="{html.escape(excl_val, quote=True)}"></div>'
+            '<div class="field"><label for="b-focus">Editorial focus</label>'
+            f'<textarea id="b-focus" name="focus" rows="2">{html.escape(ed.focus)}</textarea></div>'
+            '<div class="row-2">'
+            f'<div class="field"><label for="b-signal">Top-signal bar</label><input id="b-signal" name="signal_bar" value="{html.escape(ed.signal_bar, quote=True)}"></div>'
+            f'<div class="field"><label for="b-noise">Noise filter</label><input id="b-noise" name="noise_filter" value="{html.escape(ed.noise_filter, quote=True)}"></div>'
+            "</div>"
+            '<div class="row-3">'
+            f'<div class="field"><label for="b-tz">Schedule timezone</label>{render_timezone_select(tz, field_id="b-tz", name="schedule_timezone")}</div>'
+            f'<div class="field"><label for="b-h1">Primary fire hour</label>{render_hour_select(slot_a_hour, field_id="b-h1", name="slot_a_hour")}</div>'
+            f'<div class="field"><label for="b-h2">Second fire hour (optional)</label>{render_hour_select(slot_b_hour, field_id="b-h2", name="slot_b_hour", allow_empty=True)}</div>'
+            "</div>"
+            f'<div class="field"><label for="b-days">Day pattern</label><select id="b-days" name="day_pattern">{day_opts}</select></div>'
+            '<div class="form-error" role="alert"></div>'
+            '<div class="actions-row">'
+            f'<button type="submit" class="button primary">{"Save changes" if is_edit else "Create brief"}</button>'
+            '<a class="button" href="/connections/?view=briefs">Cancel</a>'
+            "</div></div></form>"
+            + (f'<div class="danger-zone">{delete_btn}</div>' if delete_btn else "")
+            + "</article>"
+        )
+        return builder_panel + health_html + form_html
+
+    def _render_history_view(person: dict[str, Any]) -> str:
+        sub = str(person["subject"])
+        entries = store.list_briefs_for_person(sub)
+
+        # Render compact 30-day gauge strips for any Gauge briefs visible to the user.
+        gauge_strips: list[str] = []
+        for item in entries:
+            b: BriefDefinition = item["brief"]
+            if b.archetype != Archetype.GAUGE:
+                continue
+            pts = store.gauge_history(b.id, limit=30)
+            if not pts:
+                continue
+            cells = "".join(
+                f'<a class="gauge-cell gauge-{html.escape(str(p["gauge_state"]).lower(), quote=True)}" '
+                f'href="/connections/runs/{html.escape(p["run_id"], quote=True)}" '
+                f'title="{html.escape(str(p["created_at"])[:10])} · {html.escape(str(p["gauge_state"]).upper())} ({html.escape(str(p["gauge_direction"]))})"></a>'
+                for p in pts
+            )
+            gauge_strips.append(
+                f'<article class="panel"><h3>{html.escape(b.title)} — 30-day Gauge</h3>'
+                f'<div class="gauge-strip">{cells}</div></article>'
+            )
+
+        deliveries = store.recent_deliveries_for_person(sub, limit=30)
+        if deliveries:
+            rows = []
+            for d in deliveries:
+                state = str(d["state"])
+                cls = {
+                    "sent": "pill pill-success",
+                    "possibly_sent": "pill pill-warning",
+                    "failed": "pill pill-danger",
+                }.get(state, "pill")
+                rows.append(
+                    '<div class="history-row">'
+                    '<div><div class="history-head">'
+                    f'<a href="/connections/runs/{html.escape(d["run_id"], quote=True)}"><b>{html.escape(d["brief_title"])}</b></a> '
+                    f'<span class="{cls}">{html.escape(state)}</span></div>'
+                    f'<p class="muted small">{html.escape(d["subject"] or "(no subject)")}</p></div>'
+                    f'<span class="muted small">{html.escape(str(d["created_at"])[:16].replace("T", " "))} UTC</span>'
+                    "</div>"
+                )
+            hist_html = f'<article class="panel"><h2>Recent Deliveries</h2><div class="history-list">{"".join(rows)}</div></article>'
+        else:
+            hist_html = '<article class="panel"><h2>Recent Deliveries</h2><p class="muted small">No deliveries recorded yet.</p></article>'
+
+        return "".join(gauge_strips) + hist_html
+
+    def _render_settings_view(person: dict[str, Any]) -> str:
+        sub = str(person["subject"])
+        used_calls = store.daily_source_calls_used(sub)
+        budget = settings.quotas.daily_source_call_budget
+        return (
+            '<article class="panel">'
+            '<div class="panel-head"><h2>Account &amp; Delivery Settings</h2></div>'
+            '<p class="muted small">Delivery email (verified from sign-in): '
+            f"<b>{html.escape(str(person['email'] or 'Not provided'))}</b></p>"
+            f'<p class="muted small">Daily personal source-call usage: <b>{used_calls} / {budget}</b></p>'
+            '<form method="post" action="/connections/settings" data-async="reload">'
+            f'<input type="hidden" name="revision" value="{int(person["revision"])}">'
+            '<div class="stack">'
+            '<div class="field"><label for="pref-tz">Default timezone</label>'
+            + render_timezone_select(str(person["timezone"] or "UTC"))
+            + "</div>"
+            '<div class="field"><label for="global-pause">Vacation pause until (all briefs)</label>'
+            f'<input id="global-pause" type="date" name="global_pause_until" value="{html.escape(str(person["global_pause_until"] or ""), quote=True)}"></div>'
+            '<div class="form-error" role="alert"></div>'
+            '<div class="actions-row"><button type="submit" class="button primary">Save settings</button></div>'
+            "</div></form></article>"
+        )
+
+    # ---------- HTTP handlers ---------------------------------------------
+
+    async def index(request: Request) -> Response:
+        return RedirectResponse("/connections/", status_code=303)
+
+    async def connections_home(request: Request) -> Response:
+        res = _require_auth(request)
+        if isinstance(res, Response):
+            return res
+        ident, person = res
+        view = request.query_params.get("view", "briefs")
+        account_label = str(person.get("display_name") or person.get("email") or ident["sub"])
+
+        if view == "new":
+            return _hub_html(
+                hub_page(
+                    "New Brief",
+                    _render_editor_view(person, None),
+                    intro="Use the AI Brief Builder or configure sources and schedule directly.",
+                    active_view="new",
+                    account_label=account_label,
+                )
+            )
+        if view == "edit":
+            bid = request.query_params.get("id", "")
+            try:
+                brief = store.get_brief(bid, viewer_sub=str(person["subject"]))
+            except PermissionDeniedError:
+                return _hub_html(
+                    hub_page("Forbidden", "<p>Access denied.</p>", account_label=account_label),
+                    status_code=403,
+                )
+            if brief is None or brief.visibility != Visibility.PERSONAL:
+                return _hub_html(
+                    hub_page("Not found", "<p>Brief not found.</p>", account_label=account_label),
+                    status_code=404,
+                )
+            return _hub_html(
+                hub_page(
+                    f"Edit {brief.title}",
+                    _render_editor_view(person, brief),
+                    active_view="briefs",
+                    account_label=account_label,
+                )
+            )
+        if view == "history":
+            return _hub_html(
+                hub_page(
+                    "History & Gauges",
+                    _render_history_view(person),
+                    intro="Recent deliveries and 30-day gauge trends.",
+                    active_view="history",
+                    account_label=account_label,
+                )
+            )
+        if view == "settings":
+            return _hub_html(
+                hub_page(
+                    "Settings",
+                    _render_settings_view(person),
+                    active_view="settings",
+                    account_label=account_label,
+                )
+            )
+        return _hub_html(
+            hub_page(
+                "Briefs",
+                _render_briefs_view(person),
+                intro="Subscribe to curated digests or manage your personal scheduled briefs.",
+                active_view="briefs",
+                account_label=account_label,
+            )
+        )
+
+    async def save_subscription(request: Request) -> Response:
+        if err := _check_post(request):
+            return err
+        res = _require_auth(request)
+        if isinstance(res, Response):
+            return res
+        _ident, person = res
+        form = await request.form()
+        brief_id = str(form.get("brief_id") or "")
+        enabled = form.get("enabled") is not None
+        slot_mode_raw = str(form.get("slot_mode") or "all")
+        try:
+            slot_mode = SlotMode(slot_mode_raw)
+            store.upsert_subscription(
+                brief_id,
+                str(person["subject"]),
+                enabled=enabled,
+                slot_mode=slot_mode,
+                weekdays_only=form.get("weekdays_only") is not None,
+                pause_until=str(form.get("pause_until") or "").strip(),
+                skip_quiet=form.get("skip_quiet") is not None,
+            )
+        except (ValueError, StoreError) as exc:
+            if _wants_json(request):
+                return JSONResponse({"error": str(exc)}, status_code=400)
+            return RedirectResponse("/connections/?view=briefs", status_code=303)
+        if _wants_json(request):
+            return JSONResponse({"ok": True, "message": "Subscription saved"})
+        return RedirectResponse("/connections/?view=briefs", status_code=303)
+
+    def _parse_brief_form(
+        form: Any, *, owner_sub: str, existing_slug: str | None = None
+    ) -> BriefDefinition:
+        title = str(form.get("title") or "").strip()
+        desc = str(form.get("description") or "").strip()
+        archetype = Archetype(str(form.get("archetype") or "people_themes"))
+        kind = str(form.get("source_kind") or "x_handles")
+        raw_handles = re.split(r"[\n,]+", str(form.get("handles") or ""))
+        handles = [h.strip().lstrip("@") for h in raw_handles if h.strip()]
+        raw_excl = re.split(r"[\n,]+", str(form.get("excluded_handles") or "grok"))
+        excluded = [h.strip().lstrip("@") for h in raw_excl if h.strip()]
+
+        queries: list[TopicQuerySpec] = []
+        for idx, line in enumerate(str(form.get("queries") or "").splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            parts = [p.strip() for p in stripped.split("|", 2)]
+            if len(parts) == 3:
+                qkey, qmode, qtext = parts
+                queries.append(
+                    TopicQuerySpec(
+                        key=qkey,
+                        query=qtext,
+                        is_counter_evidence=qmode.lower().startswith("counter"),
+                    )
+                )
+            else:
+                queries.append(TopicQuerySpec(key=f"q{idx}", query=stripped))
+
+        sources = SourceSpec(
+            kind=kind,  # type: ignore[arg-type]
+            handles=handles,
+            query_template=str(
+                form.get("query_template") or "latest substantive posts from @{handle}"
+            ).strip(),
+            queries=queries,
+            excluded_handles=excluded,
+        )
+        editorial = EditorialConfig(
+            focus=str(form.get("focus") or EditorialConfig().focus).strip(),
+            signal_bar=str(form.get("signal_bar") or EditorialConfig().signal_bar).strip(),
+            noise_filter=str(form.get("noise_filter") or EditorialConfig().noise_filter).strip(),
+        )
+        sched_tz = str(form.get("schedule_timezone") or "UTC").strip()
+        try:
+            ZoneInfo(sched_tz)
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            raise ValueError(f"invalid timezone: {sched_tz}") from exc
+        h1 = int(str(form.get("slot_a_hour") or "8"))
+        slots = [ScheduleSlot(key="slot_a", hour=h1, minute=0, label="AM" if h1 < 12 else "PM")]
+        h2_raw = str(form.get("slot_b_hour") or "").strip()
+        if h2_raw != "":
+            h2 = int(h2_raw)
+            if h2 != h1:
+                slots.append(
+                    ScheduleSlot(key="slot_b", hour=h2, minute=0, label="PM" if h2 >= 12 else "AM")
+                )
+        schedule = ScheduleConfig(
+            timezone=sched_tz,
+            slots=slots,
+            day_pattern=DayPattern(str(form.get("day_pattern") or "daily")),
+        )
+        return BriefDefinition(
+            slug=existing_slug or _slugify(title, owner_sub),
+            title=title,
+            description=desc,
+            owner_sub=owner_sub,
+            visibility=Visibility.PERSONAL,
+            archetype=archetype,
+            sources=sources,
+            editorial=editorial,
+            schedule=schedule,
+        )
+
+    async def create_brief(request: Request) -> Response:
+        if err := _check_post(request):
+            return err
+        res = _require_auth(request)
+        if isinstance(res, Response):
+            return res
+        _ident, person = res
+        form = await request.form()
+        try:
+            brief = _parse_brief_form(form, owner_sub=str(person["subject"]))
+            created = store.create_personal_brief(
+                str(person["subject"]),
+                brief,
+                max_personal_briefs=settings.quotas.max_personal_briefs,
+                max_handles=settings.quotas.max_handles_per_brief,
+                max_queries=settings.quotas.max_queries_per_brief,
+            )
+        except (ValueError, StoreError, QuotaExceededError) as exc:
+            status = 429 if isinstance(exc, QuotaExceededError) else 400
+            if _wants_json(request):
+                return JSONResponse({"error": str(exc)}, status_code=status)
+            return _hub_html(
+                hub_page("Validation error", f'<p class="error">{html.escape(str(exc))}</p>'),
+                status_code=status,
+            )
+        if _wants_json(request):
+            return JSONResponse({"ok": True, "id": created.id})
+        return RedirectResponse("/connections/?view=briefs", status_code=303)
+
+    async def update_brief(request: Request) -> Response:
+        if err := _check_post(request):
+            return err
+        res = _require_auth(request)
+        if isinstance(res, Response):
+            return res
+        _ident, person = res
+        bid = request.path_params["brief_id"]
+        form = await request.form()
+        try:
+            existing = store.get_brief(bid, viewer_sub=str(person["subject"]))
+            if existing is None:
+                return JSONResponse({"error": "brief not found"}, status_code=404)
+            updated = _parse_brief_form(
+                form, owner_sub=str(person["subject"]), existing_slug=existing.slug
+            )
+            store.update_personal_brief(
+                str(person["subject"]),
+                bid,
+                updated,
+                max_handles=settings.quotas.max_handles_per_brief,
+                max_queries=settings.quotas.max_queries_per_brief,
+            )
+        except PermissionDeniedError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except (ValueError, StoreError, QuotaExceededError) as exc:
+            status = 429 if isinstance(exc, QuotaExceededError) else 400
+            return JSONResponse({"error": str(exc)}, status_code=status)
+        if _wants_json(request):
+            return JSONResponse({"ok": True})
+        return RedirectResponse("/connections/?view=briefs", status_code=303)
+
+    async def delete_brief(request: Request) -> Response:
+        if err := _check_post(request):
+            return err
+        res = _require_auth(request)
+        if isinstance(res, Response):
+            return res
+        _ident, person = res
+        bid = request.path_params["brief_id"]
+        try:
+            store.delete_personal_brief(str(person["subject"]), bid)
+        except PermissionDeniedError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        if _wants_json(request):
+            return JSONResponse({"ok": True})
+        return RedirectResponse("/connections/?view=briefs", status_code=303)
+
+    async def enqueue_preview(request: Request) -> Response:
+        if err := _check_post(request):
+            return err
+        res = _require_auth(request)
+        if isinstance(res, Response):
+            return res
+        _ident, person = res
+        bid = request.path_params["brief_id"]
+        try:
+            run_id = store.enqueue_preview_run(
+                bid,
+                str(person["subject"]),
+                previews_per_hour=settings.quotas.previews_per_hour,
+                daily_source_call_budget=settings.quotas.daily_source_call_budget,
+            )
+        except PermissionDeniedError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
+        except (StoreError, QuotaExceededError) as exc:
+            status = 429 if isinstance(exc, QuotaExceededError) else 400
+            return JSONResponse({"error": str(exc)}, status_code=status)
+        return JSONResponse({"ok": True, "run_id": run_id, "state": "queued"})
+
+    async def read_run(request: Request) -> Response:
+        res = _require_auth(request)
+        if isinstance(res, Response):
+            return res
+        _ident, person = res
+        run_id = request.path_params["run_id"]
+        try:
+            run = store.get_run(run_id, viewer_sub=str(person["subject"]))
+        except PermissionDeniedError:
+            return JSONResponse({"error": "forbidden"}, status_code=403)
+        if run is None:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        if _wants_json(request):
+            return JSONResponse(
+                {
+                    "run_id": run["run_id"],
+                    "state": run["state"],
+                    "subject": run["subject"],
+                    "n_new": run["n_new"],
+                    "error": run["error"],
+                    "url": f"/connections/runs/{run['run_id']}",
+                }
+            )
+        if not run.get("rendered_html"):
+            return _hub_html(
+                hub_page(
+                    "Brief run",
+                    f'<p class="muted">Run <code>{html.escape(run_id)}</code> is <b>{html.escape(run["state"])}</b>.</p>'
+                    '<p><a class="button" href="/connections/?view=history">← Back to History</a></p>',
+                    active_view="history",
+                )
+            )
+        # Render brief HTML inside a sandboxed iframe via srcdoc so brief HTML stays isolated.
+        escaped_doc = html.escape(str(run["rendered_html"]), quote=True)
+        body = (
+            f'<p class="muted small">{html.escape(str(run["subject"]))}</p>'
+            f'<iframe class="brief-frame" sandbox="" srcdoc="{escaped_doc}" title="Rendered brief"></iframe>'
+            '<p><a class="button" href="/connections/?view=history">← Back to History</a></p>'
+        )
+        return _hub_html(hub_page(str(run["brief_title"]), body, active_view="history"))
+
+    async def enqueue_builder(request: Request) -> Response:
+        if err := _check_post(request):
+            return err
+        res = _require_auth(request)
+        if isinstance(res, Response):
+            return res
+        _ident, person = res
+        form = await request.form()
+        goal = str(form.get("goal") or "").strip()
+        if len(goal) < 8:
+            return JSONResponse(
+                {"error": "Describe your monitoring goal in at least 8 characters."},
+                status_code=400,
+            )
+        seed_raw = re.split(r"[\n,]+", str(form.get("seed_handles") or ""))
+        seeds = [h.strip().lstrip("@") for h in seed_raw if h.strip()]
+        try:
+            job_id = store.enqueue_builder_job(
+                str(person["subject"]),
+                goal,
+                seed_handles=seeds,
+                drafts_per_hour=settings.quotas.builder_drafts_per_hour,
+            )
+        except QuotaExceededError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=429)
+        return JSONResponse({"ok": True, "job_id": job_id, "state": "queued"})
+
+    async def read_builder_job(request: Request) -> Response:
+        res = _require_auth(request)
+        if isinstance(res, Response):
+            return res
+        _ident, person = res
+        job_id = request.path_params["job_id"]
+        try:
+            job = store.get_builder_job(job_id, viewer_sub=str(person["subject"]))
+        except PermissionDeniedError:
+            return JSONResponse({"error": "forbidden"}, status_code=403)
+        if job is None:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        return JSONResponse(
+            {
+                "job_id": job["job_id"],
+                "state": job["state"],
+                "draft": json.loads(job["draft_json"]) if job.get("draft_json") else None,
+                "error": job["error"],
+            }
+        )
+
+    async def save_settings(request: Request) -> Response:
+        if err := _check_post(request):
+            return err
+        res = _require_auth(request)
+        if isinstance(res, Response):
+            return res
+        _ident, person = res
+        form = await request.form()
+        tz = str(form.get("timezone") or "UTC").strip()
+        pause = str(form.get("global_pause_until") or "").strip()
+        rev_raw = str(form.get("revision") or "").strip()
+        try:
+            ZoneInfo(tz)
+            expected_rev = int(rev_raw) if rev_raw else None
+            updated = store.update_person_settings(
+                str(person["subject"]),
+                timezone_name=tz,
+                global_pause_until=pause,
+                expected_revision=expected_rev,
+            )
+        except (ValueError, ZoneInfoNotFoundError, StoreError) as exc:
+            if _wants_json(request):
+                return JSONResponse({"error": str(exc)}, status_code=400)
+            return RedirectResponse("/connections/?view=settings", status_code=303)
+        if _wants_json(request):
+            return JSONResponse(
+                {"ok": True, "revision": updated["revision"], "message": "Settings saved"}
+            )
+        return RedirectResponse("/connections/?view=settings", status_code=303)
+
+    async def serve_asset(request: Request) -> Response:
+        name = request.path_params["name"]
+        content_type = _STATIC_ASSETS.get(name)
+        if not content_type:
+            return Response(status_code=404)
+        data = resources.files("signal_briefs.web.assets").joinpath(name).read_bytes()
+        return Response(
+            data,
+            media_type=content_type,
+            headers={"Cache-Control": "public, max-age=3600", "X-Content-Type-Options": "nosniff"},
+        )
+
+    async def health(_request: Request) -> Response:
+        return JSONResponse({"status": "ok", "build": BUILD.as_dict()})
+
+    routes: list[Route] = [
+        Route("/", index, methods=["GET"]),
+        Route("/health", health, methods=["GET"]),
+        Route("/connections/", connections_home, methods=["GET"]),
+        Route("/connections/assets/{name}", serve_asset, methods=["GET"]),
+        Route("/connections/subscription", save_subscription, methods=["POST"]),
+        Route("/connections/briefs", create_brief, methods=["POST"]),
+        Route("/connections/briefs/{brief_id}", update_brief, methods=["POST"]),
+        Route("/connections/briefs/{brief_id}/delete", delete_brief, methods=["POST"]),
+        Route("/connections/briefs/{brief_id}/preview", enqueue_preview, methods=["POST"]),
+        Route("/connections/runs/{run_id}", read_run, methods=["GET"]),
+        Route("/connections/builder", enqueue_builder, methods=["POST"]),
+        Route("/connections/builder/{job_id}", read_builder_job, methods=["GET"]),
+        Route("/connections/settings", save_settings, methods=["POST"]),
+    ]
+    if auth is not None:
+        routes.extend(auth.routes())
+
+    app = Starlette(routes=routes)
+    if settings.serve.allowed_hosts:
+        app.add_middleware(
+            TrustedHostMiddleware,
+            allowed_hosts=list(settings.serve.allowed_hosts),
+        )
+    if auth is not None:
+        app = auth.middleware(app)  # type: ignore[assignment]
+    return app

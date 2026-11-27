@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+reports/
+.artifacts/
+*.db
+*.db-shm
+*.db-wal
+src/signal_briefs/build_identity.json

@@ -1,0 +1,443 @@
+"""Shared Pydantic contracts for briefs, pluggable sources, synthesis outputs, and runs."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from enum import Enum
+from typing import Literal
+from urllib.parse import urlparse
+
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
+
+_STATUS_RE = re.compile(
+    r"https?://(?:x|twitter)\.com/(?:[^/\s\"<]+/status/|i/status/)(\d+)",
+    re.IGNORECASE,
+)
+_HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,30}$")
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$")
+
+
+def extract_x_status_id(url: str) -> str | None:
+    if not url:
+        return None
+    m = _STATUS_RE.search(url)
+    return m.group(1) if m else None
+
+
+def canonical_item_key(url: str, *, source_kind: str = "") -> str:
+    """Return a source-agnostic deduplication key for a cited URL."""
+    status_id = extract_x_status_id(url)
+    if status_id:
+        return f"x:{status_id}"
+    normalized = url.strip().rstrip("/")
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:24]
+    prefix = source_kind or "url"
+    return f"{prefix}:{digest}"
+
+
+def is_safe_http_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return False
+    return parsed.scheme == "https" and bool(parsed.netloc)
+
+
+# ---------- Brief configuration contracts ---------------------------------
+
+
+class Archetype(str, Enum):
+    PEOPLE_THEMES = "people_themes"
+    GAUGE = "gauge"
+    TOPIC = "topic"
+
+
+class Visibility(str, Enum):
+    CURATED = "curated"
+    PERSONAL = "personal"
+
+
+class DayPattern(str, Enum):
+    DAILY = "daily"
+    WEEKDAYS = "weekdays"
+    MARKET_WEEK = "market_week"  # skips Sat AM/PM + Sun AM; resumes Sun PM
+
+
+class SlotMode(str, Enum):
+    ALL = "all"
+    SLOT_A = "slot_a"
+    SLOT_B = "slot_b"
+
+
+class TopicQuerySpec(BaseModel):
+    key: str = Field(..., min_length=1, max_length=32)
+    query: str = Field(..., min_length=5, max_length=1200)
+    is_counter_evidence: bool = False
+
+    @field_validator("key")
+    @classmethod
+    def _clean_key(cls, v: str) -> str:
+        slug = re.sub(r"[^a-z0-9_-]+", "_", v.strip().lower()).strip("_")
+        if not slug:
+            raise ValueError("query key must contain alphanumeric characters")
+        return slug
+
+
+class SourceSpec(BaseModel):
+    """Pluggable source specification for a brief."""
+
+    kind: Literal["x_handles", "x_topics", "xai_web"] = "x_handles"
+    handles: list[str] = Field(default_factory=list)
+    query_template: str = "latest substantive posts from @{handle}"
+    queries: list[TopicQuerySpec] = Field(default_factory=list)
+    excluded_handles: list[str] = Field(default_factory=lambda: ["grok"])
+    enable_image_understanding: bool = True
+
+    @field_validator("handles", "excluded_handles")
+    @classmethod
+    def _normalize_handles(cls, v: list[str]) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for raw in v:
+            h = raw.strip().lstrip("@")
+            if not h:
+                continue
+            if not _HANDLE_RE.fullmatch(h):
+                raise ValueError(f"invalid handle: {raw!r}")
+            low = h.lower()
+            if low not in seen:
+                seen.add(low)
+                out.append(h)
+        return out
+
+    @model_validator(mode="after")
+    def _validate_kind_payload(self) -> "SourceSpec":
+        if self.kind == "x_handles" and not self.handles:
+            raise ValueError("x_handles source requires at least one handle")
+        if self.kind in {"x_topics", "xai_web"} and not self.queries:
+            raise ValueError(f"{self.kind} source requires at least one query")
+        return self
+
+    def estimated_calls(self) -> int:
+        if self.kind == "x_handles":
+            return len(self.handles)
+        return len(self.queries)
+
+
+class EditorialConfig(BaseModel):
+    focus: str = Field(
+        default="Summarize the most substantive new developments with concrete specifics.",
+        max_length=1000,
+    )
+    signal_bar: str = Field(
+        default="Specific numbers, primary-source quotes, or contrarian evidence.",
+        max_length=600,
+    )
+    noise_filter: str = Field(
+        default="Drop chatter, generic praise, engagement bait, and duplicate rehashes.",
+        max_length=600,
+    )
+    jargon_audience: str = Field(
+        default="Informed generalist; decode niche acronyms and technical terms.",
+        max_length=400,
+    )
+    gauge_labels: tuple[str, str, str] = ("tight", "balanced", "loose")
+    gauge_direction_labels: tuple[str, str, str] = ("tightening", "stable", "easing")
+    gauge_rules: str = Field(
+        default="Anchor the gauge strictly to cited evidence; require at least two independent counter-signals before shifting direction.",
+        max_length=800,
+    )
+
+
+class ScheduleSlot(BaseModel):
+    key: str = Field(..., min_length=1, max_length=24)
+    hour: int = Field(..., ge=0, le=23)
+    minute: int = Field(default=0, ge=0, le=59)
+    label: str = Field(default="PM", min_length=1, max_length=12)
+
+
+class ScheduleConfig(BaseModel):
+    timezone: str = "UTC"
+    slots: list[ScheduleSlot] = Field(
+        default_factory=lambda: [ScheduleSlot(key="slot_b", hour=19, minute=0, label="PM")]
+    )
+    day_pattern: DayPattern = DayPattern.DAILY
+
+    @field_validator("slots")
+    @classmethod
+    def _validate_slots(cls, v: list[ScheduleSlot]) -> list[ScheduleSlot]:
+        if not (1 <= len(v) <= 4):
+            raise ValueError("schedule must define between 1 and 4 slots")
+        return v
+
+
+class BriefDefinition(BaseModel):
+    id: str = ""
+    slug: str
+    title: str = Field(..., min_length=2, max_length=100)
+    description: str = Field(default="", max_length=400)
+    owner_sub: str | None = None
+    visibility: Visibility = Visibility.PERSONAL
+    archetype: Archetype = Archetype.PEOPLE_THEMES
+    sources: SourceSpec
+    editorial: EditorialConfig = Field(default_factory=EditorialConfig)
+    schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
+    lookback_days: int = Field(default=2, ge=1, le=14)
+    archive_target: str | None = None
+    enabled: bool = True
+
+    @field_validator("slug")
+    @classmethod
+    def _validate_slug(cls, v: str) -> str:
+        s = v.strip().lower()
+        if not _SLUG_RE.fullmatch(s):
+            raise ValueError(f"invalid brief slug: {v!r}")
+        return s
+
+
+# ---------- Source adapter output contracts -------------------------------
+
+
+class DateWindow(BaseModel):
+    from_date: str  # YYYY-MM-DD
+    to_date: str  # YYYY-MM-DD
+
+
+class SourceItem(BaseModel):
+    """One normalized, source-agnostic citation returned by a SourceAdapter."""
+
+    url: str
+    item_key: str = ""
+    author: str | None = None
+    title: str | None = None
+    index: int | None = None
+    source_kind: str = ""
+
+    @model_validator(mode="after")
+    def _derive_item_key(self) -> "SourceItem":
+        if not self.item_key and self.url:
+            self.item_key = canonical_item_key(self.url, source_kind=self.source_kind)
+        return self
+
+
+class SourceResult(BaseModel):
+    """One per-handle or per-query fetch result from a SourceAdapter."""
+
+    key: str
+    summary: str = ""
+    items: list[SourceItem] = Field(default_factory=list)
+    error: str | None = None
+
+    @property
+    def item_keys(self) -> list[str]:
+        return [item.item_key for item in self.items if item.item_key]
+
+
+class FilteredSources(BaseModel):
+    results: list[SourceResult]
+    new_item_keys: list[str]
+    n_new: int
+    n_dropped: int
+    failed_keys: list[str]
+    quiet_keys: list[str]
+    allowed_urls: set[str] = Field(default_factory=set)
+
+
+# ---------- Synthesis output contracts (3 archetypes) ---------------------
+
+
+class Tone(str, Enum):
+    BULL = "bullish"
+    BEAR = "bearish"
+    NEUTRAL = "neutral"
+    SPEC = "speculative"
+
+
+TONE_MARK = {
+    Tone.BULL: "↑",
+    Tone.BEAR: "↓",
+    Tone.NEUTRAL: "•",
+    Tone.SPEC: "?",
+}
+
+
+class BriefCitation(BaseModel):
+    author: str = "unknown"
+    url: str
+    item_key: str = ""
+    tone: Tone = Tone.NEUTRAL
+    unverified: bool = False
+
+    @model_validator(mode="after")
+    def _derive_key(self) -> "BriefCitation":
+        if not self.item_key and self.url:
+            self.item_key = canonical_item_key(self.url)
+        return self
+
+
+class TopSignal(BaseModel):
+    headline: str
+    rationale: str
+    citation: BriefCitation
+
+
+class Theme(BaseModel):
+    label: str
+    summary: str
+    contributors: list[BriefCitation] = Field(default_factory=list)
+    implication: str | None = None
+
+
+class EvidenceBullet(BaseModel):
+    bullet: str
+    citation: BriefCitation
+
+
+class AuthorEntry(BaseModel):
+    author: str
+    status: Literal["new_posts", "quiet", "not_found"]
+    posts: list[EvidenceBullet] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _clear_posts_unless_new(self) -> "AuthorEntry":
+        if self.status != "new_posts":
+            self.posts = []
+        return self
+
+
+class JargonEntry(BaseModel):
+    term: str
+    definition: str
+
+
+_PEOPLE_CAPS = {"top_signal": 3, "themes": 5, "jargon": 8, "subject_themes": 3}
+
+
+class PeopleBrief(BaseModel):
+    top_signal: list[TopSignal] = Field(default_factory=list)
+    themes: list[Theme] = Field(default_factory=list)
+    per_author: list[AuthorEntry] = Field(default_factory=list)
+    jargon: list[JargonEntry] = Field(default_factory=list)
+    tickers: list[str] = Field(default_factory=list)
+    subject_themes: list[str] = Field(default_factory=list)
+    failed_sources: list[str] = Field(default_factory=list)
+    n_new: int = 0
+
+    @field_validator("top_signal", "themes", "jargon", "subject_themes", mode="before")
+    @classmethod
+    def _clamp(cls, v: object, info: ValidationInfo) -> object:
+        if isinstance(v, list):
+            return v[: _PEOPLE_CAPS[info.field_name or ""]]
+        return v
+
+
+class GaugeState(str, Enum):
+    HIGH = "tight"
+    MID = "balanced"
+    LOW = "loose"
+
+
+class GaugeDirection(str, Enum):
+    UP = "tightening"
+    FLAT = "stable"
+    DOWN = "easing"
+
+
+DIRECTION_MARK = {
+    GaugeDirection.UP: "↑",
+    GaugeDirection.FLAT: "→",
+    GaugeDirection.DOWN: "↓",
+}
+
+
+class GaugeReading(BaseModel):
+    state: str
+    direction: str
+    one_line: str
+
+
+_GAUGE_CAPS = {
+    "top_signal": 3,
+    "metric_bullets": 6,
+    "evidence_for": 6,
+    "evidence_against": 6,
+    "jargon": 8,
+    "subject_themes": 3,
+}
+
+
+class GaugeBrief(BaseModel):
+    gauge: GaugeReading
+    top_signal: list[TopSignal] = Field(default_factory=list)
+    metric_bullets: list[EvidenceBullet] = Field(default_factory=list)
+    evidence_for: list[EvidenceBullet] = Field(default_factory=list)
+    evidence_against: list[EvidenceBullet] = Field(default_factory=list)
+    jargon: list[JargonEntry] = Field(default_factory=list)
+    tickers: list[str] = Field(default_factory=list)
+    subject_themes: list[str] = Field(default_factory=list)
+    failed_sources: list[str] = Field(default_factory=list)
+    n_new: int = 0
+
+    @field_validator(
+        "top_signal",
+        "metric_bullets",
+        "evidence_for",
+        "evidence_against",
+        "jargon",
+        "subject_themes",
+        mode="before",
+    )
+    @classmethod
+    def _clamp(cls, v: object, info: ValidationInfo) -> object:
+        if isinstance(v, list):
+            return v[: _GAUGE_CAPS[info.field_name or ""]]
+        return v
+
+
+_TOPIC_CAPS = {
+    "top_signal": 3,
+    "developments": 6,
+    "notable_takes": 6,
+    "jargon": 8,
+    "subject_themes": 3,
+}
+
+
+class TopicBrief(BaseModel):
+    top_signal: list[TopSignal] = Field(default_factory=list)
+    developments: list[Theme] = Field(default_factory=list)
+    notable_takes: list[EvidenceBullet] = Field(default_factory=list)
+    jargon: list[JargonEntry] = Field(default_factory=list)
+    tickers: list[str] = Field(default_factory=list)
+    subject_themes: list[str] = Field(default_factory=list)
+    failed_sources: list[str] = Field(default_factory=list)
+    n_new: int = 0
+
+    @field_validator(
+        "top_signal",
+        "developments",
+        "notable_takes",
+        "jargon",
+        "subject_themes",
+        mode="before",
+    )
+    @classmethod
+    def _clamp(cls, v: object, info: ValidationInfo) -> object:
+        if isinstance(v, list):
+            return v[: _TOPIC_CAPS[info.field_name or ""]]
+        return v
+
+
+AnyBrief = PeopleBrief | GaugeBrief | TopicBrief
+
+
+class BuilderDraft(BaseModel):
+    """Structured draft produced by the AI Brief Builder."""
+
+    title: str = Field(..., min_length=2, max_length=100)
+    description: str = Field(default="", max_length=300)
+    archetype: Archetype
+    sources: SourceSpec
+    editorial: EditorialConfig
+    suggested_day_pattern: DayPattern = DayPattern.DAILY

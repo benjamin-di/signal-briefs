@@ -1,0 +1,371 @@
+"""Tests for SQLite store isolation, quotas, scheduling, fan-out, durable delivery, and worker jobs."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import httpx
+import pytest
+
+from signal_briefs.config import LLMSettings, MailSettings, Settings, XAISettings
+from signal_briefs.delivery import MCPMailSink, NoopSink, SendOutcomeUnknown
+from signal_briefs.llm import LLMClient
+from signal_briefs.models import (
+    Archetype,
+    BriefDefinition,
+    DayPattern,
+    ScheduleConfig,
+    ScheduleSlot,
+    SlotMode,
+    SourceSpec,
+    TopicQuerySpec,
+    Visibility,
+)
+from signal_briefs.sources import default_registry
+from signal_briefs.store import PermissionDeniedError, QuotaExceededError, Store
+from signal_briefs.worker import BriefWorker
+
+
+def _make_settings(tmp_path: Path) -> Settings:
+    return Settings(
+        data_dir=tmp_path / "data",
+        archive_root=tmp_path / "archive",
+        xai=XAISettings(api_key="test-xai"),
+        llm=LLMSettings(api_key="test-llm", model="test-model"),
+    )
+
+
+def _mock_xai_transport() -> httpx.MockTransport:
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": "B200 availability remains tight at $5.50/hr.",
+                                "annotations": [
+                                    {
+                                        "type": "url_citation",
+                                        "url": "https://x.com/operator/status/777777",
+                                        "title": "1",
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ]
+            },
+        )
+
+    return httpx.MockTransport(handler)
+
+
+def _mock_gauge_llm_transport() -> httpx.MockTransport:
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "output_text": json.dumps(
+                    {
+                        "gauge": {
+                            "state": "tight",
+                            "direction": "stable",
+                            "one_line": "B200 spot at $5.50/hr.",
+                        },
+                        "top_signal": [
+                            {
+                                "headline": "B200 $5.50/hr",
+                                "rationale": "Direct operator print",
+                                "citation": {
+                                    "author": "operator",
+                                    "url": "https://x.com/operator/status/777777",
+                                    "tone": "bullish",
+                                },
+                            }
+                        ],
+                        "metric_bullets": [],
+                        "evidence_for": [],
+                        "evidence_against": [],
+                        "jargon": [],
+                        "tickers": ["$NVDA"],
+                        "subject_themes": ["B200"],
+                        "failed_sources": [],
+                        "n_new": 1,
+                    }
+                )
+            },
+        )
+
+    return httpx.MockTransport(handler)
+
+
+def test_multi_user_isolation_and_quotas(tmp_path: Path) -> None:
+    store = Store(tmp_path / "test.db")
+    store.upsert_person("sub-a", email="a@example.com", display_name="Alice")
+    store.upsert_person("sub-b", email="b@example.com", display_name="Bob")
+
+    defn = BriefDefinition(
+        slug="alice-brief",
+        title="Alice Brief",
+        archetype=Archetype.PEOPLE_THEMES,
+        sources=SourceSpec(kind="x_handles", handles=["h1", "h2"]),
+    )
+    created = store.create_personal_brief("sub-a", defn, max_personal_briefs=1)
+
+    # Bob cannot read, edit, delete, or preview Alice's personal brief.
+    with pytest.raises(PermissionDeniedError):
+        store.get_brief(created.id, viewer_sub="sub-b")
+    with pytest.raises(PermissionDeniedError):
+        store.delete_personal_brief("sub-b", created.id)
+    with pytest.raises(PermissionDeniedError):
+        store.enqueue_preview_run(created.id, "sub-b")
+
+    # Alice hits personal brief cap.
+    defn2 = BriefDefinition(
+        slug="alice-brief-2",
+        title="Alice Brief 2",
+        archetype=Archetype.PEOPLE_THEMES,
+        sources=SourceSpec(kind="x_handles", handles=["h3"]),
+    )
+    with pytest.raises(QuotaExceededError):
+        store.create_personal_brief("sub-a", defn2, max_personal_briefs=1)
+
+
+@pytest.mark.asyncio
+async def test_shared_brief_fanout_and_possibly_sent_never_replays(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    store = Store(settings.db_path)
+    store.upsert_person("sub-alice", email="alice@example.com")
+    store.upsert_person("sub-bob", email="bob@example.com")
+    store.upsert_person("sub-carol", email="carol@example.com")
+
+    curated = store.sync_curated_briefs(
+        [
+            BriefDefinition(
+                slug="compute-gauge",
+                title="Compute Gauge",
+                visibility=Visibility.CURATED,
+                archetype=Archetype.GAUGE,
+                sources=SourceSpec(
+                    kind="x_topics",
+                    queries=[TopicQuerySpec(key="prices", query="GPU prices")],
+                ),
+                schedule=ScheduleConfig(
+                    timezone="UTC",
+                    slots=[ScheduleSlot(key="slot_b", hour=19, minute=0, label="PM")],
+                    day_pattern=DayPattern.DAILY,
+                ),
+                archive_target="x-compute-briefs",
+            )
+        ]
+    )[0]
+
+    # Alice receives normally; Bob is paused; Carol's send hits SendOutcomeUnknown.
+    store.upsert_subscription(curated.id, "sub-alice", enabled=True, slot_mode=SlotMode.ALL)
+    store.upsert_subscription(curated.id, "sub-bob", enabled=True, pause_until="2099-01-01")
+    store.upsert_subscription(curated.id, "sub-carol", enabled=True, slot_mode=SlotMode.ALL)
+
+    class FlakySink(NoopSink):
+        async def send(
+            self, *, to: str, subject: str, html_body: str, delivery_key: str
+        ) -> str | None:
+            if to == "carol@example.com":
+                raise SendOutcomeUnknown("timeout after submit")
+            return await super().send(
+                to=to, subject=subject, html_body=html_body, delivery_key=delivery_key
+            )
+
+    sink = FlakySink()
+    worker = BriefWorker(
+        settings,
+        store,
+        registry=default_registry(settings.xai, transport=_mock_xai_transport(), retry_delay=0.0),
+        llm=LLMClient(settings.llm, transport=_mock_gauge_llm_transport()),
+        mail_sink=sink,
+    )
+
+    due_time = datetime(2026, 11, 27, 19, 0, tzinfo=timezone.utc)
+    ran = await worker.tick_scheduled(due_time)
+    assert ran == 1
+    # Re-ticking the same slot must be a no-op (persistent slot claim).
+    assert await worker.tick_scheduled(due_time) == 0
+
+    # Alice got mail; Bob suppressed; Carol remains possibly_sent (never replayed).
+    assert [m["to"] for m in sink.sent] == ["alice@example.com"]
+    alice_d = store.recent_deliveries_for_person("sub-alice")[0]
+    bob_d = store.recent_deliveries_for_person("sub-bob")[0]
+    carol_d = store.recent_deliveries_for_person("sub-carol")[0]
+    assert alice_d["state"] == "sent"
+    assert bob_d["state"] == "suppressed"
+    assert carol_d["state"] == "possibly_sent"
+
+    # Attempting to re-record delivery intent for Carol's run returns False.
+    assert (
+        store.record_delivery_intent(
+            run_id=carol_d["run_id"],
+            person_sub="sub-carol",
+            recipient_email="carol@example.com",
+            delivery_key="retry-key",
+        )
+        is False
+    )
+
+    # Archive file was written with gauge_state frontmatter.
+    archives = list((tmp_path / "archive" / "x-compute-briefs").glob("*.md"))
+    assert len(archives) == 1
+    assert "gauge_state: tight" in archives[0].read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_preview_does_not_mutate_seen_items_or_send_mail(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    store = Store(settings.db_path)
+    store.upsert_person("sub-alice", email="alice@example.com")
+    curated = store.sync_curated_briefs(
+        [
+            BriefDefinition(
+                slug="compute-preview",
+                title="Compute Preview",
+                visibility=Visibility.CURATED,
+                archetype=Archetype.GAUGE,
+                sources=SourceSpec(
+                    kind="x_topics",
+                    queries=[TopicQuerySpec(key="prices", query="GPU prices")],
+                ),
+            )
+        ]
+    )[0]
+    run_id = store.enqueue_preview_run(curated.id, "sub-alice")
+
+    sink = NoopSink()
+    worker = BriefWorker(
+        settings,
+        store,
+        registry=default_registry(settings.xai, transport=_mock_xai_transport(), retry_delay=0.0),
+        llm=LLMClient(settings.llm, transport=_mock_gauge_llm_transport()),
+        mail_sink=sink,
+    )
+    assert await worker.process_one_preview() is True
+    assert sink.sent == []
+    assert store.load_seen_keys(curated.id, lookback_days=2) == set()
+    run = store.get_run(run_id, viewer_sub="sub-alice")
+    assert run is not None
+    assert run["state"] == "completed"
+    assert "Compute Preview" in run["rendered_html"]
+
+
+@pytest.mark.asyncio
+async def test_builder_job_produces_validated_draft(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    store = Store(settings.db_path)
+    store.upsert_person("sub-alice", email="alice@example.com")
+    job_id = store.enqueue_builder_job(
+        "sub-alice", "Track datacenter GPU rental pricing and easing"
+    )
+
+    def builder_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "output_text": json.dumps(
+                    {
+                        "title": "GPU Pricing Tracker",
+                        "description": "Tracks GPU pricing and easing counter-signals.",
+                        "archetype": "gauge",
+                        "sources": {
+                            "kind": "x_topics",
+                            "queries": [
+                                {
+                                    "key": "prices",
+                                    "query": "GPU $/hr prints",
+                                    "is_counter_evidence": False,
+                                },
+                                {
+                                    "key": "easing",
+                                    "query": "GPU idle capacity",
+                                    "is_counter_evidence": True,
+                                },
+                            ],
+                            "excluded_handles": ["grok"],
+                        },
+                        "editorial": {"focus": "Track GPU rental supply and prices."},
+                        "suggested_day_pattern": "daily",
+                    }
+                )
+            },
+        )
+
+    worker = BriefWorker(
+        settings,
+        store,
+        llm=LLMClient(settings.llm, transport=httpx.MockTransport(builder_handler)),
+    )
+    assert await worker.process_one_builder_job() is True
+    job = store.get_builder_job(job_id, viewer_sub="sub-alice")
+    assert job is not None
+    assert job["state"] == "completed"
+    draft = json.loads(job["draft_json"])
+    assert draft["archetype"] == "gauge"
+    assert any(q["is_counter_evidence"] for q in draft["sources"]["queries"])
+
+
+@pytest.mark.asyncio
+async def test_mcp_mail_sink_rejects_rpc_errors_and_marks_504_unknown() -> None:
+    def err_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": "1", "error": {"code": -32000}})
+
+    sink_err = MCPMailSink(
+        MailSettings(sink="mcp_mail", mcp_url="http://mail.local/mcp"),
+        transport=httpx.MockTransport(err_handler),
+    )
+    with pytest.raises(RuntimeError, match="JSON-RPC error"):
+        await sink_err.send(
+            to="a@example.com", subject="hi", html_body="<p>hi</p>", delivery_key="k1"
+        )
+
+    def tool_err_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"jsonrpc": "2.0", "id": "1", "result": {"isError": True, "content": "denied"}},
+        )
+
+    sink_tool_err = MCPMailSink(
+        MailSettings(sink="mcp_mail", mcp_url="http://mail.local/mcp"),
+        transport=httpx.MockTransport(tool_err_handler),
+    )
+    with pytest.raises(RuntimeError, match="tool error"):
+        await sink_tool_err.send(
+            to="a@example.com", subject="hi", html_body="<p>hi</p>", delivery_key="k2"
+        )
+
+    def gw_timeout_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(504, text="gateway timeout")
+
+    sink_504 = MCPMailSink(
+        MailSettings(sink="mcp_mail", mcp_url="http://mail.local/mcp"),
+        transport=httpx.MockTransport(gw_timeout_handler),
+    )
+    with pytest.raises(SendOutcomeUnknown):
+        await sink_504.send(
+            to="a@example.com", subject="hi", html_body="<p>hi</p>", delivery_key="k3"
+        )
+
+
+def test_preview_respects_daily_source_call_budget(tmp_path: Path) -> None:
+    store = Store(tmp_path / "budget.db")
+    store.upsert_person("sub-a", email="a@example.com")
+    defn = BriefDefinition(
+        slug="heavy",
+        title="Heavy Brief",
+        archetype=Archetype.PEOPLE_THEMES,
+        sources=SourceSpec(kind="x_handles", handles=["h1", "h2", "h3", "h4", "h5"]),
+    )
+    created = store.create_personal_brief("sub-a", defn)
+    with pytest.raises(QuotaExceededError, match="daily source call budget"):
+        store.enqueue_preview_run(created.id, "sub-a", daily_source_call_budget=3)

@@ -1,0 +1,60 @@
+{% set font = 'font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;' %}
+{% set gcolor = gauge_color(brief.gauge.state, definition.editorial.gauge_labels) %}
+{% set garrow = direction_mark(brief.gauge.direction, definition.editorial.gauge_direction_labels) %}
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark"><meta name="supported-color-schemes" content="light dark">
+<style>
+@media(max-width:480px){.content{padding:20px 14px!important}}
+@media(prefers-color-scheme:dark){body,.surface{background:#202124!important;color:#e8eaed!important}.muted{color:#adb4bd!important}.secondary{color:#cfd4dc!important}.rule{border-color:#3c4043!important}.gauge-box{background:#292b2e!important}a{color:#8ab4f8!important}}
+</style><title>{{ definition.title }} — {{ today }}</title></head>
+<body class="surface" style="margin:0;background:#fff;{{ font }}font-size:14px;line-height:1.5;color:#20252a;">
+<table role="presentation" width="100%" align="center" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:640px;border-collapse:collapse;margin:0 auto;"><tr><td class="surface content" style="padding:24px 20px;{{ font }}font-size:14px;line-height:1.5;color:#20252a;">
+<div class="gauge-box" style="border-left:4px solid {{ gcolor }};padding:10px 14px;margin:0 0 14px 0;background:#f4f6f8;border-radius:4px;">
+  <span style="display:inline-block;font-size:17px;font-weight:700;color:{{ gcolor }};">{{ brief.gauge.state|upper }} {{ garrow }} {{ brief.gauge.direction }}</span><br>
+  <span class="secondary" style="color:#444;">{{ brief.gauge.one_line }}</span>
+</div>
+<p class="muted" style="margin:0 0 12px 0;color:#62676f;font-size:13px;">
+<em>{{ definition.title }} · {{ today }} · {{ n_new }} new items · {{ n_sources }} queries ({{ n_seen }} seen).</em>
+</p>
+{% if brief.tickers %}<p style="margin:0 0 14px 0;"><b>Tickers:</b> {{ brief.tickers|join(', ') }}</p>{% endif %}
+{% if brief.top_signal %}
+<h2 class="rule" style="margin:18px 0 8px 0;font-size:16px;font-weight:600;border-bottom:1px solid #dce1e5;padding-bottom:4px;">Top signal</h2>
+<ul style="margin:0 0 14px 18px;padding:0;">
+{% for ts in brief.top_signal %}
+  <li style="margin-bottom:8px;"><b>{{ ts.headline }}</b> {{ tone_mark(ts.citation.tone) }}<br><span class="secondary" style="color:#444;">{{ ts.rationale }}</span><br><a href="{{ ts.citation.url }}" style="color:#1a73e8;text-decoration:none;">@{{ ts.citation.author }}</a></li>
+{% endfor %}
+</ul>
+{% endif %}
+{% if brief.metric_bullets %}
+<h2 class="rule" style="margin:18px 0 8px 0;font-size:16px;font-weight:600;border-bottom:1px solid #dce1e5;padding-bottom:4px;">Key prints &amp; metrics</h2>
+<ul style="margin:0 0 14px 18px;padding:0;">
+{% for p in brief.metric_bullets %}<li style="margin-bottom:6px;">{{ p.bullet }} {{ tone_mark(p.citation.tone) }} <a href="{{ p.citation.url }}" style="color:#1a73e8;text-decoration:none;">@{{ p.citation.author }}</a></li>{% endfor %}
+</ul>
+{% endif %}
+<h2 class="rule" style="margin:18px 0 8px 0;font-size:16px;font-weight:600;border-bottom:1px solid #dce1e5;padding-bottom:4px;">Primary evidence</h2>
+{% if brief.evidence_for %}
+<ul style="margin:0 0 14px 18px;padding:0;">
+{% for e in brief.evidence_for %}<li style="margin-bottom:6px;">{{ e.bullet }} {{ tone_mark(e.citation.tone) }} <a href="{{ e.citation.url }}" style="color:#1a73e8;text-decoration:none;">@{{ e.citation.author }}</a></li>{% endfor %}
+</ul>
+{% else %}
+<p class="muted" style="color:#62676f;"><em>No new primary evidence this window.</em></p>
+{% endif %}
+<h2 class="rule" style="margin:18px 0 8px 0;font-size:16px;font-weight:600;border-bottom:1px solid #dce1e5;padding-bottom:4px;">Counter-evidence</h2>
+{% if brief.evidence_against %}
+<ul style="margin:0 0 14px 18px;padding:0;">
+{% for e in brief.evidence_against %}<li style="margin-bottom:6px;">{{ e.bullet }} {{ tone_mark(e.citation.tone) }} <a href="{{ e.citation.url }}" style="color:#1a73e8;text-decoration:none;">@{{ e.citation.author }}</a></li>{% endfor %}
+</ul>
+{% else %}
+<p class="muted" style="color:#62676f;"><em>None found — counter-evidence query ran and surfaced no counter-signals.</em></p>
+{% endif %}
+{% if brief.jargon %}
+<h2 class="rule" style="margin:18px 0 8px 0;font-size:16px;font-weight:600;border-bottom:1px solid #dce1e5;padding-bottom:4px;">Jargon</h2>
+<ul style="margin:0 0 14px 18px;padding:0;">
+{% for j in brief.jargon %}<li style="margin-bottom:4px;"><b>{{ j.term }}</b> — {{ j.definition }}</li>{% endfor %}
+</ul>
+{% endif %}
+<p class="muted rule" style="color:#62676f;font-size:12px;border-top:1px solid #dce1e5;padding-top:12px;margin:20px 0 0 0;">
+<em>Failed queries: {{ brief.failed_sources|join(', ') if brief.failed_sources else 'none' }}. Model: {{ model }}. Run: {{ run_id }}.</em><br>
+{{ footer_line }}
+</p>
+</td></tr></table></body></html>

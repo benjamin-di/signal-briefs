@@ -1,0 +1,62 @@
+# Example operator-curated briefs (synthetic fixtures).
+# Mount a private curated.toml in production to seed your own shared briefs.
+
+[[briefs]]
+slug = "ai-builders-daily"
+title = "AI Builders Daily"
+description = "Twice-daily synthesis of notable AI engineering posts from followed accounts."
+archetype = "people_themes"
+lookback_days = 2
+
+[briefs.sources]
+kind = "x_handles"
+handles = ["example_researcher", "example_systems", "example_infra"]
+query_template = "latest substantive posts from @{handle} on AI systems and infrastructure"
+enable_image_understanding = true
+
+[briefs.editorial]
+focus = "Highlight concrete benchmarks, architecture write-ups, and release announcements."
+signal_bar = "Specific numbers, primary-source announcements, or contrarian technical findings."
+noise_filter = "Drop engagement bait, generic praise, and retweet-only chatter."
+jargon_audience = "Software engineers familiar with LLMs; decode niche hardware or kernel terms."
+
+[briefs.schedule]
+timezone = "UTC"
+slots = [
+  { key = "slot_a", hour = 7, minute = 0, label = "AM" },
+  { key = "slot_b", hour = 19, minute = 0, label = "PM" },
+]
+day_pattern = "market_week"
+
+[[briefs]]
+slug = "gpu-supply-gauge"
+title = "GPU Supply Gauge"
+description = "Daily supply/pricing sentiment dial with explicit counter-evidence tracking."
+archetype = "gauge"
+lookback_days = 2
+
+[briefs.sources]
+kind = "x_topics"
+excluded_handles = ["grok"]
+enable_image_understanding = true
+queries = [
+  { key = "procurement", query = "Firsthand reports of renting or procuring datacenter GPU capacity: lead times, waitlists, and availability." },
+  { key = "prices", query = "GPU rental pricing updates ($/GPU-hr) across clouds and marketplaces; prefer specific numbers." },
+  { key = "easing", query = "Counter-evidence that GPU scarcity is easing: discounts, idle inventory, or immediate availability.", is_counter_evidence = true },
+]
+
+[briefs.editorial]
+focus = "Track whether datacenter GPU supply is tight, balanced, or loose with evidence-anchored judgment."
+signal_bar = "Firsthand procurement reports, concrete $/hr prints, and credible counter-evidence."
+noise_filter = "Ignore token-incentivized crypto networks and rehashed aggregator threads."
+jargon_audience = "Technical generalists; decode datacenter and cloud pricing terms."
+gauge_labels = ["tight", "balanced", "loose"]
+gauge_direction_labels = ["tightening", "stable", "easing"]
+gauge_rules = "Require at least two independent easing data points before marking direction as easing."
+
+[briefs.schedule]
+timezone = "UTC"
+slots = [
+  { key = "slot_b", hour = 19, minute = 0, label = "PM" },
+]
+day_pattern = "daily"

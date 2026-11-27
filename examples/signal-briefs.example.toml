@@ -1,0 +1,38 @@
+[paths]
+data_dir = "/data"
+curated_config = "/config/curated.toml"
+
+[serve]
+public_url = "https://briefs.example.com"
+allowed_hosts = ["briefs.example.com", "localhost", "127.0.0.1"]
+
+[oidc]
+issuer = "https://id.example.com"
+client_id = "signal-briefs"
+required_group = "briefs-users"
+cookie_name = "__Host-signal-briefs"
+
+[xai]
+base_url = "https://api.x.ai/v1"
+model = "grok-4.3"
+timeout_seconds = 45.0
+
+[llm]
+base_url = "https://api.openai.com/v1"
+model = "gpt-4.1"
+timeout_seconds = 180.0
+
+[mail]
+sink = "smtp"
+from_address = "briefs@example.com"
+smtp_host = "smtp.example.com"
+smtp_port = 587
+smtp_use_tls = true
+
+[quotas]
+max_personal_briefs = 5
+max_handles_per_brief = 20
+max_queries_per_brief = 5
+daily_source_call_budget = 60
+previews_per_hour = 6
+builder_drafts_per_hour = 12

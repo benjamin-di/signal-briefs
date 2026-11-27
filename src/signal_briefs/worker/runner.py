@@ -46,7 +46,9 @@ class BriefWorker:
         self.settings = settings
         self.store = store
         self.registry = registry or default_registry(
-            settings.xai, newsclip_settings=settings.newsclip
+            settings.xai,
+            newsclip_settings=settings.newsclip,
+            podcast_settings=settings.podcast,
         )
         self.llm = llm or LLMClient(settings.llm)
         self.mail_sink = mail_sink or build_mail_sink(settings.mail)

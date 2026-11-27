@@ -87,12 +87,13 @@ class TopicQuerySpec(BaseModel):
 class SourceSpec(BaseModel):
     """Pluggable source specification for a brief."""
 
-    kind: Literal["x_handles", "x_topics", "xai_web", "newsclip"] = "x_handles"
+    kind: Literal["x_handles", "x_topics", "xai_web", "newsclip", "podcast"] = "x_handles"
     handles: list[str] = Field(default_factory=list)
     query_template: str = "latest substantive posts from @{handle}"
     queries: list[TopicQuerySpec] = Field(default_factory=list)
     excluded_handles: list[str] = Field(default_factory=lambda: ["grok"])
     providers: list[str] = Field(default_factory=list)
+    shows: list[str] = Field(default_factory=list)
     enable_image_understanding: bool = True
 
     @field_validator("handles", "excluded_handles")
@@ -133,6 +134,8 @@ class SourceSpec(BaseModel):
     def estimated_calls(self) -> int:
         if self.kind == "x_handles":
             return len(self.handles)
+        if self.kind == "podcast":
+            return max(1, len(self.queries))
         return len(self.queries)
 
 

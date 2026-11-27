@@ -9,10 +9,11 @@ from typing import Any
 
 import httpx
 
-from ..config import NewsclipSettings, XAISettings
+from ..config import NewsclipSettings, PodcastSettings, XAISettings
 from ..models import DateWindow, SourceItem, SourceResult, SourceSpec
 from .base import SourceRegistry
 from .newsclip import NewsclipAdapter
+from .podcast import PodcastAdapter
 
 logger = logging.getLogger("signal_briefs.sources.xai")
 
@@ -243,8 +244,10 @@ def default_registry(
     xai_settings: XAISettings,
     *,
     newsclip_settings: NewsclipSettings | None = None,
+    podcast_settings: PodcastSettings | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     newsclip_transport: httpx.AsyncBaseTransport | None = None,
+    podcast_transport: httpx.AsyncBaseTransport | None = None,
     retry_delay: float = 1.0,
 ) -> SourceRegistry:
     reg = SourceRegistry()
@@ -255,6 +258,12 @@ def default_registry(
         NewsclipAdapter(
             newsclip_settings or NewsclipSettings(),
             transport=newsclip_transport,
+        )
+    )
+    reg.register(
+        PodcastAdapter(
+            podcast_settings or PodcastSettings(),
+            transport=podcast_transport,
         )
     )
     return reg

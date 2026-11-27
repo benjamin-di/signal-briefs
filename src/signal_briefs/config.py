@@ -44,6 +44,13 @@ class NewsclipSettings:
 
 
 @dataclass(frozen=True)
+class PodcastSettings:
+    url: str = ""
+    bearer_token: str = ""
+    timeout_seconds: float = 30.0
+
+
+@dataclass(frozen=True)
 class LLMSettings:
     base_url: str = "https://api.openai.com/v1"
     api_key: str = ""
@@ -84,6 +91,7 @@ class Settings:
     oidc: OIDCSettings = field(default_factory=OIDCSettings)
     xai: XAISettings = field(default_factory=XAISettings)
     newsclip: NewsclipSettings = field(default_factory=NewsclipSettings)
+    podcast: PodcastSettings = field(default_factory=PodcastSettings)
     llm: LLMSettings = field(default_factory=LLMSettings)
     mail: MailSettings = field(default_factory=MailSettings)
     quotas: QuotaSettings = field(default_factory=QuotaSettings)
@@ -166,6 +174,14 @@ def load_settings(config_path: Path | None = None) -> Settings:
         timeout_seconds=float(nc_raw.get("timeout_seconds", 45.0)),
     )
 
+    pod_raw = raw.get("podcast", {})
+    podcast = PodcastSettings(
+        url=os.environ.get("SIGNAL_BRIEFS_PODCAST_URL", "").strip() or str(pod_raw.get("url", "")),
+        bearer_token=os.environ.get("SIGNAL_BRIEFS_PODCAST_BEARER", "").strip()
+        or _read_secret_file(os.environ.get("SIGNAL_BRIEFS_PODCAST_TOKEN_FILE", "").strip()),
+        timeout_seconds=float(pod_raw.get("timeout_seconds", 30.0)),
+    )
+
     llm_raw = raw.get("llm", {})
     llm = LLMSettings(
         base_url=os.environ.get("SIGNAL_BRIEFS_LLM_BASE_URL", "").strip()
@@ -212,6 +228,7 @@ def load_settings(config_path: Path | None = None) -> Settings:
         oidc=oidc,
         xai=xai,
         newsclip=newsclip,
+        podcast=podcast,
         llm=llm,
         mail=mail,
         quotas=quotas,

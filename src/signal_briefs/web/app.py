@@ -444,6 +444,7 @@ def create_app(
                 ("x_topics", "X Topic Queries (open firehose)"),
                 ("xai_web", "Web Search Queries"),
                 ("newsclip", "Newsclip (your news subscriptions)"),
+                ("podcast", "Podcast Digest (recent episode summaries)"),
             ]
         )
         day_opts = "".join(

@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.10.0] - 2026-11-27
+
+### Added
+
+- Per-episode immediate passthrough delivery (`ScheduleConfig.mode = "immediate"`) for single-source `podcast` briefs: polls `podcast-digest-mcp` every 5 minutes (configurable), seeds a first-run watermark to prevent backfill floods, claims each episode atomically via `item:<key>`, and delivers the classic `[Podcast]` HTML summary and cleaned `.md` transcript attachment (capped at 2.5 MB decoded) with zero extra LLM calls.
+- Attachment forwarding in `DeliverySink` (`MCPMailSink`, `SMTPSink`, `NoopSink`) and automatic attachment re-fetch on `signal-briefs resend`.
+- Web UI and MCP support for immediate podcast briefs (hides AM/PM cadence radios on cards; allows personal show-filtered per-episode podcast briefs; instant verbatim Live Preview).
+
+### Upgrade
+
+- Action required: none. Compatible minor upgrade from `0.9.1`; delivery mode lives in `schedule_json` with backward-compatible defaults.
+- Rollback: compatible with `0.9.1` with no SQLite schema changes.
+
 ## [0.9.1] - 2026-11-27
 
 ### Fixed

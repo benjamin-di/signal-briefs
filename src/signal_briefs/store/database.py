@@ -389,7 +389,7 @@ class Store:
         if brief.sources.kind == "x_handles" and len(brief.sources.handles) > max_handles:
             raise QuotaExceededError(f"maximum {max_handles} handles per brief")
         if (
-            brief.sources.kind in {"x_topics", "xai_web"}
+            brief.sources.kind in {"x_topics", "xai_web", "newsclip"}
             and len(brief.sources.queries) > max_queries
         ):
             raise QuotaExceededError(f"maximum {max_queries} queries per brief")
@@ -453,7 +453,7 @@ class Store:
         if brief.sources.kind == "x_handles" and len(brief.sources.handles) > max_handles:
             raise QuotaExceededError(f"maximum {max_handles} handles per brief")
         if (
-            brief.sources.kind in {"x_topics", "xai_web"}
+            brief.sources.kind in {"x_topics", "xai_web", "newsclip"}
             and len(brief.sources.queries) > max_queries
         ):
             raise QuotaExceededError(f"maximum {max_queries} queries per brief")

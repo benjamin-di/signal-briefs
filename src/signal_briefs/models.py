@@ -87,11 +87,12 @@ class TopicQuerySpec(BaseModel):
 class SourceSpec(BaseModel):
     """Pluggable source specification for a brief."""
 
-    kind: Literal["x_handles", "x_topics", "xai_web"] = "x_handles"
+    kind: Literal["x_handles", "x_topics", "xai_web", "newsclip"] = "x_handles"
     handles: list[str] = Field(default_factory=list)
     query_template: str = "latest substantive posts from @{handle}"
     queries: list[TopicQuerySpec] = Field(default_factory=list)
     excluded_handles: list[str] = Field(default_factory=lambda: ["grok"])
+    providers: list[str] = Field(default_factory=list)
     enable_image_understanding: bool = True
 
     @field_validator("handles", "excluded_handles")
@@ -111,11 +112,21 @@ class SourceSpec(BaseModel):
                 out.append(h)
         return out
 
+    @field_validator("providers")
+    @classmethod
+    def _normalize_providers(cls, v: list[str]) -> list[str]:
+        out: list[str] = []
+        for raw in v:
+            p = re.sub(r"[^a-z0-9_-]+", "", raw.strip().lower())
+            if p and p not in out:
+                out.append(p)
+        return out
+
     @model_validator(mode="after")
     def _validate_kind_payload(self) -> "SourceSpec":
         if self.kind == "x_handles" and not self.handles:
             raise ValueError("x_handles source requires at least one handle")
-        if self.kind in {"x_topics", "xai_web"} and not self.queries:
+        if self.kind in {"x_topics", "xai_web", "newsclip"} and not self.queries:
             raise ValueError(f"{self.kind} source requires at least one query")
         return self
 
@@ -194,6 +205,12 @@ class BriefDefinition(BaseModel):
         if not _SLUG_RE.fullmatch(s):
             raise ValueError(f"invalid brief slug: {v!r}")
         return s
+
+    @model_validator(mode="after")
+    def _enforce_newsclip_personal_only(self) -> "BriefDefinition":
+        if self.sources.kind == "newsclip" and self.visibility == Visibility.CURATED:
+            raise ValueError("newsclip briefs must be personal (owner-scoped paywall sessions)")
+        return self
 
 
 # ---------- Source adapter output contracts -------------------------------

@@ -9,9 +9,10 @@ from typing import Any
 
 import httpx
 
-from ..config import XAISettings
+from ..config import NewsclipSettings, XAISettings
 from ..models import DateWindow, SourceItem, SourceResult, SourceSpec
 from .base import SourceRegistry
+from .newsclip import NewsclipAdapter
 
 logger = logging.getLogger("signal_briefs.sources.xai")
 
@@ -158,7 +159,13 @@ class XHandlesAdapter(_BaseXAIAdapter):
 
     kind = "x_handles"
 
-    async def fetch(self, spec: SourceSpec, window: DateWindow) -> list[SourceResult]:
+    async def fetch(
+        self,
+        spec: SourceSpec,
+        window: DateWindow,
+        *,
+        owner_sub: str | None = None,
+    ) -> list[SourceResult]:
         async with self._client() as client:
             coros = []
             for h in spec.handles:
@@ -182,7 +189,13 @@ class XTopicsAdapter(_BaseXAIAdapter):
 
     kind = "x_topics"
 
-    async def fetch(self, spec: SourceSpec, window: DateWindow) -> list[SourceResult]:
+    async def fetch(
+        self,
+        spec: SourceSpec,
+        window: DateWindow,
+        *,
+        owner_sub: str | None = None,
+    ) -> list[SourceResult]:
         excluded = list(spec.excluded_handles)
         if "grok" not in [h.lower() for h in excluded]:
             excluded.append("grok")
@@ -208,7 +221,13 @@ class XAIWebAdapter(_BaseXAIAdapter):
 
     kind = "xai_web"
 
-    async def fetch(self, spec: SourceSpec, window: DateWindow) -> list[SourceResult]:
+    async def fetch(
+        self,
+        spec: SourceSpec,
+        window: DateWindow,
+        *,
+        owner_sub: str | None = None,
+    ) -> list[SourceResult]:
         async with self._client() as client:
             coros = []
             for q in spec.queries:
@@ -223,11 +242,19 @@ class XAIWebAdapter(_BaseXAIAdapter):
 def default_registry(
     xai_settings: XAISettings,
     *,
+    newsclip_settings: NewsclipSettings | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
+    newsclip_transport: httpx.AsyncBaseTransport | None = None,
     retry_delay: float = 1.0,
 ) -> SourceRegistry:
     reg = SourceRegistry()
     reg.register(XHandlesAdapter(xai_settings, transport=transport, retry_delay=retry_delay))
     reg.register(XTopicsAdapter(xai_settings, transport=transport, retry_delay=retry_delay))
     reg.register(XAIWebAdapter(xai_settings, transport=transport, retry_delay=retry_delay))
+    reg.register(
+        NewsclipAdapter(
+            newsclip_settings or NewsclipSettings(),
+            transport=newsclip_transport,
+        )
+    )
     return reg

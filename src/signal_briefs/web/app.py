@@ -373,6 +373,7 @@ def create_app(
                 ("x_handles", "X Handles (one search per handle)"),
                 ("x_topics", "X Topic Queries (open firehose)"),
                 ("xai_web", "Web Search Queries"),
+                ("newsclip", "Newsclip (your news subscriptions)"),
             ]
         )
         day_opts = "".join(

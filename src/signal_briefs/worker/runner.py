@@ -45,7 +45,9 @@ class BriefWorker:
     ) -> None:
         self.settings = settings
         self.store = store
-        self.registry = registry or default_registry(settings.xai)
+        self.registry = registry or default_registry(
+            settings.xai, newsclip_settings=settings.newsclip
+        )
         self.llm = llm or LLMClient(settings.llm)
         self.mail_sink = mail_sink or build_mail_sink(settings.mail)
 
@@ -65,7 +67,7 @@ class BriefWorker:
         window = DateWindow(from_date=yesterday, to_date=today)
 
         seen_keys = self.store.load_seen_keys(brief.id, brief.lookback_days)
-        raw_results = await self.registry.fetch(brief.sources, window)
+        raw_results = await self.registry.fetch(brief.sources, window, owner_sub=brief.owner_sub)
         filtered = filter_sources(raw_results, seen_keys)
         source_calls = len(raw_results)
 

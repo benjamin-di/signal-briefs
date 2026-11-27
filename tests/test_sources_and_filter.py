@@ -8,9 +8,23 @@ import httpx
 import pytest
 from hypothesis import given, strategies as st
 
-from signal_briefs.config import XAISettings
-from signal_briefs.models import DateWindow, SourceItem, SourceResult, SourceSpec, TopicQuerySpec
-from signal_briefs.sources import XAIWebAdapter, XHandlesAdapter, XTopicsAdapter, filter_sources
+from signal_briefs.config import NewsclipSettings, XAISettings
+from signal_briefs.models import (
+    BriefDefinition,
+    DateWindow,
+    SourceItem,
+    SourceResult,
+    SourceSpec,
+    TopicQuerySpec,
+    Visibility,
+)
+from signal_briefs.sources import (
+    NewsclipAdapter,
+    XAIWebAdapter,
+    XHandlesAdapter,
+    XTopicsAdapter,
+    filter_sources,
+)
 
 
 def _xai_response(text: str, urls: list[str]) -> dict:
@@ -182,3 +196,60 @@ def test_filter_sources_dedup_property(ids: list[int], seen: set[int]) -> None:
     assert set(filtered.new_item_keys) == expected_new
     assert filtered.n_new == len(expected_new)
     assert filtered.n_new + filtered.n_dropped == len(ids)
+
+
+@pytest.mark.asyncio
+async def test_newsclip_adapter_enforces_owner_scope_and_normalizes_hits() -> None:
+    seen_headers: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(dict(request.headers))
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "result": {
+                    "items": [
+                        {
+                            "url": "https://www.ft.com/content/abc-123",
+                            "title": "Grid bottlenecks slow datacenter builds",
+                            "source": "ft",
+                            "snippet": "Utility lead times stretched to 5 years.",
+                            "published_at": "2026-11-27T01:00:00Z",
+                        }
+                    ]
+                },
+            },
+        )
+
+    adapter = NewsclipAdapter(
+        NewsclipSettings(url="http://newsclip.local", bearer_token="tok-123"),
+        transport=httpx.MockTransport(handler),
+    )
+    spec = SourceSpec(
+        kind="newsclip",
+        providers=["ft", "wsj"],
+        queries=[TopicQuerySpec(key="grids", query="datacenter power grid bottlenecks")],
+    )
+    window = DateWindow(from_date="2026-11-26", to_date="2026-11-27")
+
+    # Refuses calls without an authenticated owner_sub.
+    with pytest.raises(PermissionError, match="owner_sub"):
+        await adapter.fetch(spec, window)
+
+    # Curated briefs cannot use newsclip (paywalled sessions stay owner-scoped).
+    with pytest.raises(ValueError, match="newsclip briefs must be personal"):
+        BriefDefinition(
+            slug="curated-nc",
+            title="Curated Newsclip",
+            visibility=Visibility.CURATED,
+            sources=spec,
+        )
+
+    results = await adapter.fetch(spec, window, owner_sub="alice")
+    assert len(results) == 1
+    assert results[0].error is None
+    assert results[0].items[0].item_key.startswith("newsclip:")
+    assert results[0].items[0].author == "ft"
+    assert seen_headers[0]["x-fleet-subject"] == "alice"
+    assert seen_headers[0]["authorization"] == "Bearer tok-123"

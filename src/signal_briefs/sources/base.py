@@ -12,7 +12,13 @@ class SourceAdapter(Protocol):
 
     kind: str
 
-    async def fetch(self, spec: SourceSpec, window: DateWindow) -> list[SourceResult]: ...
+    async def fetch(
+        self,
+        spec: SourceSpec,
+        window: DateWindow,
+        *,
+        owner_sub: str | None = None,
+    ) -> list[SourceResult]: ...
 
 
 class SourceRegistry:
@@ -29,8 +35,14 @@ class SourceRegistry:
             raise KeyError(f"unsupported source adapter: {kind!r}")
         return self._adapters[kind]
 
-    async def fetch(self, spec: SourceSpec, window: DateWindow) -> list[SourceResult]:
-        return await self.get(spec.kind).fetch(spec, window)
+    async def fetch(
+        self,
+        spec: SourceSpec,
+        window: DateWindow,
+        *,
+        owner_sub: str | None = None,
+    ) -> list[SourceResult]:
+        return await self.get(spec.kind).fetch(spec, window, owner_sub=owner_sub)
 
 
 def filter_sources(

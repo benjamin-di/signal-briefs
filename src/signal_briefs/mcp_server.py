@@ -363,7 +363,7 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
 
     @server.tool(
         name="briefs_create",
-        description="Create a new personal scheduled brief (supports x_handles, x_topics, xai_web and people_themes, gauge, topic archetypes).",
+        description="Create a new personal scheduled brief (supports x_handles, x_topics, xai_web, newsclip and people_themes, gauge, topic archetypes).",
         annotations={"openWorldHint": False},
     )
     def briefs_create(
@@ -372,14 +372,19 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
             Literal["people_themes", "gauge", "topic"], Field(description="Brief archetype")
         ],
         source_kind: Annotated[
-            Literal["x_handles", "x_topics", "xai_web"], Field(description="Source adapter kind")
+            Literal["x_handles", "x_topics", "xai_web", "newsclip"],
+            Field(description="Source adapter kind"),
         ],
         handles: Annotated[list[str] | None, Field(description="X handles (for x_handles)")] = None,
         queries: Annotated[
             list[dict[str, Any]] | None,
             Field(
-                description="List of {key, query, is_counter_evidence?} (for x_topics / xai_web)"
+                description="List of {key, query, is_counter_evidence?} (for x_topics / xai_web / newsclip)"
             ),
+        ] = None,
+        providers: Annotated[
+            list[str] | None,
+            Field(description="Optional Newsclip provider keys (e.g. ['ft', 'wsj', 'bloomberg'])"),
         ] = None,
         description: Annotated[str, Field(max_length=400)] = "",
         focus: Annotated[str, Field(max_length=1000)] = "",
@@ -414,6 +419,7 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                 kind=source_kind,
                 handles=handles or [],
                 queries=parsed_queries,
+                providers=providers or [],
             )
             ed_defaults = EditorialConfig()
             editorial = EditorialConfig(

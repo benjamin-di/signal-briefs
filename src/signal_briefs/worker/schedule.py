@@ -54,9 +54,7 @@ def due_slots_for_brief(
     seen_keys: set[str] = set()
     for day in candidate_dates:
         for slot in brief.schedule.slots:
-            slot_dt = datetime(
-                day.year, day.month, day.day, slot.hour, slot.minute, tzinfo=tz
-            )
+            slot_dt = datetime(day.year, day.month, day.day, slot.hour, slot.minute, tzinfo=tz)
             delta = local_dt - slot_dt
             if not (timedelta(0) <= delta < grace):
                 continue

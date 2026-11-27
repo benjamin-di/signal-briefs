@@ -98,6 +98,7 @@ def _count_citations(brief: AnyBrief) -> int:
     return (
         len(brief.top_signal)
         + sum(len(d.contributors) for d in brief.developments)
+        + len(brief.episode_guides)
         + len(brief.notable_takes)
     )
 
@@ -111,12 +112,11 @@ def _has_verified_content(brief: AnyBrief) -> bool:
         )
     if isinstance(brief, GaugeBrief):
         return bool(
-            brief.top_signal
-            or brief.metric_bullets
-            or brief.evidence_for
-            or brief.evidence_against
+            brief.top_signal or brief.metric_bullets or brief.evidence_for or brief.evidence_against
         )
-    return bool(brief.top_signal or brief.developments or brief.notable_takes)
+    return bool(
+        brief.top_signal or brief.developments or brief.episode_guides or brief.notable_takes
+    )
 
 
 class BriefWorker:
@@ -171,6 +171,13 @@ class BriefWorker:
             owner_sub=brief.owner_sub,
         )
         filtered = filter_sources(raw_results, seen_keys)
+        preview_recent = False
+        if preview and filtered.n_new == 0 and any(r.items for r in raw_results):
+            # Live preview on a recently-run brief should show a real sample from the
+            # recent window rather than short-circuiting to an empty quiet stub.
+            filtered = filter_sources(raw_results, set())
+            preview_recent = True
+        effective_label = f"{label} (recent)" if preview_recent else label
         source_calls = len(raw_results)
 
         if not preview:
@@ -222,11 +229,11 @@ class BriefWorker:
                     dropped_citations,
                 )
 
-        subject = render_subject(brief, verified, label=label, today=today)
+        subject = render_subject(brief, verified, label=effective_label, today=today)
         html_body = render_email_html(
             brief,
             verified,
-            label=label,
+            label=effective_label,
             today=today,
             n_new=filtered.n_new,
             n_seen=len(seen_keys),
@@ -237,7 +244,7 @@ class BriefWorker:
         md_body = render_archive_markdown(
             brief,
             verified,
-            label=label,
+            label=effective_label,
             today=today,
             n_new=filtered.n_new,
             n_seen=len(seen_keys),
@@ -382,10 +389,7 @@ class BriefWorker:
         requester = job.get("requested_by")
         if requester:
             used = self.store.daily_source_calls_used(str(requester))
-            if (
-                used + brief.estimated_calls()
-                > self.settings.quotas.daily_source_call_budget
-            ):
+            if used + brief.estimated_calls() > self.settings.quotas.daily_source_call_budget:
                 self.store.finish_run(
                     job["run_id"],
                     state="failed",

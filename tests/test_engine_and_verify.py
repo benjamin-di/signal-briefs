@@ -266,12 +266,134 @@ def test_format_author_only_prepends_at_for_x_citations() -> None:
         n_new=2,
     )
     html_out = render_email_html(
-        defn, brief, label="AM", today="2026-11-27", n_new=2, n_seen=0, n_sources=2, model="m", run_id="r1"
+        defn,
+        brief,
+        label="AM",
+        today="2026-11-27",
+        n_new=2,
+        n_seen=0,
+        n_sources=2,
+        model="m",
+        run_id="r1",
     )
     md_out = render_archive_markdown(
-        defn, brief, label="AM", today="2026-11-27", n_new=2, n_seen=0, n_sources=2, model="m", run_id="r1"
+        defn,
+        brief,
+        label="AM",
+        today="2026-11-27",
+        n_new=2,
+        n_seen=0,
+        n_sources=2,
+        model="m",
+        run_id="r1",
     )
     assert "@founder</a>" in html_out
     assert ">Acquired</a>" in html_out and "@Acquired" not in html_out
     assert "[@founder](https://x.com/founder/status/123)" in md_out
     assert "[Acquired](https://acquired.fm/ep1)" in md_out and "@Acquired" not in md_out
+
+
+def test_topic_podcast_depth_verify_and_render() -> None:
+    from signal_briefs.models import EpisodeGuide, Theme
+
+    defn = BriefDefinition(
+        slug="podcast-daily",
+        title="Podcast Daily",
+        archetype=Archetype.TOPIC,
+        sources=[SourceSpec(kind="podcast")],
+    )
+    sys_p, _user_p = build_synthesis_prompts(
+        defn,
+        FilteredSources(
+            results=[], new_item_keys=[], n_new=0, n_dropped=0, failed_keys=[], quiet_keys=[]
+        ),
+        label="PM",
+        today="2026-11-27",
+        window=DateWindow(from_date="2026-11-20", to_date="2026-11-27"),
+        n_seen=0,
+    )
+    assert '"episode_guides"' in sys_p
+    assert '"executive_summary"' in sys_p
+    assert '"bull_case"' in sys_p
+
+    valid_url = "https://cdn.example/ep1.mp3"
+    brief = TopicBrief(
+        executive_summary="AI capex financing is splitting into cash-rich hyperscalers vs. levered neoclouds.",
+        developments=[
+            Theme(
+                label="AI capex funding",
+                summary="Multiple shows flagged debt-funded GPU buildouts.",
+                bull_case="Hyperscalers still project 15%+ ROIC.",
+                bear_case="Neocloud debt (~$66B) creates reflexivity risk if rates rise.",
+                implication="Watch CoreWeave bonds and Dec capex guides.",
+                contributors=[
+                    BriefCitation(
+                        author="In Good Company",
+                        label="In Good Company · Ruchir Sharma (32m)",
+                        url=valid_url,
+                        tone=Tone.BEAR,
+                    )
+                ],
+            )
+        ],
+        episode_guides=[
+            EpisodeGuide(
+                show="In Good Company",
+                episode="Ruchir Sharma on 2027 (32m)",
+                speakers="Nicolai Tangen (NBIM) & Ruchir Sharma (Rockefeller)",
+                verdict="listen",
+                verdict_reason="Dense first 21m on flows, deficits, and AI financing.",
+                takeaways=["80% of global equity flows went to US vs 28% of GDP."],
+                citation=BriefCitation(author="In Good Company", url=valid_url, tone=Tone.BEAR),
+            ),
+            EpisodeGuide(
+                show="Hallucinated Show",
+                episode="Fake Episode",
+                verdict="skip",
+                takeaways=["Should be dropped by citation verifier."],
+                citation=BriefCitation(
+                    author="Fake", url="https://evil.example/invented.mp3", tone=Tone.NEUTRAL
+                ),
+            ),
+        ],
+        tickers=["$NVDA", "$CRWV"],
+        n_new=1,
+    )
+    verified = verify_citations(brief, {valid_url})
+    assert isinstance(verified, TopicBrief)
+    assert len(verified.episode_guides) == 1
+    assert verified.episode_guides[0].show == "In Good Company"
+
+    html_out = render_email_html(
+        defn,
+        verified,
+        label="PM",
+        today="2026-11-27",
+        n_new=1,
+        n_seen=0,
+        n_sources=1,
+        model="fleet-daily",
+        run_id="r-pod-1",
+    )
+    assert "The Big Picture" in html_out
+    assert "Bull case:" in html_out
+    assert "Bear case:" in html_out
+    assert "Episode Guide" in html_out
+    assert "LISTEN" in html_out
+    assert "In Good Company · Ruchir Sharma (32m)" in html_out
+    assert "Hallucinated Show" not in html_out
+
+    md_out = render_archive_markdown(
+        defn,
+        verified,
+        label="PM",
+        today="2026-11-27",
+        n_new=1,
+        n_seen=0,
+        n_sources=1,
+        model="fleet-daily",
+        run_id="r-pod-1",
+    )
+    assert "## The Big Picture" in md_out
+    assert "## Episode guide" in md_out
+    assert "[LISTEN]" in md_out

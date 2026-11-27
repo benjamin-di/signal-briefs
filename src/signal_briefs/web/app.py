@@ -47,6 +47,15 @@ _STATIC_ASSETS = {
     "app.js": "text/javascript; charset=utf-8",
 }
 
+_BRIEF_CONTENT_CSP = (
+    "default-src 'none'; "
+    "style-src 'unsafe-inline'; "
+    "img-src https: data:; "
+    "frame-ancestors 'self'; "
+    "base-uri 'none'; "
+    "form-action 'none'"
+)
+
 IdentityProvider = Callable[[Request], dict[str, Any] | None]
 
 
@@ -986,11 +995,13 @@ def create_app(
                     suite=current_suite,
                 )
             )
-        # Render brief HTML inside a sandboxed iframe via srcdoc so brief HTML stays isolated.
-        escaped_doc = html.escape(str(run["rendered_html"]), quote=True)
+        # Render brief HTML inside a sandboxed iframe served from a dedicated /content
+        # endpoint with its own CSP allowing inline email styles (srcdoc inherits HUB_CSP
+        # which strips inline/<style> rules and breaks dark-mode colors).
+        content_url = f"/connections/runs/{html.escape(run_id, quote=True)}/content"
         body = (
             f'<p class="muted small">{html.escape(str(run["subject"]))}</p>'
-            f'<iframe class="brief-frame" sandbox="" srcdoc="{escaped_doc}" title="Rendered brief"></iframe>'
+            f'<iframe class="brief-frame" sandbox="" src="{content_url}" title="Rendered brief"></iframe>'
             '<div class="actions"><a class="button secondary" href="/connections/?view=history">← Back to History</a></div>'
         )
         return _hub_html(
@@ -1001,6 +1012,28 @@ def create_app(
                 account_label=account_label,
                 suite=current_suite,
             )
+        )
+
+    async def read_run_content(request: Request) -> Response:
+        res = _require_auth(request)
+        if isinstance(res, Response):
+            return res
+        _ident, person = res
+        run_id = request.path_params["run_id"]
+        try:
+            run = store.get_run(run_id, viewer_sub=str(person["subject"]))
+        except PermissionDeniedError:
+            return JSONResponse({"error": "forbidden"}, status_code=403)
+        if run is None or not run.get("rendered_html"):
+            return JSONResponse({"error": "not found"}, status_code=404)
+        return HTMLResponse(
+            str(run["rendered_html"]),
+            status_code=200,
+            headers={
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+                "Content-Security-Policy": _BRIEF_CONTENT_CSP,
+            },
         )
 
     async def enqueue_builder(request: Request) -> Response:
@@ -1116,6 +1149,7 @@ def create_app(
         Route("/connections/briefs/{brief_id}/delete", delete_brief, methods=["POST"]),
         Route("/connections/briefs/{brief_id}/preview", enqueue_preview, methods=["POST"]),
         Route("/connections/runs/{run_id}", read_run, methods=["GET"]),
+        Route("/connections/runs/{run_id}/content", read_run_content, methods=["GET"]),
         Route("/connections/builder", enqueue_builder, methods=["POST"]),
         Route("/connections/builder/{job_id}", read_builder_job, methods=["GET"]),
         Route("/connections/settings", save_settings, methods=["POST"]),

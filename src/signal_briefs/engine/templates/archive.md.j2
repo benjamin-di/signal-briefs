@@ -6,6 +6,11 @@ _Run `{{ run_id }}` · {{ n_new }} new items · {{ n_sources }} sources · model
 > **Gauge:** {{ brief.gauge.state|upper }} ({{ brief.gauge.direction }}) — {{ brief.gauge.one_line }}
 
 {% endif %}
+{% if archetype == 'topic' and brief.executive_summary %}
+## The Big Picture
+{{ brief.executive_summary }}
+
+{% endif %}
 {% if brief.top_signal %}
 ## Top signal
 {% for ts in brief.top_signal %}
@@ -45,6 +50,16 @@ _Run `{{ run_id }}` · {{ n_new }} new items · {{ n_sources }} sources · model
 {% if archetype == 'topic' and brief.developments %}
 ## Key developments
 {% for d in brief.developments %}
-- **{{ d.label }}**: {{ d.summary }}
+- **{{ d.label }}**: {{ d.summary }}{% if d.bull_case %} Bull: {{ d.bull_case }}{% endif %}{% if d.bear_case %} Bear: {{ d.bear_case }}{% endif %}{% if d.implication %} Implication: {{ d.implication }}{% endif %}
+{% endfor %}
+
+{% endif %}
+{% if archetype == 'topic' and brief.episode_guides %}
+## Episode guide
+{% for ep in brief.episode_guides %}
+- **[{{ ep.verdict|upper }}] [{{ ep.show }} · {{ ep.episode }}]({{ ep.citation.url }})**{% if ep.speakers %} ({{ ep.speakers }}){% endif %}{% if ep.verdict_reason %} — {{ ep.verdict_reason }}{% endif %}
+{% for tk in ep.takeaways %}
+  - {{ tk }}
+{% endfor %}
 {% endfor %}
 {% endif %}

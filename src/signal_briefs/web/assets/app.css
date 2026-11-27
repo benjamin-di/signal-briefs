@@ -674,10 +674,10 @@ details.endpoint .address code { flex: 1 1 14rem; min-width: 0; user-select: all
 
 .brief-frame {
   width: 100%;
-  min-height: 520px;
+  min-height: 640px;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
-  background: #fff;
+  background: var(--surface);
   margin: .85rem 0;
 }
 

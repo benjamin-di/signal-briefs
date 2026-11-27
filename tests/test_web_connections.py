@@ -413,7 +413,9 @@ def test_web_editor_preserves_shows_providers_and_extra_sources(tmp_path: Path) 
         ),
     )
 
-    edit_page = client.get(f"/connections/?view=edit&id={created.id}", headers={"X-Test-Sub": "alice"})
+    edit_page = client.get(
+        f"/connections/?view=edit&id={created.id}", headers={"X-Test-Sub": "alice"}
+    )
     assert edit_page.status_code == 200
     assert "Acquired" in edit_page.text
     assert "additional source(s)" in edit_page.text
@@ -475,9 +477,96 @@ def test_settings_oidc_email_claim_and_history_shows_previews(tmp_path: Path) ->
 
     # Enqueue and complete a preview run -> visible on History page.
     run_id = store.enqueue_preview_run(curated.id, "pocketuser")
-    store.finish_run(run_id, state="completed", subject="Preview Subject", rendered_html="<p>hi</p>", n_new=3)
+    store.finish_run(
+        run_id, state="completed", subject="Preview Subject", rendered_html="<p>hi</p>", n_new=3
+    )
     hist = client.get("/connections/?view=history", headers={"X-Test-Sub": "pocketuser"})
     assert hist.status_code == 200
     assert "Recent Live Previews" in hist.text
     assert f"/connections/runs/{run_id}" in hist.text
     assert "Preview Subject" in hist.text
+
+
+def test_run_view_serves_isolated_styled_content_endpoint(tmp_path: Path) -> None:
+    """Rendered brief iframe must load from its own endpoint so strict HUB_CSP never strips email styles."""
+    client, store, curated = _make_client(tmp_path)
+    alice_headers = {"X-Test-Sub": "alice"}
+    bob_headers = {"X-Test-Sub": "bob"}
+
+    # Create a personal brief owned by Alice so we can also test tenant isolation on /content.
+    create_resp = client.post(
+        "/connections/briefs",
+        headers={
+            "X-Test-Sub": "alice",
+            "Origin": "https://briefs.example.com",
+            "Accept": "application/json",
+        },
+        data={
+            "title": "Alice Styled Brief",
+            "archetype": "topic",
+            "source_kind": "podcast",
+            "schedule_timezone": "UTC",
+            "slot_a_hour": "8",
+            "day_pattern": "daily",
+        },
+    )
+    assert create_resp.status_code == 200
+    brief_id = create_resp.json()["id"]
+
+    run_id = store.enqueue_preview_run(brief_id, "alice")
+    rendered = (
+        "<!doctype html><html><head><style>@media(prefers-color-scheme:dark){body{background:#202124!important;color:#e8eaed!important}}</style></head>"
+        '<body style="background:#fff;color:#20252a;"><p>Styled preview body</p></body></html>'
+    )
+    store.finish_run(
+        run_id,
+        state="completed",
+        subject="Styled Preview",
+        rendered_html=rendered,
+        n_new=2,
+    )
+
+    page = client.get(f"/connections/runs/{run_id}", headers=alice_headers)
+    assert page.status_code == 200
+    # HUB_CSP stays strict (no unsafe-inline on the parent page).
+    assert "'unsafe-inline'" not in page.headers["content-security-policy"]
+    # Iframe points to dedicated /content endpoint instead of srcdoc (which inherits parent CSP).
+    assert f'src="/connections/runs/{run_id}/content"' in page.text
+    assert "srcdoc=" not in page.text
+    assert 'sandbox=""' in page.text
+
+    # Dedicated /content endpoint serves the rendered HTML with email-safe CSP allowing inline styles.
+    content = client.get(f"/connections/runs/{run_id}/content", headers=alice_headers)
+    assert content.status_code == 200
+    assert "Styled preview body" in content.text
+    csp = content.headers["content-security-policy"]
+    assert "default-src 'none'" in csp
+    assert "style-src 'unsafe-inline'" in csp
+    assert "frame-ancestors 'self'" in csp
+    assert content.headers["cache-control"] == "no-store"
+
+    # Tenant isolation and auth still enforced on /content.
+    assert client.get(f"/connections/runs/{run_id}/content", headers=bob_headers).status_code == 403
+    assert client.get(f"/connections/runs/{run_id}/content").status_code == 401
+    # Curated scheduled runs remain readable by all authenticated viewers (while previews stay private to requester).
+    curated_preview = store.enqueue_preview_run(curated.id, "alice")
+    store.finish_run(
+        curated_preview,
+        state="completed",
+        subject="Curated Preview",
+        rendered_html="<p>p</p>",
+        n_new=1,
+    )
+    assert (
+        client.get(f"/connections/runs/{curated_preview}/content", headers=bob_headers).status_code
+        == 403
+    )
+    curated_sched = store.claim_scheduled_run(curated.id, "2026-11-27:slot_b")
+    assert curated_sched is not None
+    store.finish_run(
+        curated_sched, state="completed", subject="Curated", rendered_html="<p>ok</p>", n_new=1
+    )
+    assert (
+        client.get(f"/connections/runs/{curated_sched}/content", headers=bob_headers).status_code
+        == 200
+    )

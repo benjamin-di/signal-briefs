@@ -261,6 +261,77 @@ async def test_preview_does_not_mutate_seen_items_or_send_mail(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
+async def test_preview_falls_back_to_recent_seen_items_instead_of_quiet_window(
+    tmp_path: Path,
+) -> None:
+    """Live preview on a recently-run brief should synthesize recent items, not return a quiet stub."""
+    settings = _make_settings(tmp_path)
+    store = Store(settings.db_path)
+    store.upsert_person("sub-alice", email="alice@example.com")
+    curated = store.sync_curated_briefs(
+        [
+            BriefDefinition(
+                slug="compute-preview-seen",
+                title="Compute Preview Seen",
+                visibility=Visibility.CURATED,
+                archetype=Archetype.GAUGE,
+                sources=SourceSpec(
+                    kind="x_topics",
+                    queries=[TopicQuerySpec(key="prices", query="GPU prices")],
+                ),
+                schedule=ScheduleConfig(
+                    timezone="UTC",
+                    slots=[ScheduleSlot(key="slot_b", hour=19, minute=0, label="PM")],
+                    day_pattern=DayPattern.DAILY,
+                ),
+            )
+        ]
+    )[0]
+    store.upsert_subscription(curated.id, "sub-alice", enabled=True, slot_mode=SlotMode.ALL)
+
+    sink = NoopSink()
+    worker = BriefWorker(
+        settings,
+        store,
+        registry=default_registry(settings.xai, transport=_mock_xai_transport(), retry_delay=0.0),
+        llm=LLMClient(settings.llm, transport=_mock_gauge_llm_transport()),
+        mail_sink=sink,
+    )
+
+    # 1. Scheduled run processes the item and records it as seen.
+    due_time = datetime(2026, 11, 27, 19, 0, tzinfo=timezone.utc)
+    assert await worker.tick_scheduled(due_time) == 1
+    assert len(sink.sent) == 1
+    seen_before = store.load_seen_keys(curated.id, lookback_days=2)
+    assert len(seen_before) == 1
+
+    # 2. A subsequent non-preview run with the same item respects dedup and stays quiet.
+    quiet_run_id = store.claim_scheduled_run(curated.id, "2026-11-28:slot_b")
+    assert quiet_run_id is not None
+    quiet_res = await worker.execute_brief_run(
+        curated,
+        run_id=quiet_run_id,
+        label="PM",
+        now_utc=datetime(2026, 11, 28, 19, 0, tzinfo=timezone.utc),
+        preview=False,
+    )
+    assert quiet_res["state"] == "quiet"
+
+    # 3. Live preview falls back to the recent window's items instead of a useless quiet stub.
+    preview_run_id = store.enqueue_preview_run(curated.id, "sub-alice")
+    assert await worker.process_one_preview() is True
+    preview_run = store.get_run(preview_run_id, viewer_sub="sub-alice")
+    assert preview_run is not None
+    assert preview_run["state"] == "completed"
+    assert preview_run["n_new"] == 1
+    assert preview_run["synth_provider"] != "quiet-short-circuit"
+    assert "B200 $5.50/hr" in preview_run["rendered_html"]
+    # Preview still does not send mail or mutate seen_keys.
+    assert len(sink.sent) == 1
+    assert store.load_seen_keys(curated.id, lookback_days=2) == seen_before
+
+
+@pytest.mark.asyncio
 async def test_builder_job_produces_validated_draft(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path)
     store = Store(settings.db_path)
@@ -421,19 +492,31 @@ async def test_mcp_mail_sink_wire_contract_accept_and_html_body() -> None:
 
     # Colon-delimited run:sub keys and >128-char keys are normalized deterministically.
     colon_key = "18a3a14a4b4a:5d9c7bfc-5323-5cf5-8f0f-de2e0d54cedc"
-    assert await sink.send(
-        to="a@example.com", subject="Test", html_body="<p>hello</p>", delivery_key=colon_key
-    ) == "<msg-42@ben365>"
-    assert await sink.send(
-        to="a@example.com", subject="Test", html_body="<p>hello</p>", delivery_key=colon_key
-    ) == "<msg-42@ben365>"
-    assert captured[1][1]["params"]["arguments"]["delivery_key"] == captured[2][1]["params"]["arguments"]["delivery_key"]
+    assert (
+        await sink.send(
+            to="a@example.com", subject="Test", html_body="<p>hello</p>", delivery_key=colon_key
+        )
+        == "<msg-42@ben365>"
+    )
+    assert (
+        await sink.send(
+            to="a@example.com", subject="Test", html_body="<p>hello</p>", delivery_key=colon_key
+        )
+        == "<msg-42@ben365>"
+    )
+    assert (
+        captured[1][1]["params"]["arguments"]["delivery_key"]
+        == captured[2][1]["params"]["arguments"]["delivery_key"]
+    )
     assert ":" not in captured[1][1]["params"]["arguments"]["delivery_key"]
 
     long_key = "run:" + ("x" * 200)
-    assert await sink.send(
-        to="a@example.com", subject="Test", html_body="<p>hello</p>", delivery_key=long_key
-    ) == "<msg-42@ben365>"
+    assert (
+        await sink.send(
+            to="a@example.com", subject="Test", html_body="<p>hello</p>", delivery_key=long_key
+        )
+        == "<msg-42@ben365>"
+    )
     assert len(captured[3][1]["params"]["arguments"]["delivery_key"]) <= 128
 
     with pytest.raises(SendOutcomeUnknown):
@@ -492,7 +575,9 @@ async def test_reap_stale_running_catchup_schedule_and_quiet_short_circuit(tmp_p
                 "output": [
                     {
                         "type": "message",
-                        "content": [{"type": "output_text", "text": "No posts found.", "annotations": []}],
+                        "content": [
+                            {"type": "output_text", "text": "No posts found.", "annotations": []}
+                        ],
                     }
                 ]
             },
@@ -501,7 +586,9 @@ async def test_reap_stale_running_catchup_schedule_and_quiet_short_circuit(tmp_p
     worker = BriefWorker(
         settings,
         store,
-        registry=default_registry(settings.xai, transport=httpx.MockTransport(quiet_xai), retry_delay=0.0),
+        registry=default_registry(
+            settings.xai, transport=httpx.MockTransport(quiet_xai), retry_delay=0.0
+        ),
         llm=LLMClient(settings.llm, transport=httpx.MockTransport(counting_llm)),
         mail_sink=NoopSink(),
     )
@@ -535,14 +622,23 @@ async def test_resend_failed_deliveries_never_replays_possibly_sent(tmp_path: Pa
     assert run_id is not None
     store.finish_run(run_id, state="completed", subject="Hello", rendered_html="<p>Hi</p>")
     assert store.record_delivery_intent(
-        run_id=run_id, person_sub="u1", recipient_email="u1@example.com", delivery_key=f"{run_id}:u1"
+        run_id=run_id,
+        person_sub="u1",
+        recipient_email="u1@example.com",
+        delivery_key=f"{run_id}:u1",
     )
     store.finalize_delivery(delivery_key=f"{run_id}:u1", state="sent", mail_id="m1")
     assert store.record_delivery_intent(
-        run_id=run_id, person_sub="u2", recipient_email="u2@example.com", delivery_key=f"{run_id}:u2"
+        run_id=run_id,
+        person_sub="u2",
+        recipient_email="u2@example.com",
+        delivery_key=f"{run_id}:u2",
     )  # stays possibly_sent
     assert store.record_delivery_intent(
-        run_id=run_id, person_sub="u3", recipient_email="u3@example.com", delivery_key=f"{run_id}:u3"
+        run_id=run_id,
+        person_sub="u3",
+        recipient_email="u3@example.com",
+        delivery_key=f"{run_id}:u3",
     )
     store.finalize_delivery(delivery_key=f"{run_id}:u3", state="failed", error="406")
 

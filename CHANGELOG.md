@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.8.0] - 2026-11-27
+
+### Added
+- Dedicated `/connections/runs/{run_id}/content` endpoint with email-safe CSP (`default-src 'none'; style-src 'unsafe-inline'; img-src https: data:; frame-ancestors 'self'`) so rendered brief iframes display full typography and dark-mode styles without relaxing `HUB_CSP`.
+- Institutional-grade `TopicBrief` depth and email/Markdown templates: `executive_summary` ("The Big Picture"), `bull_case` / `bear_case` theme framing, citation display `label`, and citation-verified `episode_guides` (`LISTEN` / `SKIM` / `SKIP` verdicts, speakers, and conclusion-first takeaways) for podcast briefs.
+
+### Fixed
+- Rendered brief preview page (`/connections/runs/{run_id}`) no longer uses `srcdoc` under `HUB_CSP` (`style-src 'self'`), fixing invisible white-on-white unstyled text in dark mode; `.brief-frame` now uses `var(--surface)`.
+- Live preview now falls back to synthesizing recent-window items (`PREVIEW (recent)`) when all fetched items were already seen by prior scheduled runs, instead of short-circuiting to an empty quiet window (still without mutating `seen_items` or sending mail).
+- `PodcastAdapter` increases `max_summary_chars` from 2500 to 5000 so full episode summaries (including predictions and listen-worthiness) are not truncated before synthesis.
+
+### Upgrade
+- Action required: None. Compatible minor upgrade from `0.7.1`; all new `TopicBrief` fields have defaults so stored runs load unchanged.
+- Rollback: Compatible with `0.7.1` with no SQLite schema changes.
+
 ## [0.7.1] - 2026-11-27
 
 ### Fixed

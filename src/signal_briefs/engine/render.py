@@ -51,12 +51,13 @@ def _gauge_color(state: str, labels: tuple[str, str, str]) -> str:
 
 
 def _format_author(citation: BriefCitation | Any) -> str:
-    """Prepend `@` only for X/Twitter citations; render podcast/news/web authors plainly."""
+    """Prepend `@` only for X/Twitter citations; prefer explicit label for podcast/news/web."""
     author = str(getattr(citation, "author", "") or "").strip() or "source"
+    label = str(getattr(citation, "label", "") or "").strip()
     url = str(getattr(citation, "url", "") or "")
     if extract_x_status_id(url) is not None:
         return author if author.startswith("@") else f"@{author}"
-    return author.lstrip("@")
+    return (label or author).lstrip("@")
 
 
 def _make_env(*, autoescape: bool) -> Environment:

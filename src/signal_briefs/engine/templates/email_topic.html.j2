@@ -1,51 +1,117 @@
-{% set font = 'font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;' %}
+{% set font = 'font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif;' %}
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark"><meta name="supported-color-schemes" content="light dark">
 <style>
-@media(max-width:480px){.content{padding:20px 14px!important}}
-@media(prefers-color-scheme:dark){body,.surface{background:#202124!important;color:#e8eaed!important}.muted{color:#adb4bd!important}.secondary{color:#cfd4dc!important}.rule{border-color:#3c4043!important}a{color:#8ab4f8!important}}
+@media(max-width:480px){.content{padding:18px 14px!important}.card{padding:12px 14px!important}}
+@media(prefers-color-scheme:dark){
+  body,.surface{background:#181a1d!important;color:#e8eaed!important}
+  .card{background:#22252a!important;border-color:#343942!important}
+  .exec-box{background:#1e2633!important;border-left-color:#6aa8f5!important}
+  .pill{background:#2a2e35!important;color:#d6dce4!important;border-color:#3d434d!important}
+  .v-listen{background:#163020!important;color:#6ee79c!important;border-color:#26593a!important}
+  .v-skim{background:#302612!important;color:#f5c451!important;border-color:#5c471b!important}
+  .v-skip{background:#2a2d33!important;color:#a5adb8!important;border-color:#3f444d!important}
+  .bull-lbl{color:#6ee79c!important}
+  .bear-lbl{color:#f28b82!important}
+  .muted{color:#9aa1ac!important}
+  .secondary{color:#cfd5de!important}
+  .rule{border-color:#343942!important}
+  a{color:#7ab4ff!important}
+}
 </style><title>{{ definition.title }} — {{ label }} {{ today }}</title></head>
-<body class="surface" style="margin:0;background:#fff;{{ font }}font-size:14px;line-height:1.5;color:#20252a;">
-<table role="presentation" width="100%" align="center" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:640px;border-collapse:collapse;margin:0 auto;"><tr><td class="surface content" style="padding:24px 20px;{{ font }}font-size:14px;line-height:1.5;color:#20252a;">
-<p class="muted" style="margin:0 0 12px 0;color:#62676f;font-size:13px;">
-<em>{{ definition.title }} · {{ label }} {{ today }} · {{ n_new }} new items · {{ n_sources }} queries ({{ n_seen }} seen).</em>
-</p>
-{% if brief.tickers %}<p style="margin:0 0 14px 0;"><b>Tickers:</b> {{ brief.tickers|join(', ') }}</p>{% endif %}
+<body class="surface" style="margin:0;background:#ffffff;{{ font }}font-size:14.5px;line-height:1.58;color:#1b1f24;">
+<table role="presentation" width="100%" align="center" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:680px;border-collapse:collapse;margin:0 auto;">
+<tr><td class="surface content" style="padding:26px 22px;{{ font }}font-size:14.5px;line-height:1.58;color:#1b1f24;">
+
+<div class="rule" style="border-bottom:2px solid #1b1f24;padding-bottom:12px;margin-bottom:16px;">
+  <div class="muted" style="font-size:11px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:#62676f;">{{ definition.title }} · {{ label }} · {{ today }}</div>
+  <div class="muted" style="font-size:12.5px;color:#62676f;margin-top:3px;">{{ n_new }} new items · {{ n_sources }} {% if n_sources == 1 %}source{% else %}sources{% endif %} ({{ n_seen }} seen)</div>
+  {% if brief.tickers %}
+  <div style="margin-top:8px;">
+    {% for tk in brief.tickers %}<span class="pill" style="display:inline-block;padding:2px 7px;margin:0 4px 4px 0;font-size:12px;font-weight:600;border-radius:4px;background:#f1f3f6;color:#24292f;border:1px solid #d8dee4;">{{ tk }}</span>{% endfor %}
+  </div>
+  {% endif %}
+</div>
+
+{% if brief.executive_summary %}
+<div class="exec-box" style="border-left:4px solid #1f5fbf;background:#f4f7fc;padding:14px 16px;border-radius:0 6px 6px 0;margin:0 0 20px 0;">
+  <div class="muted" style="font-size:11px;font-weight:700;letter-spacing:0.07em;text-transform:uppercase;color:#1f5fbf;margin-bottom:6px;">The Big Picture</div>
+  <p style="margin:0;font-size:14.5px;line-height:1.6;">{{ brief.executive_summary }}</p>
+</div>
+{% endif %}
+
 {% if brief.top_signal %}
-<h2 class="rule" style="margin:18px 0 8px 0;font-size:16px;font-weight:600;border-bottom:1px solid #dce1e5;padding-bottom:4px;">Top signal</h2>
-<ul style="margin:0 0 14px 18px;padding:0;">
+<h2 class="rule" style="margin:22px 0 10px 0;font-size:13px;font-weight:700;letter-spacing:0.07em;text-transform:uppercase;border-bottom:1px solid #dce1e5;padding-bottom:5px;">Top Signal</h2>
 {% for ts in brief.top_signal %}
-  <li style="margin-bottom:8px;"><b>{{ ts.headline }}</b> {{ tone_mark(ts.citation.tone) }}<br><span class="secondary" style="color:#444;">{{ ts.rationale }}</span><br><a href="{{ ts.citation.url }}" style="color:#1a73e8;text-decoration:none;">{{ format_author(ts.citation) }}</a></li>
+<div class="card" style="background:#fbfbfc;border:1px solid #e2e6ea;border-radius:8px;padding:13px 15px;margin-bottom:10px;">
+  <div style="font-weight:700;font-size:15px;line-height:1.4;margin-bottom:5px;">{{ ts.headline }} <span class="muted" style="font-weight:600;color:#62676f;">{{ tone_mark(ts.citation.tone) }}</span>{% if ts.citation.unverified %} <span style="color:#b3261e;font-size:12px;font-weight:600;">[unverified]</span>{% endif %}</div>
+  <div class="secondary" style="color:#363c44;margin-bottom:6px;">{{ ts.rationale }}</div>
+  <div class="muted" style="font-size:12.5px;color:#62676f;"><a href="{{ ts.citation.url }}" style="color:#1a73e8;text-decoration:none;font-weight:500;">{{ format_author(ts.citation) }}</a> ↗</div>
+</div>
 {% endfor %}
-</ul>
 {% endif %}
+
 {% if brief.developments %}
-<h2 class="rule" style="margin:18px 0 8px 0;font-size:16px;font-weight:600;border-bottom:1px solid #dce1e5;padding-bottom:4px;">Key developments</h2>
-<ul style="margin:0 0 14px 18px;padding:0;">
+<h2 class="rule" style="margin:24px 0 12px 0;font-size:13px;font-weight:700;letter-spacing:0.07em;text-transform:uppercase;border-bottom:1px solid #dce1e5;padding-bottom:5px;">Key Themes &amp; Debates</h2>
 {% for d in brief.developments %}
-  <li style="margin-bottom:10px;"><b>{{ d.label }}.</b> {{ d.summary }}
-  {% if d.implication %}<br><span class="secondary" style="color:#444;"><em>Implication:</em> {{ d.implication }}</span>{% endif %}
-  {% if d.contributors %}<br><span class="muted" style="color:#62676f;font-size:13px;">Cited: {% for c in d.contributors %}<a href="{{ c.url }}" style="color:#1a73e8;text-decoration:none;">{{ format_author(c) }}</a>{% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}
-  </li>
+<div class="rule" style="padding-bottom:14px;margin-bottom:14px;{% if not loop.last %}border-bottom:1px solid #eceff2;{% endif %}">
+  <div style="font-weight:700;font-size:15.5px;margin-bottom:5px;">{{ d.label }}</div>
+  <p style="margin:0 0 7px 0;">{{ d.summary }}</p>
+  {% if d.bull_case %}<p class="secondary" style="margin:0 0 4px 0;color:#363c44;"><b class="bull-lbl" style="color:#0a6b1f;">Bull case:</b> {{ d.bull_case }}</p>{% endif %}
+  {% if d.bear_case %}<p class="secondary" style="margin:0 0 4px 0;color:#363c44;"><b class="bear-lbl" style="color:#b3261e;">Bear case:</b> {{ d.bear_case }}</p>{% endif %}
+  {% if d.implication %}<p class="secondary" style="margin:4px 0 6px 0;color:#363c44;"><b>Read-through / Watch:</b> {{ d.implication }}</p>{% endif %}
+  {% if d.contributors %}
+  <div class="muted" style="font-size:12.5px;color:#62676f;">Sources: {% for c in d.contributors %}<a href="{{ c.url }}" style="color:#1a73e8;text-decoration:none;">{{ format_author(c) }}</a> {{ tone_mark(c.tone) }}{% if not loop.last %} · {% endif %}{% endfor %}</div>
+  {% endif %}
+</div>
 {% endfor %}
-</ul>
 {% endif %}
+
+{% if brief.episode_guides %}
+<h2 class="rule" style="margin:24px 0 12px 0;font-size:13px;font-weight:700;letter-spacing:0.07em;text-transform:uppercase;border-bottom:1px solid #dce1e5;padding-bottom:5px;">Episode Guide — Worth Listening?</h2>
+{% for ep in brief.episode_guides %}
+{% if ep.verdict == 'listen' %}
+  {% set v_cls = 'v-listen' %}{% set v_style = 'background:#e6f5ea;color:#0a6b1f;border:1px solid #b5dfc0;' %}{% set v_lbl = 'LISTEN' %}
+{% elif ep.verdict == 'skip' %}
+  {% set v_cls = 'v-skip' %}{% set v_style = 'background:#f1efeb;color:#5d636d;border:1px solid #d3d0c9;' %}{% set v_lbl = 'SKIP' %}
+{% else %}
+  {% set v_cls = 'v-skim' %}{% set v_style = 'background:#fdf3d9;color:#8a5a00;border:1px solid #f0d48a;' %}{% set v_lbl = 'SKIM' %}
+{% endif %}
+<div class="card" style="background:#fbfbfc;border:1px solid #e2e6ea;border-radius:8px;padding:13px 15px;margin-bottom:12px;">
+  <div style="margin-bottom:4px;">
+    <span class="{{ v_cls }}" style="display:inline-block;padding:1px 7px;border-radius:4px;font-size:11px;font-weight:700;letter-spacing:0.05em;vertical-align:middle;margin-right:6px;{{ v_style }}">{{ v_lbl }}</span>
+    <a href="{{ ep.citation.url }}" style="color:#1a73e8;text-decoration:none;font-weight:700;font-size:14.5px;vertical-align:middle;">{{ ep.show }} · {{ ep.episode }} ↗</a>
+  </div>
+  {% if ep.speakers %}<div class="muted" style="font-size:12.5px;color:#62676f;margin-bottom:6px;">{{ ep.speakers }}</div>{% endif %}
+  {% if ep.takeaways %}
+  <ul style="margin:4px 0 7px 18px;padding:0;">
+    {% for tk in ep.takeaways %}<li style="margin-bottom:4px;">{{ tk }}</li>{% endfor %}
+  </ul>
+  {% endif %}
+  {% if ep.verdict_reason %}<div class="secondary" style="font-size:13px;color:#444;"><em>Verdict:</em> {{ ep.verdict_reason }}</div>{% endif %}
+</div>
+{% endfor %}
+{% endif %}
+
 {% if brief.notable_takes %}
-<h2 class="rule" style="margin:18px 0 8px 0;font-size:16px;font-weight:600;border-bottom:1px solid #dce1e5;padding-bottom:4px;">Notable takes</h2>
-<ul style="margin:0 0 14px 18px;padding:0;">
-{% for t in brief.notable_takes %}<li style="margin-bottom:6px;">{{ t.bullet }} {{ tone_mark(t.citation.tone) }} <a href="{{ t.citation.url }}" style="color:#1a73e8;text-decoration:none;">{{ format_author(t.citation) }}</a></li>{% endfor %}
+<h2 class="rule" style="margin:24px 0 10px 0;font-size:13px;font-weight:700;letter-spacing:0.07em;text-transform:uppercase;border-bottom:1px solid #dce1e5;padding-bottom:5px;">Notable Claims &amp; Predictions</h2>
+<ul style="margin:0 0 16px 18px;padding:0;">
+{% for t in brief.notable_takes %}<li style="margin-bottom:7px;">{{ t.bullet }} <span class="muted" style="color:#62676f;">{{ tone_mark(t.citation.tone) }}</span> <a href="{{ t.citation.url }}" style="color:#1a73e8;text-decoration:none;font-size:13px;">{{ format_author(t.citation) }}</a> ↗</li>{% endfor %}
 </ul>
 {% endif %}
+
 {% if brief.jargon %}
-<h2 class="rule" style="margin:18px 0 8px 0;font-size:16px;font-weight:600;border-bottom:1px solid #dce1e5;padding-bottom:4px;">Jargon</h2>
-<ul style="margin:0 0 14px 18px;padding:0;">
+<h2 class="rule" style="margin:24px 0 10px 0;font-size:13px;font-weight:700;letter-spacing:0.07em;text-transform:uppercase;border-bottom:1px solid #dce1e5;padding-bottom:5px;">Jargon</h2>
+<ul style="margin:0 0 16px 18px;padding:0;">
 {% for j in brief.jargon %}<li style="margin-bottom:4px;"><b>{{ j.term }}</b> — {{ j.definition }}</li>{% endfor %}
 </ul>
 {% endif %}
-{% if not brief.top_signal and not brief.developments and not brief.notable_takes %}
+
+{% if not brief.top_signal and not brief.developments and not brief.episode_guides and not brief.notable_takes %}
 <p class="muted" style="color:#62676f;"><em>Quiet window. No new substantive items since the last run.</em></p>
 {% endif %}
-<p class="muted rule" style="color:#62676f;font-size:12px;border-top:1px solid #dce1e5;padding-top:12px;margin:20px 0 0 0;">
+
+<p class="muted rule" style="color:#62676f;font-size:12px;border-top:1px solid #dce1e5;padding-top:12px;margin:22px 0 0 0;">
 <em>Failed queries: {{ brief.failed_sources|join(', ') if brief.failed_sources else 'none' }}. Model: {{ model }}. Run: {{ run_id }}.</em><br>
 {{ footer_line }}
 </p>

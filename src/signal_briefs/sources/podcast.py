@@ -76,7 +76,7 @@ class PodcastAdapter:
         shows: list[str],
         window: DateWindow,
         limit: int = 30,
-        max_summary_chars: int = 2500,
+        max_summary_chars: int = 5000,
     ) -> SourceResult:
         payload: dict[str, Any] = {
             "from_date": window.from_date,

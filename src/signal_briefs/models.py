@@ -319,6 +319,7 @@ class BriefCitation(BaseModel):
     item_key: str = ""
     tone: Tone = Tone.NEUTRAL
     unverified: bool = False
+    label: str = ""
 
     @model_validator(mode="after")
     def _derive_key(self) -> "BriefCitation":
@@ -337,7 +338,26 @@ class Theme(BaseModel):
     label: str
     summary: str
     contributors: list[BriefCitation] = Field(default_factory=list)
+    bull_case: str | None = None
+    bear_case: str | None = None
     implication: str | None = None
+
+
+class EpisodeGuide(BaseModel):
+    show: str
+    episode: str
+    speakers: str = ""
+    verdict: Literal["listen", "skim", "skip"] = "skim"
+    verdict_reason: str = ""
+    takeaways: list[str] = Field(default_factory=list)
+    citation: BriefCitation
+
+    @field_validator("takeaways", mode="before")
+    @classmethod
+    def _clamp_takeaways(cls, v: object) -> object:
+        if isinstance(v, list):
+            return v[:5]
+        return v
 
 
 class EvidenceBullet(BaseModel):
@@ -447,17 +467,20 @@ class GaugeBrief(BaseModel):
 
 
 _TOPIC_CAPS = {
-    "top_signal": 3,
-    "developments": 6,
-    "notable_takes": 6,
-    "jargon": 8,
+    "top_signal": 5,
+    "developments": 8,
+    "episode_guides": 10,
+    "notable_takes": 10,
+    "jargon": 10,
     "subject_themes": 3,
 }
 
 
 class TopicBrief(BaseModel):
+    executive_summary: str = ""
     top_signal: list[TopSignal] = Field(default_factory=list)
     developments: list[Theme] = Field(default_factory=list)
+    episode_guides: list[EpisodeGuide] = Field(default_factory=list)
     notable_takes: list[EvidenceBullet] = Field(default_factory=list)
     jargon: list[JargonEntry] = Field(default_factory=list)
     tickers: list[str] = Field(default_factory=list)
@@ -468,6 +491,7 @@ class TopicBrief(BaseModel):
     @field_validator(
         "top_signal",
         "developments",
+        "episode_guides",
         "notable_takes",
         "jargon",
         "subject_themes",

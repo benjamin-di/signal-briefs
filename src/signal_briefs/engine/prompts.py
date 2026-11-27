@@ -101,9 +101,24 @@ Gauge rules: {ed.gauge_rules}
 
 def _topic_system_prompt(brief: BriefDefinition) -> str:
     ed = brief.editorial
+    is_podcast = "podcast" in brief.source_kinds()
+    episode_schema = ""
+    podcast_rules = ""
+    if is_podcast:
+        episode_schema = (
+            '  "episode_guides": [{"show":"Podcast show name","episode":"Episode title (duration)",'
+            '"speakers":"Host & guest names with firm/role","verdict":"listen|skim|skip",'
+            '"verdict_reason":"1 opinionated sentence on whether/which parts are worth listening in full",'
+            '"takeaways":["2-4 sharp conclusion-first bullets with concrete numbers, predictions, and hedges preserved"],'
+            '"citation":{"author":"show name","label":"Show · Episode Title (duration)","url":"verbatim https://...","item_key":"...","tone":"bullish|bearish|neutral|speculative","unverified":false}}],\n'
+        )
+        podcast_rules = (
+            "- Populate `episode_guides` (up to 10 highest-signal episodes, ordered by value): give each episode its speakers/bios, 2-4 dense conclusion-first takeaways preserving exact figures/time horizons/hedges, and an opinionated `listen` / `skim` / `skip` verdict.\n"
+            "- Set citation `label` to `Show · Episode Title (duration)` on every podcast citation so readers see exact episode attribution.\n"
+        )
     return f"""# Signal Brief synthesis — Topic Digest ({brief.title})
 
-You are the synthesis step for a scheduled topic brief.
+You are the synthesis step for a scheduled institutional-grade intelligence brief.
 Editorial focus: {ed.focus}
 Top-signal bar: {ed.signal_bar}
 Noise filter: {ed.noise_filter}
@@ -111,10 +126,11 @@ Jargon audience: {ed.jargon_audience}
 
 ## Required JSON schema
 {{
-  "top_signal": [{{"headline":"<=200 chars","rationale":"<=200 chars","citation":{{"author":"...","url":"verbatim https://...","item_key":"...","tone":"bullish|bearish|neutral|speculative","unverified":false}}}}],
-  "developments": [{{"label":"1-3 words","summary":"concrete synthesis with specifics","contributors":[{{"author":"...","url":"...","item_key":"...","tone":"...","unverified":false}}],"implication":"optional 1 line"}}],
-  "notable_takes": [{{"bullet":"<=200 chars","citation":{{...}}}}],
-  "jargon": [{{"term":"...","definition":"..."}}],
+  "executive_summary": "2-4 dense, analytical sentences synthesizing the dominant narrative across sources, the core 2-way debate, and key upcoming catalysts/dates (empty string on quiet windows)",
+  "top_signal": [{{"headline":"sharp conclusion-first headline","rationale":"2-3 dense sentences with exact numbers, named speakers/firms, context, and why it matters","citation":{{"author":"source/show","label":"optional Show · Episode (duration)","url":"verbatim https://...","item_key":"...","tone":"bullish|bearish|neutral|speculative","unverified":false}}}}],
+  "developments": [{{"label":"2-4 word theme","summary":"substantive multi-source synthesis with concrete figures, named speakers, and cross-source corroboration","bull_case":"optional concrete bull argument with sources/numbers when debated","bear_case":"optional concrete bear argument with sources/numbers when debated","implication":"concrete read-through, positioning angle, or specific catalyst/metric to watch","contributors":[{{"author":"...","label":"optional Show · Episode (duration)","url":"...","item_key":"...","tone":"...","unverified":false}}]}}],
+{episode_schema}  "notable_takes": [{{"bullet":"sharp standalone claim, prediction, or contrarian call with exact numbers, hedges, and time horizons preserved","citation":{{"author":"...","label":"optional Show · Episode (duration)","url":"verbatim https://...","item_key":"...","tone":"...","unverified":false}}}}],
+  "jargon": [{{"term":"...","definition":"one-line plain-English definition framed by how this window used it"}}],
   "tickers": ["$NVDA"],
   "subject_themes": ["1-3 short labels"],
   "failed_sources": ["keys whose input error != null"],
@@ -122,7 +138,9 @@ Jargon audience: {ed.jargon_audience}
 }}
 
 {_COMMON_RULES}
-- If there are zero new items across all sources, return empty lists and `subject_themes: ["quiet window"]`.
+- Write in crisp, high-density investor prose (no fluff, no generic recaps). Preserve concrete numbers, percentages, dollar figures, dates, named speakers/firms, and explicit hedges/time horizons.
+- On debated themes in `developments`, populate `bull_case` and `bear_case` to frame the 2-way debate cleanly instead of flattening disagreement.
+{podcast_rules}- If there are zero new items across all sources, return empty lists, empty `executive_summary`, and `subject_themes: ["quiet window"]`.
 """
 
 

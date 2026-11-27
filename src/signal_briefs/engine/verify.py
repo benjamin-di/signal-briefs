@@ -11,6 +11,7 @@ from ..models import (
     AnyBrief,
     AuthorEntry,
     BriefCitation,
+    EpisodeGuide,
     EvidenceBullet,
     GaugeBrief,
     PeopleBrief,
@@ -40,6 +41,10 @@ def _filter_themes(items: list[Theme], allowed_urls: set[str]) -> list[Theme]:
         if valid_contribs:
             out.append(th.model_copy(update={"contributors": valid_contribs}))
     return out
+
+
+def _filter_episode_guides(items: list[EpisodeGuide], allowed_urls: set[str]) -> list[EpisodeGuide]:
+    return [g for g in items if _valid_citation(g.citation, allowed_urls)]
 
 
 def verify_citations(brief: AnyBrief, allowed_urls: set[str]) -> AnyBrief:
@@ -78,6 +83,7 @@ def verify_citations(brief: AnyBrief, allowed_urls: set[str]) -> AnyBrief:
             update={
                 "top_signal": _filter_top_signals(brief.top_signal, allowed_urls),
                 "developments": _filter_themes(brief.developments, allowed_urls),
+                "episode_guides": _filter_episode_guides(brief.episode_guides, allowed_urls),
                 "notable_takes": _filter_bullets(brief.notable_takes, allowed_urls),
             }
         )

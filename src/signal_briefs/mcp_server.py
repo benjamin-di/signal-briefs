@@ -515,7 +515,9 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
             else:
                 primary = existing.primary_source.model_copy(
                     update={
-                        "handles": handles if handles is not None else existing.primary_source.handles,
+                        "handles": handles
+                        if handles is not None
+                        else existing.primary_source.handles,
                         "queries": [TopicQuerySpec.model_validate(q) for q in queries]
                         if queries is not None
                         else existing.primary_source.queries,
@@ -644,10 +646,15 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         ] = None,
         global_pause_until: Annotated[
             str | None,
-            Field(description="Optional YYYY-MM-DD vacation pause date for all briefs, or '' to unpause"),
+            Field(
+                description="Optional YYYY-MM-DD vacation pause date for all briefs, or '' to unpause"
+            ),
         ] = None,
         include_deliveries: Annotated[
-            bool, Field(description="Include your recent email delivery history (sent/suppressed/failed)")
+            bool,
+            Field(
+                description="Include your recent email delivery history (sent/suppressed/failed)"
+            ),
         ] = False,
         deliveries_limit: Annotated[
             int, Field(ge=1, le=50, description="Max delivery records when include_deliveries=True")
@@ -658,7 +665,11 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         if person is None:
             person = store.upsert_person(sub)
         if timezone_name is not None or global_pause_until is not None:
-            new_tz = timezone_name.strip() if timezone_name is not None else str(person["timezone"] or "UTC")
+            new_tz = (
+                timezone_name.strip()
+                if timezone_name is not None
+                else str(person["timezone"] or "UTC")
+            )
             try:
                 ZoneInfo(new_tz)
             except (ValueError, ZoneInfoNotFoundError) as exc:

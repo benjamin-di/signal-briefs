@@ -1,0 +1,105 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.8"
+          enable-cache: false
+      - run: make ci-check
+
+  images:
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        target: [serve, worker]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: metadata
+        shell: bash
+        run: |
+          name=signal-briefs
+          if [ '${{ matrix.target }}' = worker ]; then name=signal-briefs-worker; fi
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/${{ steps.metadata.outputs.name }}:${{ steps.metadata.outputs.version }}
+            ghcr.io/${{ github.repository_owner }}/${{ steps.metadata.outputs.name }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.metadata.outputs.version }}
+      - name: Smoke test published digest
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/${{ steps.metadata.outputs.name }}@${{ steps.build.outputs.digest }}
+        run: |
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --tmpfs /data:uid=1000,gid=1000,mode=0700 \
+            --tmpfs /tmp \
+            --entrypoint sh "$IMAGE" \
+            -c 'signal-briefs init && signal-briefs health --json'
+      - name: Record digest
+        run: |
+          mkdir -p digests
+          printf '%s\n' '${{ steps.build.outputs.digest }}' > "digests/${{ steps.metadata.outputs.name }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.target }}
+          path: digests/*
+
+  publish-release:
+    needs: images
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+      - name: Create GitHub release with immutable image digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          serve_digest="$(cat digests/signal-briefs)"
+          worker_digest="$(cat digests/signal-briefs-worker)"
+          version="${GITHUB_REF_NAME#v}"
+          notes="$(printf 'Multi-arch container images (linux/amd64, linux/arm64):\n\n- `ghcr.io/%s/signal-briefs:%s@%s`\n- `ghcr.io/%s/signal-briefs-worker:%s@%s`\n' \
+            "${GITHUB_REPOSITORY_OWNER}" "$version" "$serve_digest" \
+            "${GITHUB_REPOSITORY_OWNER}" "$version" "$worker_digest")"
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "$notes"

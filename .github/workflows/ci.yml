@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  source:
+    name: Source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.8"
+          enable-cache: false
+      - name: Source gate
+        run: make ci-check
+      - name: Retain source report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: source-junit
+          path: reports/junit/check.xml
+          if-no-files-found: error
+          overwrite: true
+
+  docker-smoke:
+    name: Docker smoke (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [serve, worker]
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Build image
+        run: docker build --target ${{ matrix.target }} -t signal-briefs-${{ matrix.target }}:ci .
+      - name: Smoke test image
+        run: |
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --tmpfs /data:uid=1000,gid=1000,mode=0700 \
+            --tmpfs /tmp \
+            --entrypoint sh signal-briefs-${{ matrix.target }}:ci \
+            -c 'signal-briefs init && signal-briefs health --json'

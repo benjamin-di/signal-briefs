@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.16.0] - 2026-11-28
+
+### Added
+
+- Producer-pushed synthetic sample previews for external curated briefs: additive `brief_samples` SQLite table, scoped `PUT /internal/external/{slug}/sample` publisher endpoint, OIDC + `required_group`-gated `/connections/briefs/{brief_id}/sample` (+ `/content` with `_BRIEF_CONTENT_CSP` and sandboxed iframe), and instant `Preview` card fallback when a user has no real runs yet (automatically switching to the latest real run once delivered).
+
+### Upgrade
+
+- Action required: None; `brief_samples` is created idempotently on startup.
+- Rollback: Compatible with `0.15.0` (`make rollback-check` verified; additive table only, `runs` and MCP search untouched).
+
 ## [0.15.0] - 2026-11-28
 
 ### Added

@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.15.0] - 2026-11-28
+
+### Added
+
+- Declarative card-control metadata on `ScheduleConfig` (`schedule_label`, `cadence_labels`, `show_weekdays_only`, `show_skip_quiet`), stored in `schedule_json` with zero SQLite migration, allowing curated and external briefs to render truthful schedule labels, custom Cadence radio options, and hide inapplicable checkboxes.
+- External briefs now display their latest run subject line on the Briefs card (`Last: {subject}`).
+- Optional `?include_disabled=1` query parameter on `GET /internal/external/{slug}/subscribers` (and `"enabled": bool` on subscriber rows) so opt-out-aware external publishers can distinguish explicitly disabled subscriptions from unconfigured users while preserving default `enabled = 1` filtering.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `0.14.0` (`make rollback-check` verified; no SQLite schema changes).
+
 ## [0.14.0] - 2026-11-28
 
 ### Added

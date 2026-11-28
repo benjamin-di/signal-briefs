@@ -541,3 +541,86 @@ def test_legacy_db_migrates_recipient_sub_cleanly(tmp_path: Path) -> None:
     with store.connect() as c:
         cols = {row[1] for row in c.execute("PRAGMA table_info(runs)").fetchall()}
     assert "recipient_sub" in cols
+
+
+def test_legacy_db_migrates_person_id_and_preserves_rows(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy_people.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE people (
+            subject TEXT PRIMARY KEY,
+            email TEXT NOT NULL DEFAULT '',
+            display_name TEXT NOT NULL DEFAULT '',
+            timezone TEXT NOT NULL DEFAULT 'UTC',
+            global_pause_until TEXT NOT NULL DEFAULT '',
+            revision INTEGER NOT NULL DEFAULT 1,
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO people (subject, email, display_name, created_at, updated_at)
+        VALUES ('sub-alice', 'alice@example.test', 'Alice', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = Store(db_path)
+    with store.connect() as c:
+        cols = {row[1] for row in c.execute("PRAGMA table_info(people)").fetchall()}
+    assert "person_id" in cols
+    person = store.get_person("sub-alice")
+    assert person is not None
+    assert person["email"] == "alice@example.test"
+    assert person["person_id"] == ""
+
+
+def test_oidc_person_id_persists_without_clobber_and_exposes_to_subscribers(
+    tmp_path: Path,
+) -> None:
+    settings = _make_settings(tmp_path)
+    store = Store(settings.db_path)
+    pn, _alerts = _seed_external_briefs(store)
+
+    current_ident: dict[str, object] = {
+        "sub": "sub-alice-uuid",
+        "label": "Alice",
+        "claims": {"email": "alice@example.test", "person_id": "alice"},
+    }
+    app = create_app(settings, store, identity_override=lambda _req: current_ident)
+    client = TestClient(app, base_url="https://briefs.example.test")
+
+    # First sign-in captures person_id from OIDC claims
+    assert client.get("/").status_code == 200
+    person = store.get_person("sub-alice-uuid")
+    assert person is not None
+    assert person["person_id"] == "alice"
+
+    # Subsequent sign-in omitting person_id must not clobber stored person_id
+    current_ident = {
+        "sub": "sub-alice-uuid",
+        "label": "Alice Updated",
+        "claims": {"email": "alice@example.test"},
+    }
+    assert client.get("/").status_code == 200
+    person_after = store.get_person("sub-alice-uuid")
+    assert person_after is not None
+    assert person_after["person_id"] == "alice"
+    assert person_after["display_name"] == "Alice Updated"
+
+    # Subscribe and verify /internal/external/{slug}/subscribers includes person_id
+    store.upsert_subscription(pn.id, "sub-alice-uuid", enabled=True)
+    resp = client.get(
+        "/internal/external/portfolio-news/subscribers",
+        headers={"Authorization": f"Bearer {_TOKEN_PN}"},
+    )
+    assert resp.status_code == 200
+    subs = resp.json()["subscribers"]
+    assert len(subs) == 1
+    assert subs[0]["person_sub"] == "sub-alice-uuid"
+    assert subs[0]["person_id"] == "alice"

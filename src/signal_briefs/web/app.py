@@ -151,7 +151,7 @@ def create_app(
                 state_dir=settings.session_dir,
                 cookie_name=settings.oidc.cookie_name,
                 required_group=settings.oidc.required_group,
-                claim_names=("email",),
+                claim_names=("email", "person_id"),
             ),
             home="/",
         )
@@ -177,6 +177,17 @@ def create_app(
             account=account_label,
         )
 
+    def _extract_person_id(ident: dict[str, Any]) -> str:
+        raw = ident.get("person_id")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+        claims = ident.get("claims")
+        if isinstance(claims, dict):
+            claim_val = claims.get("person_id")
+            if isinstance(claim_val, str) and claim_val.strip():
+                return claim_val.strip()
+        return ""
+
     def _current_identity(request: Request) -> dict[str, Any] | None:
         if identity_override is not None:
             ident = identity_override(request)
@@ -185,10 +196,12 @@ def create_app(
         else:
             ident = None
         if ident is not None:
+            claims = ident.get("claims") or {}
             store.upsert_person(
                 str(ident["sub"]),
-                email=str(ident.get("email") or (ident.get("claims") or {}).get("email") or ""),
+                email=str(ident.get("email") or claims.get("email") or ""),
                 display_name=str(ident.get("label") or ident.get("name") or ""),
+                person_id=_extract_person_id(ident),
                 active=True,
             )
         return ident
@@ -249,6 +262,7 @@ def create_app(
                 sub,
                 email=str(ident.get("email") or (ident.get("claims") or {}).get("email") or ""),
                 display_name=str(ident.get("label") or ident.get("name") or ""),
+                person_id=_extract_person_id(ident),
             )
         return ident, person
 

@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS people (
     subject TEXT PRIMARY KEY,
     email TEXT NOT NULL DEFAULT '',
     display_name TEXT NOT NULL DEFAULT '',
+    person_id TEXT NOT NULL DEFAULT '',
     timezone TEXT NOT NULL DEFAULT 'UTC',
     global_pause_until TEXT NOT NULL DEFAULT '',
     revision INTEGER NOT NULL DEFAULT 1,
@@ -229,6 +230,17 @@ class Store:
                     except sqlite3.OperationalError as exc:
                         if "duplicate column name" not in str(exc).lower():
                             raise
+                people_cols = {
+                    row[1] for row in conn.execute("PRAGMA table_info(people)").fetchall()
+                }
+                if "person_id" not in people_cols:
+                    try:
+                        conn.execute(
+                            "ALTER TABLE people ADD COLUMN person_id TEXT NOT NULL DEFAULT ''"
+                        )
+                    except sqlite3.OperationalError as exc:
+                        if "duplicate column name" not in str(exc).lower():
+                            raise
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_runs_recipient_created "
                     "ON runs (recipient_sub, created_at DESC)"
@@ -253,18 +265,22 @@ class Store:
         *,
         email: str = "",
         display_name: str = "",
+        person_id: str = "",
         active: bool = True,
     ) -> dict[str, Any]:
         now = _now_iso()
+        clean_pid = person_id.strip()
         with self.connect(immediate=True) as conn:
             row = conn.execute("SELECT * FROM people WHERE subject = ?", (subject,)).fetchone()
             if row is None:
                 conn.execute(
                     """
-                    INSERT INTO people (subject, email, display_name, active, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO people (
+                        subject, email, display_name, person_id, active, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (subject, email, display_name, int(active), now, now),
+                    (subject, email, display_name, clean_pid, int(active), now, now),
                 )
             else:
                 conn.execute(
@@ -272,11 +288,22 @@ class Store:
                     UPDATE people
                     SET email = CASE WHEN ? != '' THEN ? ELSE email END,
                         display_name = CASE WHEN ? != '' THEN ? ELSE display_name END,
+                        person_id = CASE WHEN ? != '' THEN ? ELSE person_id END,
                         active = ?,
                         updated_at = ?
                     WHERE subject = ?
                     """,
-                    (email, email, display_name, display_name, int(active), now, subject),
+                    (
+                        email,
+                        email,
+                        display_name,
+                        display_name,
+                        clean_pid,
+                        clean_pid,
+                        int(active),
+                        now,
+                        subject,
+                    ),
                 )
             updated = conn.execute("SELECT * FROM people WHERE subject = ?", (subject,)).fetchone()
             assert updated is not None
@@ -1124,7 +1151,7 @@ class Store:
         with self.connect() as conn:
             rows = conn.execute(
                 """
-                SELECT s.person_sub, p.email, p.timezone, p.global_pause_until,
+                SELECT s.person_sub, p.person_id, p.email, p.timezone, p.global_pause_until,
                        s.slot_mode, s.weekdays_only, s.pause_until, s.skip_quiet
                 FROM subscriptions s
                 JOIN people p ON p.subject = s.person_sub
@@ -1136,6 +1163,7 @@ class Store:
             return [
                 {
                     "person_sub": str(r["person_sub"]),
+                    "person_id": str(r["person_id"] or ""),
                     "email": str(r["email"] or ""),
                     "timezone": str(r["timezone"] or "UTC"),
                     "slot_mode": str(r["slot_mode"] or "all"),

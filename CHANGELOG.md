@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.12.0] - 2026-11-28
+
+### Added
+
+- Capture the OIDC `person_id` claim on sign-in, persist it via an idempotent `people.person_id` SQLite migration without clobbering existing values, and expose `person_id` on `GET /internal/external/{slug}/subscribers` for external per-person publishers.
+
+### Upgrade
+
+- Action required: None; `people.person_id` is added idempotently on startup and populates automatically on each user's next OIDC sign-in.
+- Rollback: Compatible with `0.11.1`; `people.person_id` is an additive column.
+
 ## [0.11.1] - 2026-11-28
 
 ### Changed

@@ -60,7 +60,7 @@ _BRIEF_CONTENT_CSP = (
 )
 
 _SAFE_RETURN_PATH_RE = re.compile(
-    r"^(/connections/runs/[A-Za-z0-9_-]{1,64}|/connections/briefs/[A-Za-z0-9_-]{1,64}/sample|/\?view=(briefs|new|history|settings))$"
+    r"^(/connections/runs/[A-Za-z0-9_-]{1,64}|/connections/briefs/[A-Za-z0-9_-]{1,64}/sample|/\?view=(briefs|new|history))$"
 )
 
 
@@ -328,21 +328,57 @@ def create_app(
             if paused_count
             else badge("No active briefs", "neutral")
         )
+        used_calls = store.daily_source_calls_used(sub)
+        budget = settings.quotas.daily_source_call_budget
+        global_pause = str(person.get("global_pause_until") or "").strip()
+        hero_badges = (
+            badge(f"Vacation pause until {global_pause}", "warn") if global_pause else ""
+        ) + hero_badge
         if raw_email:
-            hero_copy = f"<p>Delivering scheduled briefs to <b>{html.escape(raw_email)}</b> ({html.escape(tz)}).</p>"
+            hero_copy = (
+                f"<p>Delivering scheduled briefs to <b>{html.escape(raw_email)}</b> "
+                f"({html.escape(tz)} · from Pocket ID).</p>"
+            )
         else:
             hero_copy = (
                 '<div class="callout warn"><p><b>Email not loaded from Pocket ID yet.</b> '
                 '<a href="/connections/login">Sign in again</a> to refresh your email from Pocket ID.</p></div>'
             )
+        rev = int(person["revision"])
+        clear_pause_form = (
+            '<form class="inline-form" method="post" action="/connections/settings" data-async="reload">'
+            f'<input type="hidden" name="revision" value="{rev}">'
+            '<input type="hidden" name="global_pause_until" value="">'
+            '<button type="submit" class="button secondary btn-sm">Clear pause</button>'
+            "</form>"
+            if global_pause
+            else ""
+        )
+        pause_details = (
+            '<details class="hero-pause">'
+            "<summary>Vacation pause (all briefs)</summary>"
+            '<div class="pause-controls">'
+            '<form method="post" action="/connections/settings" data-async="reload">'
+            f'<input type="hidden" name="revision" value="{rev}">'
+            '<div class="pause-row">'
+            '<div class="field"><label for="global-pause">Pause all briefs until</label>'
+            f'<input id="global-pause" type="date" name="global_pause_until" value="{html.escape(global_pause, quote=True)}"></div>'
+            '<button type="submit" class="button btn-sm">Save pause</button>'
+            "</div>"
+            '<div class="form-error" role="alert"></div>'
+            "</form>"
+            f"{clear_pause_form}"
+            "</div></details>"
+        )
         hero = (
             '<article class="panel hero">'
-            f'<div class="card-head"><h2>Delivery overview</h2>{hero_badge}</div>'
+            f'<div class="card-head"><h2>Delivery overview</h2><div class="hero-badges">{hero_badges}</div></div>'
             f"{hero_copy}"
+            f'<p class="muted small">Daily source calls: {used_calls} / {budget}</p>'
             '<div class="actions">'
             '<a class="button" href="/?view=new">+ New brief</a>'
-            '<a class="button secondary" href="/?view=settings">Delivery settings</a>'
-            "</div></article>"
+            "</div>"
+            f"{pause_details}</article>"
         )
 
         curated_cards: list[str] = []
@@ -771,40 +807,6 @@ def create_app(
 
         return "".join(gauge_strips) + hist_html + previews_html
 
-    def _render_settings_view(person: dict[str, Any]) -> str:
-        sub = str(person["subject"])
-        used_calls = store.daily_source_calls_used(sub)
-        budget = settings.quotas.daily_source_call_budget
-        current_email = str(person["email"] or "").strip()
-        email_dd = (
-            html.escape(current_email)
-            if current_email
-            else 'Not loaded yet — <a href="/connections/login">refresh from Pocket ID</a>'
-        )
-        saved_tz = str(person["timezone"] or "UTC")
-        return (
-            '<article class="panel">'
-            '<div class="card-head"><h2>Account &amp; Delivery Settings</h2></div>'
-            '<dl class="facts">'
-            "<dt>Delivery email (from Pocket ID)</dt>"
-            f"<dd>{email_dd}</dd>"
-            "<dt>Daily source calls</dt>"
-            f"<dd>{used_calls} / {budget}</dd>"
-            "</dl>"
-            '<form method="post" action="/connections/settings" data-async="reload">'
-            f'<input type="hidden" name="revision" value="{int(person["revision"])}">'
-            '<div class="stack">'
-            '<div class="field"><label for="pref-tz">Default timezone</label>'
-            + render_timezone_select(saved_tz)
-            + f'<p class="tz-hint" id="tz-mismatch-hint" data-saved-tz="{html.escape(saved_tz, quote=True)}" hidden></p>'
-            + "</div>"
-            '<div class="field"><label for="global-pause">Vacation pause until (all briefs)</label>'
-            f'<input id="global-pause" type="date" name="global_pause_until" value="{html.escape(str(person["global_pause_until"] or ""), quote=True)}"></div>'
-            '<div class="form-error" role="alert"></div>'
-            '<div class="actions"><button type="submit" class="button">Save settings</button></div>'
-            "</div></form></article>"
-        )
-
     # ---------- HTTP handlers ---------------------------------------------
 
     async def legacy_connections_redirect(request: Request) -> Response:
@@ -903,14 +905,8 @@ def create_app(
             )
         if view == "settings":
             return _finish_home(
-                _hub_html(
-                    hub_page(
-                        "Settings",
-                        _render_settings_view(person),
-                        active_view="settings",
-                        account_label=account_label,
-                        suite=current_suite,
-                    )
+                RedirectResponse(
+                    "/?view=briefs", status_code=303, headers={"Cache-Control": "no-store"}
                 )
             )
         return _finish_home(
@@ -1411,36 +1407,23 @@ def create_app(
             return res
         _ident, person = res
         form = await request.form()
-        tz = str(form.get("timezone") or "UTC").strip()
         pause = str(form.get("global_pause_until") or "").strip()
         rev_raw = str(form.get("revision") or "").strip()
-        email_val: str | None = None
-        if "email" in form:
-            candidate = str(form.get("email") or "").strip()
-            if candidate and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", candidate):
-                if _wants_json(request):
-                    return JSONResponse({"error": "Invalid email address"}, status_code=400)
-                return RedirectResponse("/?view=settings", status_code=303)
-            email_val = candidate
         try:
-            ZoneInfo(tz)
             expected_rev = int(rev_raw) if rev_raw else None
             updated = store.update_person_settings(
                 str(person["subject"]),
-                timezone_name=tz,
                 global_pause_until=pause,
-                email=email_val,
                 expected_revision=expected_rev,
             )
-        except (ValueError, ZoneInfoNotFoundError, StoreError) as exc:
+        except (ValueError, StoreError) as exc:
             if _wants_json(request):
                 return JSONResponse({"error": str(exc)}, status_code=400)
-            return RedirectResponse("/?view=settings", status_code=303)
+            return RedirectResponse("/?view=briefs", status_code=303)
         if _wants_json(request):
-            return JSONResponse(
-                {"ok": True, "revision": updated["revision"], "message": "Settings saved"}
-            )
-        return RedirectResponse("/?view=settings", status_code=303)
+            msg = "Vacation pause saved" if pause else "Vacation pause cleared"
+            return JSONResponse({"ok": True, "revision": updated["revision"], "message": msg})
+        return RedirectResponse("/?view=briefs", status_code=303)
 
     async def serve_asset(request: Request) -> Response:
         name = request.path_params["name"]

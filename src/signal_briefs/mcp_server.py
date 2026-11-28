@@ -879,13 +879,10 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
 
     @server.tool(
         name="briefs_settings",
-        description="Read or update your account delivery settings (default timezone, global vacation pause, daily source-call quota, and optional recent email deliveries).",
+        description="Read your account delivery status (Pocket ID email and timezone, global vacation pause, daily source-call quota, and optional recent email deliveries) or update your global vacation pause.",
         annotations={"idempotentHint": True, "openWorldHint": False},
     )
     def briefs_settings(
-        timezone_name: Annotated[
-            str | None, Field(description="Optional IANA timezone, e.g. Asia/Hong_Kong")
-        ] = None,
         global_pause_until: Annotated[
             str | None,
             Field(
@@ -906,28 +903,11 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         person = store.get_person(sub)
         if person is None:
             person = store.upsert_person(sub)
-        if timezone_name is not None or global_pause_until is not None:
-            new_tz = (
-                timezone_name.strip()
-                if timezone_name is not None
-                else str(person["timezone"] or "UTC")
-            )
-            try:
-                ZoneInfo(new_tz)
-            except (ValueError, ZoneInfoNotFoundError) as exc:
-                raise ToolError(f"Invalid timezone: {new_tz}") from exc
-            new_pause = (
-                global_pause_until.strip()
-                if global_pause_until is not None
-                else str(person["global_pause_until"] or "")
-            )
-            if new_pause and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", new_pause):
-                raise ToolError("global_pause_until must be YYYY-MM-DD or empty string.")
+        if global_pause_until is not None:
             try:
                 person = store.update_person_settings(
                     sub,
-                    timezone_name=new_tz,
-                    global_pause_until=new_pause,
+                    global_pause_until=global_pause_until.strip(),
                 )
             except (PermissionDeniedError, StoreError) as exc:
                 raise ToolError(str(exc)) from exc

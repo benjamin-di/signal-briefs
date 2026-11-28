@@ -170,25 +170,51 @@ def test_full_user_flow_and_tenant_isolation(tmp_path: Path) -> None:
         == 200
     )
 
-    # 6. Settings save increments revision; stale revision is rejected.
+    # 6. Vacation pause save increments revision; stale revision & invalid dates are rejected;
+    #    posted timezone/email are ignored because Pocket ID owns both.
     s1 = client.post(
         "/connections/settings",
         headers=alice_headers,
-        data={"timezone": "Asia/Hong_Kong", "global_pause_until": "", "revision": "1"},
+        data={
+            "timezone": "Asia/Hong_Kong",
+            "email": "spoofed@example.com",
+            "global_pause_until": "2026-12-31",
+            "revision": "1",
+        },
     )
     assert s1.status_code == 200
     assert s1.json()["revision"] == 2
+    assert store.get_person("alice")["global_pause_until"] == "2026-12-31"
+    assert store.get_person("alice")["timezone"] == "UTC"
+    assert store.get_person("alice")["email"] == "alice@example.com"
+
     s_stale = client.post(
         "/connections/settings",
         headers=alice_headers,
-        data={"timezone": "UTC", "global_pause_until": "", "revision": "1"},
+        data={"global_pause_until": "", "revision": "1"},
     )
     assert s_stale.status_code == 400
+
+    s_bad_date = client.post(
+        "/connections/settings",
+        headers=alice_headers,
+        data={"global_pause_until": "2026-02-30", "revision": "2"},
+    )
+    assert s_bad_date.status_code == 400
+
+    # Clear pause with current revision.
+    s_clear = client.post(
+        "/connections/settings",
+        headers=alice_headers,
+        data={"global_pause_until": "", "revision": "2"},
+    )
+    assert s_clear.status_code == 200
+    assert s_clear.json()["revision"] == 3
+    assert store.get_person("alice")["global_pause_until"] == ""
 
     # 7. Assets serve cleanly.
     assert client.get("/connections/assets/app.css").status_code == 200
     assert client.get("/connections/assets/app.js").status_code == 200
-    assert store.get_person("alice")["timezone"] == "Asia/Hong_Kong"
 
 
 _SAMPLE_SUITE = json.dumps(
@@ -340,14 +366,19 @@ def test_suite_switcher_and_endpoint_visibility(
     assert "script-src 'self'" in home.headers["content-security-policy"]
     assert "style-src 'self'" in home.headers["content-security-policy"]
 
-    settings_page = client.get(
+    # Hero card hosts vacation pause + quota directly; Settings tab is removed and redirects to Briefs.
+    assert 'action="/connections/settings"' in home.text
+    assert '<input type="hidden" name="revision"' in home.text
+    assert "Daily source calls:" in home.text
+    assert "/?view=settings" not in home.text
+
+    settings_redir = client.get(
         "/?view=settings",
         headers={"X-Test-Sub": "alex", "X-Test-Groups": "members"},
+        follow_redirects=False,
     )
-    assert settings_page.status_code == 200
-    assert 'action="/connections/settings"' in settings_page.text
-    assert '<input type="hidden" name="revision"' in settings_page.text
-    assert '<details class="suite-switch">' in settings_page.text
+    assert settings_redir.status_code == 303
+    assert settings_redir.headers["location"] == "/?view=briefs"
 
 
 def test_account_controlled_text_is_escaped(
@@ -472,7 +503,7 @@ def test_settings_oidc_email_claim_and_history_shows_previews(tmp_path: Path) ->
     client, store, curated = _make_client(tmp_path)
     # Email from OIDC identity claims is persisted automatically without manual entry.
     resp = client.get(
-        "/?view=settings",
+        "/?view=briefs",
         headers={"X-Test-Sub": "pocketuser", "X-Test-Email": "pocket@example.com"},
     )
     assert resp.status_code == 200
@@ -802,7 +833,7 @@ def test_instant_preview_card_cta_and_viewer_regenerate_controls(tmp_path: Path)
     assert f'data-preview-brief="{external.id}"' not in ext_viewer.text
 
 
-def test_oidc_zoneinfo_seeds_timezone_and_settings_renders_hint(tmp_path: Path) -> None:
+def test_oidc_zoneinfo_is_authoritative_and_hero_renders_pause(tmp_path: Path) -> None:
     store = Store(tmp_path / "briefs.db")
     settings = Settings(
         data_dir=tmp_path,
@@ -827,39 +858,53 @@ def test_oidc_zoneinfo_seeds_timezone_and_settings_renders_hint(tmp_path: Path) 
     app = create_app(settings, store, identity_override=_ident)
     client = TestClient(app)
 
-    # 1. New user with valid zoneinfo claim starts in Asia/Hong_Kong
+    # 1. New user with valid zoneinfo claim starts in Asia/Hong_Kong; no browser tz hint.
     r1 = client.get(
-        "/?view=settings",
+        "/?view=briefs",
         headers={"X-Test-Sub": "sub-hk", "X-Test-Zoneinfo": "Asia/Hong_Kong"},
     )
     assert r1.status_code == 200
     assert store.get_person("sub-hk")["timezone"] == "Asia/Hong_Kong"
-    assert 'id="tz-mismatch-hint" data-saved-tz="Asia/Hong_Kong" hidden' in r1.text
+    assert "Asia/Hong_Kong · from Pocket ID" in r1.text
+    assert "tz-mismatch-hint" not in r1.text
 
-    # 2. Existing user on UTC gets seeded when zoneinfo arrives
+    # 2. Existing user on UTC gets updated when zoneinfo arrives.
     store.upsert_person("sub-utc", email="utc@example.com", display_name="UTC User")
     assert store.get_person("sub-utc")["timezone"] == "UTC"
     r2 = client.get(
-        "/?view=settings",
+        "/?view=briefs",
         headers={"X-Test-Sub": "sub-utc", "X-Test-Zoneinfo": "Asia/Tokyo"},
     )
     assert r2.status_code == 200
     assert store.get_person("sub-utc")["timezone"] == "Asia/Tokyo"
 
-    # 3. Explicit non-UTC timezone is NOT clobbered by OIDC zoneinfo
-    store.update_person_settings("sub-hk", timezone_name="Europe/Lisbon", global_pause_until="")
+    # 3. Existing non-UTC timezone IS updated when Pocket ID zoneinfo changes.
     r3 = client.get(
-        "/?view=settings",
-        headers={"X-Test-Sub": "sub-hk", "X-Test-Zoneinfo": "Asia/Hong_Kong"},
+        "/?view=briefs",
+        headers={"X-Test-Sub": "sub-hk", "X-Test-Zoneinfo": "Europe/Lisbon"},
     )
     assert r3.status_code == 200
     assert store.get_person("sub-hk")["timezone"] == "Europe/Lisbon"
-    assert 'id="tz-mismatch-hint" data-saved-tz="Europe/Lisbon" hidden' in r3.text
+    assert "Europe/Lisbon · from Pocket ID" in r3.text
 
-    # 4. Invalid zoneinfo is ignored cleanly and user stays on UTC
+    # 4. Missing or invalid zoneinfo preserves existing stored timezone (or UTC for new user).
     r4 = client.get(
-        "/?view=settings",
-        headers={"X-Test-Sub": "sub-bad", "X-Test-Zoneinfo": "Not/A_Zone"},
+        "/?view=briefs",
+        headers={"X-Test-Sub": "sub-hk", "X-Test-Zoneinfo": "Not/A_Zone"},
     )
     assert r4.status_code == 200
+    assert store.get_person("sub-hk")["timezone"] == "Europe/Lisbon"
+
+    r5 = client.get(
+        "/?view=briefs",
+        headers={"X-Test-Sub": "sub-bad", "X-Test-Zoneinfo": "Not/A_Zone"},
+    )
+    assert r5.status_code == 200
     assert store.get_person("sub-bad")["timezone"] == "UTC"
+
+    # 5. Active vacation pause renders warn badge and Clear pause form in hero.
+    store.update_person_settings("sub-hk", global_pause_until="2026-12-20")
+    r6 = client.get("/?view=briefs", headers={"X-Test-Sub": "sub-hk"})
+    assert r6.status_code == 200
+    assert "Vacation pause until 2026-12-20" in r6.text
+    assert "Clear pause" in r6.text

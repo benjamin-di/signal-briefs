@@ -381,7 +381,7 @@ class Store:
                     SET email = CASE WHEN ? != '' THEN ? ELSE email END,
                         display_name = CASE WHEN ? != '' THEN ? ELSE display_name END,
                         person_id = CASE WHEN ? != '' THEN ? ELSE person_id END,
-                        timezone = CASE WHEN ? != '' AND (timezone IS NULL OR timezone = '' OR timezone = 'UTC') THEN ? ELSE timezone END,
+                        timezone = CASE WHEN ? != '' THEN ? ELSE timezone END,
                         active = ?,
                         updated_at = ?
                     WHERE subject = ?
@@ -428,7 +428,7 @@ class Store:
         self,
         subject: str,
         *,
-        timezone_name: str,
+        timezone_name: str | None = None,
         global_pause_until: str,
         email: str | None = None,
         expected_revision: int | None = None,
@@ -442,13 +442,14 @@ class Store:
             if expected_revision is not None and int(row["revision"]) != expected_revision:
                 raise StoreError("stale revision")
             new_email = row["email"] if email is None else email.strip()
+            new_tz = row["timezone"] if timezone_name is None else timezone_name
             conn.execute(
                 """
                 UPDATE people
                 SET email = ?, timezone = ?, global_pause_until = ?, revision = revision + 1, updated_at = ?
                 WHERE subject = ?
                 """,
-                (new_email, timezone_name, clean_pause, now, subject),
+                (new_email, new_tz, clean_pause, now, subject),
             )
             out = conn.execute("SELECT * FROM people WHERE subject = ?", (subject,)).fetchone()
             assert out is not None

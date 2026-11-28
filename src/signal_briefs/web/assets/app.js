@@ -291,32 +291,4 @@
     kindSelect.addEventListener("change", syncSourceFields);
     syncSourceFields();
   }
-
-  // Offer a one-click timezone switch in Settings when browser timezone differs from saved default.
-  try {
-    const tzHint = document.getElementById("tz-mismatch-hint");
-    const tzSelect = document.getElementById("pref-tz");
-    if (tzHint && tzSelect) {
-      const savedTz = tzHint.dataset.savedTz || "";
-      const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
-      const hasOption =
-        browserTz !== "" &&
-        Array.from(tzSelect.options).some((opt) => opt.value === browserTz);
-      if (hasOption && browserTz !== savedTz) {
-        const text = document.createTextNode(`Your browser is in ${browserTz} — `);
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "button quiet btn-sm";
-        btn.textContent = `Switch to ${browserTz}`;
-        btn.addEventListener("click", () => {
-          tzSelect.value = browserTz;
-          if (tzSelect.form) tzSelect.form.requestSubmit();
-        });
-        tzHint.replaceChildren(text, btn);
-        tzHint.hidden = false;
-      }
-    }
-  } catch (_) {
-    // Keep standard dropdown when Intl is unavailable.
-  }
 })();

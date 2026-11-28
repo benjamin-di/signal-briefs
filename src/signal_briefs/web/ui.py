@@ -235,7 +235,6 @@ def hub_page(
         ("briefs", "Briefs"),
         ("new", "New Brief"),
         ("history", "History"),
-        ("settings", "Settings"),
     ]
     nav_links = "".join(
         f'<a href="/?view={key}"'

@@ -139,6 +139,27 @@
           credentials: "same-origin",
           cache: "no-store",
         });
+        if (poll.status === 401) {
+          const msg = "Session expired — sign in to open your preview.";
+          setStatus(msg, "error");
+          showSlot(
+            msg,
+            `/connections/runs/${encodeURIComponent(runId)}`,
+            "Sign in & open preview →",
+            "warn",
+          );
+          return;
+        }
+        if (!poll.ok) {
+          let errMsg = `Preview check failed (HTTP ${poll.status})`;
+          try {
+            const errData = await poll.json();
+            if (errData?.error) errMsg = errData.error;
+          } catch (_) {}
+          setStatus(errMsg, "error");
+          showSlot(errMsg, null, null, "bad");
+          return;
+        }
         const state = await poll.json();
         if (state.state === "completed" || state.state === "quiet") {
           const summary = state.subject || `${state.n_new || 0} new items`;
@@ -194,6 +215,16 @@
           credentials: "same-origin",
           cache: "no-store",
         });
+        if (poll.status === 401) {
+          if (errBox) errBox.textContent = "Session expired — reload to sign in again.";
+          if (statusEl) statusEl.textContent = "";
+          return;
+        }
+        if (!poll.ok) {
+          if (errBox) errBox.textContent = `Draft check failed (HTTP ${poll.status})`;
+          if (statusEl) statusEl.textContent = "";
+          return;
+        }
         const job = await poll.json();
         if (job.state === "completed" && job.draft) {
           const d = job.draft;

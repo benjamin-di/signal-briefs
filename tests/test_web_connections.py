@@ -574,3 +574,140 @@ def test_run_view_serves_isolated_styled_content_endpoint(tmp_path: Path) -> Non
         client.get(f"/connections/runs/{curated_sched}/content", headers=bob_headers).status_code
         == 200
     )
+
+
+def _make_oidc_app(tmp_path: Path):
+    import secrets
+    import time
+
+    from signal_briefs.config import OIDCSettings, ServeSettings, Settings
+
+    store = Store(tmp_path / "briefs.db")
+    store.upsert_person("alice", email="alice@example.com", display_name="Alice")
+    curated = store.sync_curated_briefs(
+        [
+            BriefDefinition(
+                slug="curated-gauge",
+                title="Curated Gauge",
+                visibility=Visibility.CURATED,
+                archetype=Archetype.GAUGE,
+                sources=SourceSpec(
+                    kind="x_topics",
+                    queries=[TopicQuerySpec(key="prices", query="GPU prices")],
+                ),
+            )
+        ]
+    )[0]
+    settings = Settings(
+        data_dir=tmp_path,
+        serve=ServeSettings(
+            public_url="https://briefs.example.com",
+            allowed_hosts=["briefs.example.com", "testserver"],
+        ),
+        oidc=OIDCSettings(
+            issuer="https://id.example.com",
+            client_id="briefs-client",
+            client_secret="test-secret",
+            cookie_name="__Host-signal-briefs",
+        ),
+    )
+    app = create_app(settings, store)
+    auth = next(
+        cell.cell_contents
+        for cell in (app.__closure__ or ())
+        if hasattr(cell.cell_contents, "store") and hasattr(cell.cell_contents, "cookie")
+    )
+
+    def seed_session(sub: str = "alice") -> str:
+        sid = secrets.token_urlsafe(32)
+        auth.store.save_if_not_revoked(
+            sid,
+            {
+                "issuer": "https://id.example.com",
+                "sub": sub,
+                "groups": [],
+                "name": "Alice",
+                "label": "Alice",
+                "expires": time.time() + 600,
+                "claims": {"email": "alice@example.com"},
+            },
+        )
+        return sid
+
+    client = TestClient(app, base_url="https://briefs.example.com", follow_redirects=False)
+    return client, store, curated, seed_session
+
+
+def test_run_content_sets_sameorigin_under_browser_auth_middleware(tmp_path: Path) -> None:
+    """BrowserAuth.middleware must not inject X-Frame-Options: DENY onto the iframe /content route."""
+    client, store, curated, seed_session = _make_oidc_app(tmp_path)
+    run_id = store.enqueue_preview_run(curated.id, "alice")
+    store.finish_run(
+        run_id,
+        state="completed",
+        subject="Preview Subject",
+        rendered_html="<html><body><p>Preview body</p></body></html>",
+        n_new=1,
+    )
+    sid = seed_session("alice")
+    client.cookies.set("__Host-signal-briefs", sid)
+
+    content = client.get(f"/connections/runs/{run_id}/content")
+    assert content.status_code == 200
+    assert "Preview body" in content.text
+    assert content.headers.get("x-frame-options") == "SAMEORIGIN"
+    assert "frame-ancestors 'self'" in content.headers["content-security-policy"]
+
+
+def test_expired_session_on_run_page_preserves_return_path_across_oidc_login(
+    tmp_path: Path,
+) -> None:
+    """Clicking a run link after 15-min session expiry must return to that run after OIDC callback."""
+    client, store, curated, seed_session = _make_oidc_app(tmp_path)
+    run_id = store.enqueue_preview_run(curated.id, "alice")
+    store.finish_run(
+        run_id,
+        state="completed",
+        subject="Preview Subject",
+        rendered_html="<html><body><p>Preview body</p></body></html>",
+        n_new=1,
+    )
+
+    # Unauthenticated click on a run page redirects to OIDC login and remembers the run path.
+    expired = client.get(f"/connections/runs/{run_id}")
+    assert expired.status_code == 303
+    assert expired.headers["location"] == "/connections/login"
+    set_cookie = expired.headers.get("set-cookie", "")
+    assert "__Host-signal-briefs-next=" in set_cookie
+    assert "HttpOnly" in set_cookie
+    assert "Secure" in set_cookie
+
+    # Simulate OIDC callback completing and redirecting to `/`: home forwards once to the saved run.
+    sid = seed_session("alice")
+    client.cookies.set("__Host-signal-briefs", sid)
+    after_login = client.get("/")
+    assert after_login.status_code == 303
+    assert after_login.headers["location"] == f"/connections/runs/{run_id}"
+    assert "Max-Age=0" in after_login.headers.get("set-cookie", "")
+
+    # Subsequent visits to `/` render normally (cookie was cleared).
+    second_home = client.get("/")
+    assert second_home.status_code == 200
+
+    # Tampered return-to cookie values are rejected and cleared without redirecting.
+    for bad in (
+        "//evil.example/x",
+        "https://evil.example/",
+        "/connections/logout",
+        "/connections/runs/x/content",
+    ):
+        client.cookies.set("__Host-signal-briefs-next", bad)
+        resp = client.get("/")
+        assert resp.status_code == 200, f"expected tampered cookie {bad!r} to be ignored"
+        assert "Max-Age=0" in resp.headers.get("set-cookie", "")
+
+    # Explicit /?view=history navigation is not hijacked by a stale return cookie.
+    client.cookies.set("__Host-signal-briefs-next", f"/connections/runs/{run_id}")
+    explicit_view = client.get("/?view=history")
+    assert explicit_view.status_code == 200
+    assert "Max-Age=0" in explicit_view.headers.get("set-cookie", "")

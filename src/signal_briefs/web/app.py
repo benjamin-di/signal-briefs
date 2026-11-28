@@ -56,6 +56,17 @@ _BRIEF_CONTENT_CSP = (
     "form-action 'none'"
 )
 
+_SAFE_RETURN_PATH_RE = re.compile(
+    r"^(/connections/runs/[A-Za-z0-9_-]{1,64}|/\?view=(briefs|new|history|settings))$"
+)
+
+
+def _safe_return_path(raw: str | None) -> str | None:
+    if not raw or not _SAFE_RETURN_PATH_RE.fullmatch(raw):
+        return None
+    return raw
+
+
 IdentityProvider = Callable[[Request], dict[str, Any] | None]
 
 
@@ -182,13 +193,44 @@ def create_app(
             )
         return ident
 
+    next_cookie_secure = urlparse(settings.serve.public_url).scheme == "https"
+    raw_next_name = f"{settings.oidc.cookie_name}-next"
+    next_cookie_name = (
+        raw_next_name if next_cookie_secure else raw_next_name.removeprefix("__Host-")
+    )
+
+    def _clear_next_cookie(response: Response) -> Response:
+        response.delete_cookie(
+            next_cookie_name,
+            path="/",
+            httponly=True,
+            samesite="lax",
+            secure=next_cookie_secure,
+        )
+        return response
+
     def _require_auth(request: Request) -> tuple[dict[str, Any], dict[str, Any]] | Response:
         ident = _current_identity(request)
         if ident is None:
             if _wants_json(request):
                 return JSONResponse({"error": "authentication required"}, status_code=401)
             if auth is not None:
-                return RedirectResponse("/connections/login", status_code=303)
+                resp = RedirectResponse("/connections/login", status_code=303)
+                if request.method == "GET":
+                    candidate = request.url.path + (
+                        f"?{request.url.query}" if request.url.query else ""
+                    )
+                    if target := _safe_return_path(candidate):
+                        resp.set_cookie(
+                            next_cookie_name,
+                            target,
+                            max_age=300,
+                            path="/",
+                            httponly=True,
+                            samesite="lax",
+                            secure=next_cookie_secure,
+                        )
+                return resp
             return _hub_html(
                 hub_page(
                     "Sign in required",
@@ -689,19 +731,32 @@ def create_app(
         if isinstance(res, Response):
             return res
         ident, person = res
+        raw_next = request.cookies.get(next_cookie_name)
+        if raw_next is not None and not request.url.query:
+            if target := _safe_return_path(raw_next):
+                return _clear_next_cookie(
+                    RedirectResponse(target, status_code=303, headers={"Cache-Control": "no-store"})
+                )
         view = request.query_params.get("view", "briefs")
         account_label = str(person.get("display_name") or person.get("email") or ident["sub"])
         current_suite = _current_suite(request, ident, account_label)
 
+        def _finish_home(response: Response) -> Response:
+            if raw_next is not None:
+                return _clear_next_cookie(response)
+            return response
+
         if view == "new":
-            return _hub_html(
-                hub_page(
-                    "New Brief",
-                    _render_editor_view(person, None),
-                    intro="Use the AI Brief Builder or configure sources and schedule directly.",
-                    active_view="new",
-                    account_label=account_label,
-                    suite=current_suite,
+            return _finish_home(
+                _hub_html(
+                    hub_page(
+                        "New Brief",
+                        _render_editor_view(person, None),
+                        intro="Use the AI Brief Builder or configure sources and schedule directly.",
+                        active_view="new",
+                        account_label=account_label,
+                        suite=current_suite,
+                    )
                 )
             )
         if view == "edit":
@@ -709,66 +764,78 @@ def create_app(
             try:
                 brief = store.get_brief(bid, viewer_sub=str(person["subject"]))
             except PermissionDeniedError:
-                return _hub_html(
-                    hub_page(
-                        "Forbidden",
-                        '<article class="panel"><div class="callout bad">'
-                        "<p>Access denied.</p></div></article>",
-                        show_nav=False,
-                    ),
-                    status_code=403,
+                return _finish_home(
+                    _hub_html(
+                        hub_page(
+                            "Forbidden",
+                            '<article class="panel"><div class="callout bad">'
+                            "<p>Access denied.</p></div></article>",
+                            show_nav=False,
+                        ),
+                        status_code=403,
+                    )
                 )
             if brief is None or brief.visibility != Visibility.PERSONAL:
-                return _hub_html(
-                    hub_page(
-                        "Not found",
-                        '<article class="panel"><div class="callout warn">'
-                        "<p>Brief not found.</p></div>"
-                        '<div class="actions"><a class="button secondary" href="/?view=briefs">Back to briefs</a></div>'
-                        "</article>",
-                        show_nav=False,
-                    ),
-                    status_code=404,
+                return _finish_home(
+                    _hub_html(
+                        hub_page(
+                            "Not found",
+                            '<article class="panel"><div class="callout warn">'
+                            "<p>Brief not found.</p></div>"
+                            '<div class="actions"><a class="button secondary" href="/?view=briefs">Back to briefs</a></div>'
+                            "</article>",
+                            show_nav=False,
+                        ),
+                        status_code=404,
+                    )
                 )
-            return _hub_html(
-                hub_page(
-                    f"Edit {brief.title}",
-                    _render_editor_view(person, brief),
-                    active_view="briefs",
-                    account_label=account_label,
-                    suite=current_suite,
+            return _finish_home(
+                _hub_html(
+                    hub_page(
+                        f"Edit {brief.title}",
+                        _render_editor_view(person, brief),
+                        active_view="briefs",
+                        account_label=account_label,
+                        suite=current_suite,
+                    )
                 )
             )
         if view == "history":
-            return _hub_html(
-                hub_page(
-                    "History & Gauges",
-                    _render_history_view(person),
-                    intro="Recent deliveries and 30-day gauge trends.",
-                    active_view="history",
-                    account_label=account_label,
-                    suite=current_suite,
+            return _finish_home(
+                _hub_html(
+                    hub_page(
+                        "History & Gauges",
+                        _render_history_view(person),
+                        intro="Recent deliveries and 30-day gauge trends.",
+                        active_view="history",
+                        account_label=account_label,
+                        suite=current_suite,
+                    )
                 )
             )
         if view == "settings":
-            return _hub_html(
-                hub_page(
-                    "Settings",
-                    _render_settings_view(person),
-                    active_view="settings",
-                    account_label=account_label,
-                    suite=current_suite,
+            return _finish_home(
+                _hub_html(
+                    hub_page(
+                        "Settings",
+                        _render_settings_view(person),
+                        active_view="settings",
+                        account_label=account_label,
+                        suite=current_suite,
+                    )
                 )
             )
-        return _hub_html(
-            hub_page(
-                "Briefs",
-                _render_briefs_view(person),
-                intro="Subscribe to curated digests or manage your personal scheduled briefs.",
-                active_view="briefs",
-                account_label=account_label,
-                suite=current_suite,
-                show_endpoint=True,
+        return _finish_home(
+            _hub_html(
+                hub_page(
+                    "Briefs",
+                    _render_briefs_view(person),
+                    intro="Subscribe to curated digests or manage your personal scheduled briefs.",
+                    active_view="briefs",
+                    account_label=account_label,
+                    suite=current_suite,
+                    show_endpoint=True,
+                )
             )
         )
 
@@ -1078,6 +1145,7 @@ def create_app(
             headers={
                 "Cache-Control": "no-store",
                 "Referrer-Policy": "no-referrer",
+                "X-Frame-Options": "SAMEORIGIN",
                 "Content-Security-Policy": _BRIEF_CONTENT_CSP,
             },
         )

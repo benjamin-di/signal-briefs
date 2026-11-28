@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..models import (
     Archetype,
@@ -266,21 +267,28 @@ class Store:
         email: str = "",
         display_name: str = "",
         person_id: str = "",
+        default_timezone: str = "",
         active: bool = True,
     ) -> dict[str, Any]:
         now = _now_iso()
         clean_pid = person_id.strip()
+        clean_tz = default_timezone.strip()
+        if clean_tz:
+            try:
+                ZoneInfo(clean_tz)
+            except (ValueError, ZoneInfoNotFoundError):
+                clean_tz = ""
         with self.connect(immediate=True) as conn:
             row = conn.execute("SELECT * FROM people WHERE subject = ?", (subject,)).fetchone()
             if row is None:
                 conn.execute(
                     """
                     INSERT INTO people (
-                        subject, email, display_name, person_id, active, created_at, updated_at
+                        subject, email, display_name, person_id, timezone, active, created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (subject, email, display_name, clean_pid, int(active), now, now),
+                    (subject, email, display_name, clean_pid, clean_tz or "UTC", int(active), now, now),
                 )
             else:
                 conn.execute(
@@ -289,6 +297,7 @@ class Store:
                     SET email = CASE WHEN ? != '' THEN ? ELSE email END,
                         display_name = CASE WHEN ? != '' THEN ? ELSE display_name END,
                         person_id = CASE WHEN ? != '' THEN ? ELSE person_id END,
+                        timezone = CASE WHEN ? != '' AND (timezone IS NULL OR timezone = '' OR timezone = 'UTC') THEN ? ELSE timezone END,
                         active = ?,
                         updated_at = ?
                     WHERE subject = ?
@@ -300,6 +309,8 @@ class Store:
                         display_name,
                         clean_pid,
                         clean_pid,
+                        clean_tz,
+                        clean_tz,
                         int(active),
                         now,
                         subject,

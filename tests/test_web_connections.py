@@ -800,3 +800,68 @@ def test_instant_preview_card_cta_and_viewer_regenerate_controls(tmp_path: Path)
     assert ext_viewer.status_code == 200
     assert "Run fresh preview" not in ext_viewer.text
     assert f'data-preview-brief="{external.id}"' not in ext_viewer.text
+
+
+def test_oidc_zoneinfo_seeds_timezone_and_settings_renders_hint(tmp_path: Path) -> None:
+    store = Store(tmp_path / "briefs.db")
+    settings = Settings(
+        data_dir=tmp_path,
+        serve=ServeSettings(public_url="http://testserver", allowed_hosts=("testserver",)),
+    )
+
+    def _ident(request):
+        sub = request.headers.get("X-Test-Sub", "")
+        if not sub:
+            return None
+        claims = {}
+        tz = request.headers.get("X-Test-Zoneinfo", "")
+        if tz:
+            claims["zoneinfo"] = tz
+        return {
+            "sub": sub,
+            "email": f"{sub}@example.com",
+            "name": sub.title(),
+            "claims": claims,
+        }
+
+    app = create_app(settings, store, identity_override=_ident)
+    client = TestClient(app)
+
+    # 1. New user with valid zoneinfo claim starts in Asia/Hong_Kong
+    r1 = client.get(
+        "/?view=settings",
+        headers={"X-Test-Sub": "sub-hk", "X-Test-Zoneinfo": "Asia/Hong_Kong"},
+    )
+    assert r1.status_code == 200
+    assert store.get_person("sub-hk")["timezone"] == "Asia/Hong_Kong"
+    assert 'id="tz-mismatch-hint" data-saved-tz="Asia/Hong_Kong" hidden' in r1.text
+
+    # 2. Existing user on UTC gets seeded when zoneinfo arrives
+    store.upsert_person("sub-utc", email="utc@example.com", display_name="UTC User")
+    assert store.get_person("sub-utc")["timezone"] == "UTC"
+    r2 = client.get(
+        "/?view=settings",
+        headers={"X-Test-Sub": "sub-utc", "X-Test-Zoneinfo": "Asia/Tokyo"},
+    )
+    assert r2.status_code == 200
+    assert store.get_person("sub-utc")["timezone"] == "Asia/Tokyo"
+
+    # 3. Explicit non-UTC timezone is NOT clobbered by OIDC zoneinfo
+    store.update_person_settings(
+        "sub-hk", timezone_name="Europe/Lisbon", global_pause_until=""
+    )
+    r3 = client.get(
+        "/?view=settings",
+        headers={"X-Test-Sub": "sub-hk", "X-Test-Zoneinfo": "Asia/Hong_Kong"},
+    )
+    assert r3.status_code == 200
+    assert store.get_person("sub-hk")["timezone"] == "Europe/Lisbon"
+    assert 'id="tz-mismatch-hint" data-saved-tz="Europe/Lisbon" hidden' in r3.text
+
+    # 4. Invalid zoneinfo is ignored cleanly and user stays on UTC
+    r4 = client.get(
+        "/?view=settings",
+        headers={"X-Test-Sub": "sub-bad", "X-Test-Zoneinfo": "Not/A_Zone"},
+    )
+    assert r4.status_code == 200
+    assert store.get_person("sub-bad")["timezone"] == "UTC"

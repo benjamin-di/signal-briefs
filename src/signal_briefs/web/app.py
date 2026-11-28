@@ -151,7 +151,7 @@ def create_app(
                 state_dir=settings.session_dir,
                 cookie_name=settings.oidc.cookie_name,
                 required_group=settings.oidc.required_group,
-                claim_names=("email", "person_id"),
+                claim_names=("email", "person_id", "zoneinfo"),
             ),
             home="/",
         )
@@ -188,6 +188,20 @@ def create_app(
                 return claim_val.strip()
         return ""
 
+    def _extract_zoneinfo(ident: dict[str, Any]) -> str:
+        raw = ident.get("zoneinfo")
+        if not (isinstance(raw, str) and raw.strip()):
+            claims = ident.get("claims")
+            raw = claims.get("zoneinfo") if isinstance(claims, dict) else None
+        if not isinstance(raw, str) or not raw.strip():
+            return ""
+        candidate = raw.strip()
+        try:
+            ZoneInfo(candidate)
+        except (ValueError, ZoneInfoNotFoundError):
+            return ""
+        return candidate
+
     def _current_identity(request: Request) -> dict[str, Any] | None:
         if identity_override is not None:
             ident = identity_override(request)
@@ -202,6 +216,7 @@ def create_app(
                 email=str(ident.get("email") or claims.get("email") or ""),
                 display_name=str(ident.get("label") or ident.get("name") or ""),
                 person_id=_extract_person_id(ident),
+                default_timezone=_extract_zoneinfo(ident),
                 active=True,
             )
         return ident
@@ -263,6 +278,7 @@ def create_app(
                 email=str(ident.get("email") or (ident.get("claims") or {}).get("email") or ""),
                 display_name=str(ident.get("label") or ident.get("name") or ""),
                 person_id=_extract_person_id(ident),
+                default_timezone=_extract_zoneinfo(ident),
             )
         return ident, person
 
@@ -725,6 +741,7 @@ def create_app(
             if current_email
             else 'Not loaded yet — <a href="/connections/login">refresh from Pocket ID</a>'
         )
+        saved_tz = str(person["timezone"] or "UTC")
         return (
             '<article class="panel">'
             '<div class="card-head"><h2>Account &amp; Delivery Settings</h2></div>'
@@ -738,7 +755,8 @@ def create_app(
             f'<input type="hidden" name="revision" value="{int(person["revision"])}">'
             '<div class="stack">'
             '<div class="field"><label for="pref-tz">Default timezone</label>'
-            + render_timezone_select(str(person["timezone"] or "UTC"))
+            + render_timezone_select(saved_tz)
+            + f'<p class="tz-hint" id="tz-mismatch-hint" data-saved-tz="{html.escape(saved_tz, quote=True)}" hidden></p>'
             + "</div>"
             '<div class="field"><label for="global-pause">Vacation pause until (all briefs)</label>'
             f'<input id="global-pause" type="date" name="global_pause_until" value="{html.escape(str(person["global_pause_until"] or ""), quote=True)}"></div>'

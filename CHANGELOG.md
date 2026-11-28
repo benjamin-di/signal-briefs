@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.13.0] - 2026-11-28
+
+### Added
+
+- Seed `people.timezone` from Pocket ID's OIDC `zoneinfo` claim on first login or while still on default `UTC`, without overwriting explicit Settings or `briefs_settings` MCP overrides and safely ignoring invalid values.
+- Show a progressive-enhancement hint in Settings with a one-click switch when the browser's local timezone differs from the saved delivery timezone.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with `0.12.0`; no schema change.
+
 ## [0.12.0] - 2026-11-28
 
 ### Added

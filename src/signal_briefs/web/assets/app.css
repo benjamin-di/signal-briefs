@@ -744,6 +744,16 @@ details.endpoint .address code { flex: 1 1 14rem; min-width: 0; user-select: all
   details.endpoint .address button { width: 100%; }
 }
 
+.tz-hint {
+  display: flex;
+  align-items: center;
+  gap: .45rem;
+  flex-wrap: wrap;
+  margin: .35rem 0 0;
+  font-size: .85rem;
+  color: var(--muted);
+}
+
 @media (prefers-reduced-motion: reduce) {
   * {
     scroll-behavior: auto !important;

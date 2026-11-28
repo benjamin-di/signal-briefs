@@ -101,6 +101,12 @@ def main(argv: list[str] | None = None) -> int:
         if brief is None:
             print(f"Brief not found: {args.slug}", file=sys.stderr)
             return 2
+        if brief.is_external():
+            print(
+                f"Brief {args.slug!r} is an external brief published by its producer.",
+                file=sys.stderr,
+            )
+            return 2
         keys = extract_legacy_seen_keys(args.archive_dir)
         store.record_seen_keys(brief.id, keys)
         print(f"Imported {len(keys)} seen item keys into {brief.slug}")
@@ -141,6 +147,12 @@ def main(argv: list[str] | None = None) -> int:
         brief = store.get_brief_by_slug(args.slug)
         if brief is None:
             print(f"Brief not found: {args.slug}", file=sys.stderr)
+            return 2
+        if brief.is_external():
+            print(
+                f"Brief {args.slug!r} is an external brief published by its producer.",
+                file=sys.stderr,
+            )
             return 2
         run_id = uuid.uuid4().hex[:12]
         now = datetime.now(timezone.utc)

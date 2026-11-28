@@ -640,7 +640,7 @@ def create_app(
             b: BriefDefinition = item["brief"]
             if b.archetype != Archetype.GAUGE:
                 continue
-            pts = store.gauge_history(b.id, limit=30)
+            pts = store.gauge_history(b.id, viewer_sub=sub, limit=30)
             if not pts:
                 continue
             cells = "".join(
@@ -1305,22 +1305,46 @@ def create_app(
         brief = store.get_brief_by_slug(slug)
         if brief is None or not brief.is_external():
             return JSONResponse({"error": "external brief not found"}, status_code=404)
-        body = await request.body()
-        if len(body) > _MAX_PUBLISH_BODY_BYTES:
-            return JSONResponse({"error": "payload too large"}, status_code=413)
+        content_len_hdr = request.headers.get("content-length")
+        if content_len_hdr:
+            try:
+                if int(content_len_hdr) > _MAX_PUBLISH_BODY_BYTES:
+                    return JSONResponse({"error": "payload too large"}, status_code=413)
+            except ValueError:
+                return JSONResponse({"error": "invalid content-length"}, status_code=400)
+        buf = bytearray()
+        async for chunk in request.stream():
+            buf.extend(chunk)
+            if len(buf) > _MAX_PUBLISH_BODY_BYTES:
+                return JSONResponse({"error": "payload too large"}, status_code=413)
         try:
-            payload = json.loads(body.decode("utf-8"))
+            payload = json.loads(buf.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             return JSONResponse({"error": "invalid JSON"}, status_code=400)
         if not isinstance(payload, dict):
             return JSONResponse({"error": "payload must be a JSON object"}, status_code=400)
-        person_sub = str(payload.get("person_sub") or "").strip()
-        item_key = str(payload.get("item_key") or "").strip()
-        subject = str(payload.get("subject") or "").strip()
-        rendered_html = str(payload.get("rendered_html") or "")
-        rendered_md = str(payload.get("rendered_md") or "")
-        recipient_email = str(payload.get("recipient_email") or "").strip()
-        deliver = bool(payload.get("deliver", True))
+        for req_field in ("person_sub", "item_key", "subject", "rendered_html"):
+            if not isinstance(payload.get(req_field), str):
+                return JSONResponse(
+                    {"error": f"{req_field} must be a non-empty string"},
+                    status_code=400,
+                )
+        if "rendered_md" in payload and not isinstance(payload["rendered_md"], str):
+            return JSONResponse({"error": "rendered_md must be a string"}, status_code=400)
+        if "recipient_email" in payload and not isinstance(payload["recipient_email"], str):
+            return JSONResponse({"error": "recipient_email must be a string"}, status_code=400)
+        raw_deliver = payload.get("deliver", True)
+        if not isinstance(raw_deliver, bool):
+            return JSONResponse({"error": "deliver must be a boolean"}, status_code=400)
+        person_sub = payload["person_sub"].strip()
+        item_key = payload["item_key"].strip()
+        subject = payload["subject"].strip()
+        rendered_html = payload["rendered_html"]
+        rendered_md = str(payload.get("rendered_md", ""))
+        recipient_email = str(payload.get("recipient_email", "")).strip()
+        if recipient_email and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", recipient_email):
+            return JSONResponse({"error": "invalid recipient_email"}, status_code=400)
+        deliver = raw_deliver
         try:
             n_new = int(payload.get("n_new", 1))
         except (TypeError, ValueError):
@@ -1332,17 +1356,20 @@ def create_app(
             )
         if len(item_key) > 160 or len(person_sub) > 200:
             return JSONResponse({"error": "person_sub or item_key too long"}, status_code=400)
-        result = store.publish_external_run(
-            brief_id=brief.id,
-            person_sub=person_sub,
-            recipient_email=recipient_email,
-            item_key=item_key,
-            subject=subject,
-            rendered_html=rendered_html,
-            rendered_md=rendered_md,
-            n_new=n_new,
-            deliver=deliver,
-        )
+        try:
+            result = store.publish_external_run(
+                brief_id=brief.id,
+                person_sub=person_sub,
+                recipient_email=recipient_email,
+                item_key=item_key,
+                subject=subject,
+                rendered_html=rendered_html,
+                rendered_md=rendered_md,
+                n_new=n_new,
+                deliver=deliver,
+            )
+        except PermissionDeniedError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
         return JSONResponse({"ok": True, **result})
 
     routes: list[Any] = [

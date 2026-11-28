@@ -308,7 +308,7 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         if b.archetype != Archetype.GAUGE:
             raise ToolError(f"Brief {b.slug!r} is {b.archetype.value}, not a gauge brief.")
         points = []
-        for row in store.gauge_history(b.id, limit=limit):
+        for row in store.gauge_history(b.id, viewer_sub=sub, limit=limit):
             one_line = ""
             if row.get("brief_json"):
                 try:

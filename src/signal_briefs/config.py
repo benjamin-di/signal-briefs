@@ -236,6 +236,8 @@ def load_settings(config_path: Path | None = None) -> Settings:
             token_env = str(pub_cfg.get("token_env") or "").strip()
             token = os.environ.get(token_env, "").strip() if token_env else ""
             raw_slugs = pub_cfg.get("allowed_slugs") or ()
+            if not isinstance(raw_slugs, list):
+                raise ValueError(f"publishers.{pub_name}.allowed_slugs must be a list")
             slugs = tuple(str(s).strip().lower() for s in raw_slugs if str(s).strip())
             if slugs:
                 publishers.append(

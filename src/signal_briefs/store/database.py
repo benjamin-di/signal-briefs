@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import uuid
@@ -83,6 +84,7 @@ CREATE TABLE IF NOT EXISTS runs (
     slot_key TEXT NOT NULL,
     trigger TEXT NOT NULL CHECK (trigger IN ('scheduled', 'manual', 'preview')),
     requested_by TEXT,
+    recipient_sub TEXT,
     state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'completed', 'quiet', 'failed')),
     subject TEXT NOT NULL DEFAULT '',
     brief_json TEXT,
@@ -214,21 +216,32 @@ class Store:
             conn.close()
 
     def init_schema(self) -> None:
-        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
         try:
+            conn.execute("PRAGMA busy_timeout = 5000")
             conn.executescript(_DDL)
-            cols = {row[1] for row in conn.execute("PRAGMA table_info(runs)").fetchall()}
-            if "recipient_sub" not in cols:
-                conn.execute("ALTER TABLE runs ADD COLUMN recipient_sub TEXT")
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_runs_recipient_created "
-                "ON runs (recipient_sub, created_at DESC)"
-            )
-            conn.execute(
-                "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)",
-                (str(SCHEMA_VERSION),),
-            )
-            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cols = {row[1] for row in conn.execute("PRAGMA table_info(runs)").fetchall()}
+                if "recipient_sub" not in cols:
+                    try:
+                        conn.execute("ALTER TABLE runs ADD COLUMN recipient_sub TEXT")
+                    except sqlite3.OperationalError as exc:
+                        if "duplicate column name" not in str(exc).lower():
+                            raise
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_runs_recipient_created "
+                    "ON runs (recipient_sub, created_at DESC)"
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)",
+                    (str(SCHEMA_VERSION),),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
         finally:
             conn.close()
 
@@ -926,17 +939,32 @@ class Store:
                 ).fetchone()
             return dict(row) if row else None
 
-    def gauge_history(self, brief_id: str, *, limit: int = 30) -> list[dict[str, Any]]:
+    def gauge_history(
+        self, brief_id: str, *, viewer_sub: str | None = None, limit: int = 30
+    ) -> list[dict[str, Any]]:
         with self.connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT run_id, created_at, gauge_state, gauge_direction, subject, brief_json
-                FROM runs
-                WHERE brief_id = ? AND trigger != 'preview' AND gauge_state IS NOT NULL
-                ORDER BY created_at DESC LIMIT ?
-                """,
-                (brief_id, limit),
-            ).fetchall()
+            if viewer_sub is not None:
+                rows = conn.execute(
+                    """
+                    SELECT run_id, created_at, gauge_state, gauge_direction, subject, brief_json
+                    FROM runs
+                    WHERE brief_id = ? AND trigger != 'preview' AND gauge_state IS NOT NULL
+                      AND (recipient_sub IS NULL OR recipient_sub = ?)
+                    ORDER BY created_at DESC LIMIT ?
+                    """,
+                    (brief_id, viewer_sub, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT run_id, created_at, gauge_state, gauge_direction, subject, brief_json
+                    FROM runs
+                    WHERE brief_id = ? AND trigger != 'preview' AND gauge_state IS NOT NULL
+                      AND recipient_sub IS NULL
+                    ORDER BY created_at DESC LIMIT ?
+                    """,
+                    (brief_id, limit),
+                ).fetchall()
             return list(reversed([dict(r) for r in rows]))
 
     def list_runs_for_person(
@@ -1107,31 +1135,28 @@ class Store:
         clean_key = item_key.strip()
         if not clean_sub or not clean_key:
             raise StoreError("person_sub and item_key are required")
-        slot_key = f"ext:{clean_sub}:{clean_key}"
+        sub_hash = hashlib.sha256(clean_sub.encode("utf-8")).hexdigest()[:16]
+        slot_key = f"ext:{sub_hash}:{clean_key}"
         now = _now_iso()
         with self.connect(immediate=True) as conn:
             person_row = conn.execute(
-                "SELECT email FROM people WHERE subject = ?",
+                "SELECT email, active FROM people WHERE subject = ?",
                 (clean_sub,),
             ).fetchone()
-            effective_email = recipient_email.strip()
             if person_row is None:
-                conn.execute(
-                    """
-                    INSERT INTO people (subject, email, display_name, active, created_at, updated_at)
-                    VALUES (?, ?, '', 1, ?, ?)
-                    """,
-                    (clean_sub, effective_email, now, now),
-                )
-            elif not effective_email:
-                effective_email = str(person_row["email"] or "").strip()
+                raise PermissionDeniedError("unknown person_sub")
+            if not int(person_row["active"]):
+                raise PermissionDeniedError("person is inactive")
+            # Pocket ID email on `people` is authoritative; fall back to payload only when empty.
+            stored_email = str(person_row["email"] or "").strip()
+            effective_email = stored_email or recipient_email.strip()
 
             existing = conn.execute(
                 """
                 SELECT run_id FROM runs
-                WHERE brief_id = ? AND slot_key = ? AND trigger = 'scheduled'
+                WHERE brief_id = ? AND slot_key = ? AND recipient_sub = ? AND trigger = 'scheduled'
                 """,
-                (brief_id, slot_key),
+                (brief_id, slot_key, clean_sub),
             ).fetchone()
             if existing is not None:
                 return {

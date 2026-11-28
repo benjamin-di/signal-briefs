@@ -298,6 +298,17 @@ def test_recipient_sub_fail_closed_isolation_web_and_mcp(tmp_path: Path) -> None
         assert "Alice Private Portfolio Digest" not in str(bob_recent)
         bob_search = asyncio.run(mcp.call_tool("briefs_search_reports", {"query": "Confidential"}))
         assert "Alice Confidential" not in str(bob_search)
+        # Bob reading Alice's run_id or slug via MCP must fail closed
+        try:
+            asyncio.run(mcp.call_tool("briefs_read_report", {"run_id": alice_run_id}))
+            raise AssertionError("expected ToolError for bob reading alice run_id")
+        except Exception as exc:  # noqa: BLE001
+            assert "cannot view" in str(exc).lower() or "not found" in str(exc).lower()
+        try:
+            asyncio.run(mcp.call_tool("briefs_read_report", {"slug": "portfolio-news"}))
+            raise AssertionError("expected ToolError for bob reading portfolio-news slug")
+        except Exception as exc:  # noqa: BLE001
+            assert "not found" in str(exc).lower()
     finally:
         person_context.reset(tok_bob)
 
@@ -307,6 +318,112 @@ def test_recipient_sub_fail_closed_isolation_web_and_mcp(tmp_path: Path) -> None
         assert "Alice Confidential Holding XYZ" in str(alice_read)
     finally:
         person_context.reset(tok_alice)
+
+
+def test_hardening_guards_and_validation(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    store = Store(settings.db_path)
+    pn, _alerts = _seed_external_briefs(store)
+    store.upsert_person("alice", email="alice@example.test", display_name="Alice")
+    store.upsert_person("inactive", email="inactive@example.test", active=False)
+
+    # Personal external briefs are rejected by model validation
+    try:
+        BriefDefinition(
+            slug="personal-ext",
+            title="Bad External",
+            visibility=Visibility.PERSONAL,
+            archetype=Archetype.TOPIC,
+            sources=[SourceSpec(kind="external")],
+        )
+        raise AssertionError("expected ValueError for personal external brief")
+    except ValueError:
+        pass
+
+    # Preview enqueueing is rejected for external briefs
+    try:
+        store.enqueue_preview_run(pn.id, "alice")
+        raise AssertionError("expected StoreError for preview on external brief")
+    except Exception as exc:  # noqa: BLE001
+        assert "external" in str(exc).lower()
+
+    app = create_app(settings, store, identity_override=lambda _req: None)
+    client = TestClient(app, base_url="https://briefs.example.test")
+
+    # Non-bool deliver ("false") rejected with 400
+    resp_bad_deliver = client.post(
+        "/internal/external/portfolio-news/publish",
+        headers={"Authorization": f"Bearer {_TOKEN_PN}"},
+        json={
+            "person_sub": "alice",
+            "item_key": "k-bad-bool",
+            "subject": "S",
+            "rendered_html": "<p>x</p>",
+            "deliver": "false",
+        },
+    )
+    assert resp_bad_deliver.status_code == 400
+
+    # Unknown or inactive person rejected with 403 (prevents open email relay)
+    for sub in ("unknown-user", "inactive"):
+        resp_denied = client.post(
+            "/internal/external/portfolio-news/publish",
+            headers={"Authorization": f"Bearer {_TOKEN_PN}"},
+            json={
+                "person_sub": sub,
+                "recipient_email": "attacker@evil.test",
+                "item_key": f"k-{sub}",
+                "subject": "S",
+                "rendered_html": "<p>x</p>",
+                "deliver": True,
+            },
+        )
+        assert resp_denied.status_code == 403
+
+    # Pocket ID email on `people` is authoritative over payload recipient_email
+    resp_auth_email = client.post(
+        "/internal/external/portfolio-news/publish",
+        headers={"Authorization": f"Bearer {_TOKEN_PN}"},
+        json={
+            "person_sub": "alice",
+            "recipient_email": "spoofed@evil.test",
+            "item_key": "k-email-auth",
+            "subject": "Authoritative Email Test",
+            "rendered_html": "<p>ok</p>",
+            "deliver": True,
+        },
+    )
+    assert resp_auth_email.status_code == 200
+    assert store.recent_deliveries_for_person("alice")[0]["recipient_email"] == "alice@example.test"
+
+    # Oversized payload (> 2 MiB) rejected with 413
+    oversized = "x" * (2 * 1024 * 1024 + 1024)
+    resp_413 = client.post(
+        "/internal/external/portfolio-news/publish",
+        headers={"Authorization": f"Bearer {_TOKEN_PN}"},
+        json={
+            "person_sub": "alice",
+            "item_key": "k-big",
+            "subject": "Big",
+            "rendered_html": oversized,
+        },
+    )
+    assert resp_413.status_code == 413
+
+    # gauge_history isolates recipient_sub fail-closed
+    with store.connect(immediate=True) as conn:
+        conn.execute(
+            """
+            INSERT INTO runs (
+                run_id, brief_id, slot_key, trigger, recipient_sub, state,
+                subject, gauge_state, gauge_direction, created_at
+            ) VALUES ('g-alice', ?, 'ext:g1', 'scheduled', 'alice', 'completed', 'G', 'tight', 'stable', '2026-11-28T00:00:00Z')
+            """,
+            (pn.id,),
+        )
+    assert len(store.gauge_history(pn.id, viewer_sub="alice")) == 1
+    assert store.gauge_history(pn.id, viewer_sub="bob") == []
+    assert store.gauge_history(pn.id, viewer_sub=None) == []
 
 
 def test_worker_atomic_pending_to_possibly_sent_and_no_replay(tmp_path: Path) -> None:

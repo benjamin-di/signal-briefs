@@ -16,6 +16,7 @@ _STATUS_RE = re.compile(
 )
 _HANDLE_RE = re.compile(r"^[A-Za-z0-9_]{1,30}$")
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$")
+_GROUP_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,64}$")
 
 
 def extract_x_status_id(url: str) -> str | None:
@@ -215,6 +216,7 @@ class BriefDefinition(BaseModel):
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
     lookback_days: int = Field(default=2, ge=1, le=14)
     archive_target: str | None = None
+    required_group: str = ""
     enabled: bool = True
 
     @field_validator("sources", mode="before")
@@ -232,8 +234,18 @@ class BriefDefinition(BaseModel):
             raise ValueError(f"invalid brief slug: {v!r}")
         return s
 
+    @field_validator("required_group")
+    @classmethod
+    def _validate_required_group(cls, v: str) -> str:
+        g = v.strip()
+        if g and not _GROUP_RE.fullmatch(g):
+            raise ValueError(f"invalid required_group: {v!r}")
+        return g
+
     @model_validator(mode="after")
     def _enforce_newsclip_personal_only(self) -> "BriefDefinition":
+        if self.required_group and self.visibility != Visibility.CURATED:
+            raise ValueError("required_group is only allowed on curated briefs")
         if self.visibility == Visibility.CURATED and any(
             s.kind == "newsclip" for s in self.sources
         ):

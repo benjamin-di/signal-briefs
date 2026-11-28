@@ -26,7 +26,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from ..build_identity import BUILD
 from ..config import Settings
-from ..mcp_server import create_mcp, person_context
+from ..mcp_server import create_mcp, groups_context, person_context
 from ..models import (
     Archetype,
     BriefDefinition,
@@ -202,6 +202,16 @@ def create_app(
             return ""
         return candidate
 
+    def _extract_groups(ident: dict[str, Any]) -> frozenset[str]:
+        raw = ident.get("groups")
+        if raw is None:
+            claims = ident.get("claims")
+            if isinstance(claims, dict):
+                raw = claims.get("groups")
+        if isinstance(raw, (list, tuple, set, frozenset)):
+            return frozenset(g.strip() for g in raw if isinstance(g, str) and g.strip())
+        return frozenset()
+
     def _current_identity(request: Request) -> dict[str, Any] | None:
         if identity_override is not None:
             ident = identity_override(request)
@@ -292,11 +302,11 @@ def create_app(
 
     # ---------- View renderers --------------------------------------------
 
-    def _render_briefs_view(person: dict[str, Any]) -> str:
+    def _render_briefs_view(person: dict[str, Any], viewer_groups: frozenset[str]) -> str:
         sub = str(person["subject"])
         tz = str(person["timezone"] or "UTC")
         raw_email = str(person["email"] or "").strip()
-        entries = store.list_briefs_for_person(sub)
+        entries = store.list_briefs_for_person(sub, viewer_groups=viewer_groups)
 
         active_count = sum(
             1
@@ -337,8 +347,10 @@ def create_app(
 
         for item in entries:
             b: BriefDefinition = item["brief"]
-            latest = store.latest_run_for_brief(b.id, viewer_sub=sub)
-            latest_rendered = store.latest_rendered_run_for_brief(b.id, viewer_sub=sub)
+            latest = store.latest_run_for_brief(b.id, viewer_sub=sub, viewer_groups=viewer_groups)
+            latest_rendered = store.latest_rendered_run_for_brief(
+                b.id, viewer_sub=sub, viewer_groups=viewer_groups
+            )
             if not item["subscribed"] or not item["sub_enabled"]:
                 pill = badge("Off", "neutral")
             elif item["pause_until"]:
@@ -661,9 +673,9 @@ def create_app(
         )
         return builder_panel + health_html + form_html
 
-    def _render_history_view(person: dict[str, Any]) -> str:
+    def _render_history_view(person: dict[str, Any], viewer_groups: frozenset[str]) -> str:
         sub = str(person["subject"])
-        entries = store.list_briefs_for_person(sub)
+        entries = store.list_briefs_for_person(sub, viewer_groups=viewer_groups)
 
         # Render compact 30-day gauge strips for any Gauge briefs visible to the user.
         gauge_strips: list[str] = []
@@ -671,7 +683,7 @@ def create_app(
             b: BriefDefinition = item["brief"]
             if b.archetype != Archetype.GAUGE:
                 continue
-            pts = store.gauge_history(b.id, viewer_sub=sub, limit=30)
+            pts = store.gauge_history(b.id, viewer_sub=sub, viewer_groups=viewer_groups, limit=30)
             if not pts:
                 continue
             cells = "".join(
@@ -685,7 +697,7 @@ def create_app(
                 f'<div class="gauge-strip">{cells}</div></article>'
             )
 
-        deliveries = store.recent_deliveries_for_person(sub, limit=30)
+        deliveries = store.recent_deliveries_for_person(sub, limit=30, viewer_groups=viewer_groups)
         if deliveries:
             rows = []
             for d in deliveries:
@@ -708,7 +720,9 @@ def create_app(
         else:
             hist_html = '<article class="panel"><h2>Recent Deliveries</h2><p class="muted small">No deliveries recorded yet.</p></article>'
 
-        all_runs = store.list_runs_for_person(sub, include_previews=True, limit=20)
+        all_runs = store.list_runs_for_person(
+            sub, include_previews=True, limit=20, viewer_groups=viewer_groups
+        )
         previews = [r for r in all_runs if r.get("trigger") == "preview"]
         if previews:
             prows = []
@@ -776,6 +790,7 @@ def create_app(
         if isinstance(res, Response):
             return res
         ident, person = res
+        viewer_groups = _extract_groups(ident)
         raw_next = request.cookies.get(next_cookie_name)
         if raw_next is not None and not request.url.query:
             if target := _safe_return_path(raw_next):
@@ -807,7 +822,9 @@ def create_app(
         if view == "edit":
             bid = request.query_params.get("id", "")
             try:
-                brief = store.get_brief(bid, viewer_sub=str(person["subject"]))
+                brief = store.get_brief(
+                    bid, viewer_sub=str(person["subject"]), viewer_groups=viewer_groups
+                )
             except PermissionDeniedError:
                 return _finish_home(
                     _hub_html(
@@ -850,7 +867,7 @@ def create_app(
                 _hub_html(
                     hub_page(
                         "History & Gauges",
-                        _render_history_view(person),
+                        _render_history_view(person, viewer_groups),
                         intro="Recent deliveries and 30-day gauge trends.",
                         active_view="history",
                         account_label=account_label,
@@ -874,7 +891,7 @@ def create_app(
             _hub_html(
                 hub_page(
                     "Briefs",
-                    _render_briefs_view(person),
+                    _render_briefs_view(person, viewer_groups),
                     intro="Subscribe to curated digests or manage your personal scheduled briefs.",
                     active_view="briefs",
                     account_label=account_label,
@@ -890,7 +907,8 @@ def create_app(
         res = _require_auth(request)
         if isinstance(res, Response):
             return res
-        _ident, person = res
+        ident, person = res
+        viewer_groups = _extract_groups(ident)
         form = await request.form()
         brief_id = str(form.get("brief_id") or "")
         enabled = form.get("enabled") is not None
@@ -905,7 +923,10 @@ def create_app(
                 weekdays_only=form.get("weekdays_only") is not None,
                 pause_until=str(form.get("pause_until") or "").strip(),
                 skip_quiet=form.get("skip_quiet") is not None,
+                viewer_groups=viewer_groups,
             )
+        except PermissionDeniedError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
         except (ValueError, StoreError) as exc:
             if _wants_json(request):
                 return JSONResponse({"error": str(exc)}, status_code=400)
@@ -1047,11 +1068,14 @@ def create_app(
         res = _require_auth(request)
         if isinstance(res, Response):
             return res
-        _ident, person = res
+        ident, person = res
+        viewer_groups = _extract_groups(ident)
         bid = request.path_params["brief_id"]
         form = await request.form()
         try:
-            existing = store.get_brief(bid, viewer_sub=str(person["subject"]))
+            existing = store.get_brief(
+                bid, viewer_sub=str(person["subject"]), viewer_groups=viewer_groups
+            )
             if existing is None:
                 return JSONResponse({"error": "brief not found"}, status_code=404)
             updated = _parse_brief_form(
@@ -1098,7 +1122,8 @@ def create_app(
         res = _require_auth(request)
         if isinstance(res, Response):
             return res
-        _ident, person = res
+        ident, person = res
+        viewer_groups = _extract_groups(ident)
         bid = request.path_params["brief_id"]
         try:
             run_id = store.enqueue_preview_run(
@@ -1106,6 +1131,7 @@ def create_app(
                 str(person["subject"]),
                 previews_per_hour=settings.quotas.previews_per_hour,
                 daily_source_call_budget=settings.quotas.daily_source_call_budget,
+                viewer_groups=viewer_groups,
             )
         except PermissionDeniedError as exc:
             return JSONResponse({"error": str(exc)}, status_code=403)
@@ -1119,11 +1145,14 @@ def create_app(
         if isinstance(res, Response):
             return res
         ident, person = res
+        viewer_groups = _extract_groups(ident)
         account_label = str(person.get("display_name") or person.get("email") or ident["sub"])
         current_suite = _current_suite(request, ident, account_label)
         run_id = request.path_params["run_id"]
         try:
-            run = store.get_run(run_id, viewer_sub=str(person["subject"]))
+            run = store.get_run(
+                run_id, viewer_sub=str(person["subject"]), viewer_groups=viewer_groups
+            )
         except PermissionDeniedError:
             return JSONResponse({"error": "forbidden"}, status_code=403)
         if run is None:
@@ -1158,7 +1187,9 @@ def create_app(
         # which strips inline/<style> rules and breaks dark-mode colors).
         content_url = f"/connections/runs/{html.escape(run_id, quote=True)}/content"
         brief_id = str(run["brief_id"])
-        brief_def = store.get_brief(brief_id, viewer_sub=str(person["subject"]))
+        brief_def = store.get_brief(
+            brief_id, viewer_sub=str(person["subject"]), viewer_groups=viewer_groups
+        )
         can_preview = brief_def is not None and not brief_def.is_external()
         trigger_label = str(run.get("trigger") or "run").capitalize()
         created_label = str(run.get("created_at") or "")[:16].replace("T", " ")
@@ -1204,10 +1235,13 @@ def create_app(
         res = _require_auth(request)
         if isinstance(res, Response):
             return res
-        _ident, person = res
+        ident, person = res
+        viewer_groups = _extract_groups(ident)
         run_id = request.path_params["run_id"]
         try:
-            run = store.get_run(run_id, viewer_sub=str(person["subject"]))
+            run = store.get_run(
+                run_id, viewer_sub=str(person["subject"]), viewer_groups=viewer_groups
+            )
         except PermissionDeniedError:
             return JSONResponse({"error": "forbidden"}, status_code=403)
         if run is None or not run.get("rendered_html"):
@@ -1491,10 +1525,22 @@ def create_app(
                 resp = JSONResponse({"error": "missing X-Fleet-Subject"}, status_code=400)
                 await resp(scope, receive, send)
                 return
+            groups_hdr_name = settings.serve.mcp_groups_header.strip().lower()
+            group_tokens: set[str] = set()
+            if groups_hdr_name:
+                for raw_k, raw_v in scope.get("headers") or []:
+                    if raw_k.decode("latin-1").lower() == groups_hdr_name:
+                        for part in raw_v.decode("latin-1").split(","):
+                            cleaned = part.strip()
+                            if cleaned:
+                                group_tokens.add(cleaned)
+            parsed_groups = frozenset(group_tokens)
             tok = person_context.set(subject)
+            gtok = groups_context.set(parsed_groups)
             try:
                 await mcp_asgi(dict(scope, path="/mcp"), receive, send)
             finally:
+                groups_context.reset(gtok)
                 person_context.reset(tok)
 
         mcp_guarded = _guarded_mcp

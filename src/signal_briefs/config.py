@@ -24,6 +24,7 @@ class ServeSettings:
     public_url: str = "http://127.0.0.1:8080"
     allowed_hosts: tuple[str, ...] = ("localhost", "127.0.0.1")
     mcp_bearer_token: str = ""
+    mcp_groups_header: str = "X-Fleet-Groups"
 
 
 @dataclass(frozen=True)
@@ -144,6 +145,8 @@ def load_settings(config_path: Path | None = None) -> Settings:
         or str(serve_raw.get("public_url", "http://127.0.0.1:8080")),
         allowed_hosts=tuple(serve_raw.get("allowed_hosts") or ("localhost", "127.0.0.1")),
         mcp_bearer_token=os.environ.get("SIGNAL_BRIEFS_MCP_BEARER_TOKEN", "").strip(),
+        mcp_groups_header=os.environ.get("SIGNAL_BRIEFS_MCP_GROUPS_HEADER", "").strip()
+        or str(serve_raw.get("mcp_groups_header", "X-Fleet-Groups")),
     )
 
     oidc_raw = raw.get("oidc", {})

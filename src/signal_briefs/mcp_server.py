@@ -33,6 +33,9 @@ from .store import PermissionDeniedError, QuotaExceededError, Store, StoreError
 person_context: contextvars.ContextVar[str] = contextvars.ContextVar(
     "signal_briefs_person", default="local"
 )
+groups_context: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
+    "signal_briefs_groups", default=frozenset()
+)
 _NULL_BRANCH = {"type": "null"}
 
 
@@ -101,17 +104,18 @@ def _resolve_brief_for_caller(
     store: Store,
     person_sub: str,
     *,
+    viewer_groups: frozenset[str] = frozenset(),
     brief_id: str | None = None,
     slug: str | None = None,
 ) -> BriefDefinition:
     if brief_id:
-        b = store.get_brief(brief_id, viewer_sub=person_sub)
+        b = store.get_brief(brief_id, viewer_sub=person_sub, viewer_groups=viewer_groups)
     elif slug:
         found = store.get_brief_by_slug(slug.strip().lower())
         if found is None:
             b = None
         else:
-            b = store.get_brief(found.id, viewer_sub=person_sub)
+            b = store.get_brief(found.id, viewer_sub=person_sub, viewer_groups=viewer_groups)
     else:
         raise ToolError("Provide either brief_id or slug.")
     if b is None:
@@ -147,10 +151,11 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
     )
     def briefs_list() -> dict[str, Any]:
         sub = _caller()
+        groups = groups_context.get()
         items = []
-        for entry in store.list_briefs_for_person(sub):
+        for entry in store.list_briefs_for_person(sub, viewer_groups=groups):
             b: BriefDefinition = entry["brief"]
-            latest = store.latest_run_for_brief(b.id, viewer_sub=sub)
+            latest = store.latest_run_for_brief(b.id, viewer_sub=sub, viewer_groups=groups)
             health = store.get_source_health(b.id)
             items.append(
                 {
@@ -195,8 +200,11 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         slug: Annotated[str | None, Field(description="Brief slug")] = None,
     ) -> dict[str, Any]:
         sub = _caller()
+        groups = groups_context.get()
         try:
-            b = _resolve_brief_for_caller(store, sub, brief_id=brief_id, slug=slug)
+            b = _resolve_brief_for_caller(
+                store, sub, viewer_groups=groups, brief_id=brief_id, slug=slug
+            )
         except PermissionDeniedError as exc:
             raise ToolError(str(exc)) from exc
         return {
@@ -217,8 +225,13 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         limit: Annotated[int, Field(ge=1, le=50, description="Max reports to return")] = 15,
     ) -> dict[str, Any]:
         sub = _caller()
+        groups = groups_context.get()
         runs = store.list_runs_for_person(
-            sub, brief_slug=slug, include_previews=include_previews, limit=limit
+            sub,
+            brief_slug=slug,
+            include_previews=include_previews,
+            limit=limit,
+            viewer_groups=groups,
         )
         return {"reports": runs, "count": len(runs)}
 
@@ -234,13 +247,18 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         ] = None,
     ) -> dict[str, Any]:
         sub = _caller()
+        groups = groups_context.get()
         try:
             if run_id:
-                run = store.get_run(run_id, viewer_sub=sub)
+                run = store.get_run(run_id, viewer_sub=sub, viewer_groups=groups)
             elif slug:
-                b = _resolve_brief_for_caller(store, sub, slug=slug)
-                latest = store.latest_run_for_brief(b.id, viewer_sub=sub)
-                run = store.get_run(latest["run_id"], viewer_sub=sub) if latest else None
+                b = _resolve_brief_for_caller(store, sub, viewer_groups=groups, slug=slug)
+                latest = store.latest_run_for_brief(b.id, viewer_sub=sub, viewer_groups=groups)
+                run = (
+                    store.get_run(latest["run_id"], viewer_sub=sub, viewer_groups=groups)
+                    if latest
+                    else None
+                )
             else:
                 raise ToolError("Provide either run_id or slug.")
         except PermissionDeniedError as exc:
@@ -275,7 +293,10 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         limit: Annotated[int, Field(ge=1, le=30, description="Max matches")] = 10,
     ) -> dict[str, Any]:
         sub = _caller()
-        rows = store.search_runs_for_person(sub, query, brief_slug=slug, limit=limit)
+        groups = groups_context.get()
+        rows = store.search_runs_for_person(
+            sub, query, brief_slug=slug, limit=limit, viewer_groups=groups
+        )
         hits = [
             {
                 "run_id": r["run_id"],
@@ -301,14 +322,15 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         limit: Annotated[int, Field(ge=1, le=90, description="Max data points")] = 30,
     ) -> dict[str, Any]:
         sub = _caller()
+        groups = groups_context.get()
         try:
-            b = _resolve_brief_for_caller(store, sub, slug=slug)
+            b = _resolve_brief_for_caller(store, sub, viewer_groups=groups, slug=slug)
         except PermissionDeniedError as exc:
             raise ToolError(str(exc)) from exc
         if b.archetype != Archetype.GAUGE:
             raise ToolError(f"Brief {b.slug!r} is {b.archetype.value}, not a gauge brief.")
         points = []
-        for row in store.gauge_history(b.id, viewer_sub=sub, limit=limit):
+        for row in store.gauge_history(b.id, viewer_sub=sub, viewer_groups=groups, limit=limit):
             one_line = ""
             if row.get("brief_json"):
                 try:
@@ -348,8 +370,9 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         ] = True,
     ) -> dict[str, Any]:
         sub = _caller()
+        groups = groups_context.get()
         try:
-            b = _resolve_brief_for_caller(store, sub, slug=slug)
+            b = _resolve_brief_for_caller(store, sub, viewer_groups=groups, slug=slug)
             store.upsert_subscription(
                 b.id,
                 sub,
@@ -358,6 +381,7 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                 weekdays_only=weekdays_only,
                 pause_until=pause_until.strip(),
                 skip_quiet=skip_quiet,
+                viewer_groups=groups,
             )
         except (PermissionDeniedError, StoreError, ValueError) as exc:
             raise ToolError(str(exc)) from exc
@@ -520,8 +544,9 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         enabled: Annotated[bool | None, Field()] = None,
     ) -> dict[str, Any]:
         sub = _caller()
+        groups = groups_context.get()
         try:
-            existing = _resolve_brief_for_caller(store, sub, slug=slug)
+            existing = _resolve_brief_for_caller(store, sub, viewer_groups=groups, slug=slug)
             if existing.visibility != Visibility.PERSONAL or existing.owner_sub != sub:
                 raise PermissionDeniedError("Only your own personal briefs can be updated.")
             if sources is not None:
@@ -627,10 +652,11 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         confirm: Annotated[bool, Field(description="Must be true to confirm deletion")] = False,
     ) -> dict[str, Any]:
         sub = _caller()
+        groups = groups_context.get()
         if not confirm:
             raise ToolError("Deletion requires confirm=True.")
         try:
-            existing = _resolve_brief_for_caller(store, sub, slug=slug)
+            existing = _resolve_brief_for_caller(store, sub, viewer_groups=groups, slug=slug)
             store.delete_personal_brief(sub, existing.id)
         except (PermissionDeniedError, StoreError) as exc:
             raise ToolError(str(exc)) from exc
@@ -645,13 +671,15 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         slug: Annotated[str, Field(description="Brief slug to preview")],
     ) -> dict[str, Any]:
         sub = _caller()
+        groups = groups_context.get()
         try:
-            b = _resolve_brief_for_caller(store, sub, slug=slug)
+            b = _resolve_brief_for_caller(store, sub, viewer_groups=groups, slug=slug)
             run_id = store.enqueue_preview_run(
                 b.id,
                 sub,
                 previews_per_hour=settings.quotas.previews_per_hour,
                 daily_source_call_budget=settings.quotas.daily_source_call_budget,
+                viewer_groups=groups,
             )
         except (PermissionDeniedError, QuotaExceededError, StoreError) as exc:
             raise ToolError(str(exc)) from exc
@@ -725,7 +753,9 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
             "revision": int(person.get("revision") or 1),
         }
         if include_deliveries:
-            deliveries = store.recent_deliveries_for_person(sub, limit=deliveries_limit)
+            deliveries = store.recent_deliveries_for_person(
+                sub, limit=deliveries_limit, viewer_groups=groups_context.get()
+            )
             out["recent_deliveries"] = [
                 {
                     "run_id": d["run_id"],

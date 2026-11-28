@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS briefs (
     schedule_json TEXT NOT NULL,
     lookback_days INTEGER NOT NULL DEFAULT 2,
     archive_target TEXT,
+    required_group TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -188,6 +189,23 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _group_allowed(required_group: str | None, viewer_groups: frozenset[str] | None) -> bool:
+    req = (required_group or "").strip()
+    if not req:
+        return True
+    return req in (viewer_groups or frozenset())
+
+
+def _group_sql_clause(
+    viewer_groups: frozenset[str] | None, *, alias: str = "b"
+) -> tuple[str, list[Any]]:
+    groups = sorted(g for g in (viewer_groups or frozenset()) if g)
+    if not groups:
+        return f"{alias}.required_group = ''", []
+    placeholders = ", ".join("?" for _ in groups)
+    return f"({alias}.required_group = '' OR {alias}.required_group IN ({placeholders}))", groups
+
+
 class Store:
     """Thread-safe / process-safe SQLite store (WAL + explicit transactions)."""
 
@@ -238,6 +256,17 @@ class Store:
                     try:
                         conn.execute(
                             "ALTER TABLE people ADD COLUMN person_id TEXT NOT NULL DEFAULT ''"
+                        )
+                    except sqlite3.OperationalError as exc:
+                        if "duplicate column name" not in str(exc).lower():
+                            raise
+                brief_cols = {
+                    row[1] for row in conn.execute("PRAGMA table_info(briefs)").fetchall()
+                }
+                if "required_group" not in brief_cols:
+                    try:
+                        conn.execute(
+                            "ALTER TABLE briefs ADD COLUMN required_group TEXT NOT NULL DEFAULT ''"
                         )
                     except sqlite3.OperationalError as exc:
                         if "duplicate column name" not in str(exc).lower():
@@ -394,6 +423,7 @@ class Store:
             schedule=ScheduleConfig.model_validate_json(row["schedule_json"]),
             lookback_days=int(row["lookback_days"]),
             archive_target=row["archive_target"],
+            required_group=str(row["required_group"] or ""),
             enabled=bool(row["enabled"]),
         )
 
@@ -404,16 +434,18 @@ class Store:
         with self.connect(immediate=True) as conn:
             for b in briefs:
                 existing = conn.execute(
-                    "SELECT id FROM briefs WHERE slug = ? AND visibility = 'curated'", (b.slug,)
+                    "SELECT id, required_group FROM briefs WHERE slug = ? AND visibility = 'curated'",
+                    (b.slug,),
                 ).fetchone()
                 bid = existing["id"] if existing else f"brief_{uuid.uuid4().hex[:12]}"
                 if existing:
+                    prev_group = str(existing["required_group"] or "")
                     conn.execute(
                         """
                         UPDATE briefs
                         SET title = ?, description = ?, archetype = ?, sources_json = ?,
                             editorial_json = ?, schedule_json = ?, lookback_days = ?,
-                            archive_target = ?, enabled = ?, updated_at = ?
+                            archive_target = ?, required_group = ?, enabled = ?, updated_at = ?
                         WHERE id = ?
                         """,
                         (
@@ -425,19 +457,29 @@ class Store:
                             b.schedule.model_dump_json(),
                             b.lookback_days,
                             b.archive_target,
+                            b.required_group,
                             int(b.enabled),
                             now,
                             bid,
                         ),
                     )
+                    if b.required_group and b.required_group != prev_group:
+                        conn.execute(
+                            """
+                            UPDATE subscriptions
+                            SET enabled = 0, updated_at = ?
+                            WHERE brief_id = ? AND enabled = 1
+                            """,
+                            (now, bid),
+                        )
                 else:
                     conn.execute(
                         """
                         INSERT INTO briefs (
                             id, slug, owner_sub, visibility, title, description, archetype,
                             sources_json, editorial_json, schedule_json, lookback_days,
-                            archive_target, enabled, created_at, updated_at
-                        ) VALUES (?, ?, NULL, 'curated', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            archive_target, required_group, enabled, created_at, updated_at
+                        ) VALUES (?, ?, NULL, 'curated', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             bid,
@@ -450,6 +492,7 @@ class Store:
                             b.schedule.model_dump_json(),
                             b.lookback_days,
                             b.archive_target,
+                            b.required_group,
                             int(b.enabled),
                             now,
                             now,
@@ -490,8 +533,8 @@ class Store:
                 INSERT INTO briefs (
                     id, slug, owner_sub, visibility, title, description, archetype,
                     sources_json, editorial_json, schedule_json, lookback_days,
-                    archive_target, enabled, created_at, updated_at
-                ) VALUES (?, ?, ?, 'personal', ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+                    archive_target, required_group, enabled, created_at, updated_at
+                ) VALUES (?, ?, ?, 'personal', ?, ?, ?, ?, ?, ?, ?, NULL, '', ?, ?, ?)
                 """,
                 (
                     bid,
@@ -544,8 +587,8 @@ class Store:
                 """
                 UPDATE briefs
                 SET title = ?, description = ?, archetype = ?, sources_json = ?,
-                    editorial_json = ?, schedule_json = ?, lookback_days = ?, enabled = ?,
-                    updated_at = ?
+                    editorial_json = ?, schedule_json = ?, lookback_days = ?,
+                    required_group = '', enabled = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -572,17 +615,22 @@ class Store:
                 raise PermissionDeniedError("cannot delete brief")
             conn.execute("DELETE FROM briefs WHERE id = ?", (brief_id,))
 
-    def get_brief(self, brief_id: str, *, viewer_sub: str | None = None) -> BriefDefinition | None:
+    def get_brief(
+        self,
+        brief_id: str,
+        *,
+        viewer_sub: str | None = None,
+        viewer_groups: frozenset[str] | None = None,
+    ) -> BriefDefinition | None:
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM briefs WHERE id = ?", (brief_id,)).fetchone()
             if row is None:
                 return None
-            if (
-                viewer_sub is not None
-                and row["visibility"] == "personal"
-                and row["owner_sub"] != viewer_sub
-            ):
-                raise PermissionDeniedError("cannot access another user's personal brief")
+            if viewer_sub is not None:
+                if row["visibility"] == "personal" and row["owner_sub"] != viewer_sub:
+                    raise PermissionDeniedError("cannot access another user's personal brief")
+                if not _group_allowed(row["required_group"], viewer_groups):
+                    return None
             return self._row_to_brief(row)
 
     def get_brief_by_slug(self, slug: str) -> BriefDefinition | None:
@@ -590,11 +638,17 @@ class Store:
             row = conn.execute("SELECT * FROM briefs WHERE slug = ?", (slug,)).fetchone()
             return self._row_to_brief(row) if row else None
 
-    def list_briefs_for_person(self, person_sub: str) -> list[dict[str, Any]]:
+    def list_briefs_for_person(
+        self,
+        person_sub: str,
+        *,
+        viewer_groups: frozenset[str] = frozenset(),
+    ) -> list[dict[str, Any]]:
         """Return curated briefs and this person's personal briefs with subscription state."""
+        grp_clause, grp_params = _group_sql_clause(viewer_groups, alias="b")
         with self.connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT b.*,
                        s.enabled AS sub_enabled,
                        s.slot_mode AS sub_slot_mode,
@@ -604,10 +658,11 @@ class Store:
                 FROM briefs b
                 LEFT JOIN subscriptions s
                   ON s.brief_id = b.id AND s.person_sub = ?
-                WHERE b.visibility = 'curated' OR b.owner_sub = ?
+                WHERE (b.visibility = 'curated' OR b.owner_sub = ?)
+                  AND {grp_clause}
                 ORDER BY b.visibility ASC, b.title ASC
                 """,
-                (person_sub, person_sub),
+                [person_sub, person_sub, *grp_params],
             ).fetchall()
             out: list[dict[str, Any]] = []
             for r in rows:
@@ -649,6 +704,7 @@ class Store:
         weekdays_only: bool = False,
         pause_until: str = "",
         skip_quiet: bool = True,
+        viewer_groups: frozenset[str] | None = None,
     ) -> None:
         now = _now_iso()
         with self.connect(immediate=True) as conn:
@@ -657,6 +713,8 @@ class Store:
                 raise StoreError("brief not found")
             if row["visibility"] == "personal" and row["owner_sub"] != person_sub:
                 raise PermissionDeniedError("cannot subscribe to another user's personal brief")
+            if not _group_allowed(row["required_group"], viewer_groups):
+                raise PermissionDeniedError("missing required group for this brief")
             conn.execute(
                 """
                 INSERT INTO subscriptions (
@@ -829,6 +887,7 @@ class Store:
         *,
         previews_per_hour: int = 6,
         daily_source_call_budget: int = 60,
+        viewer_groups: frozenset[str] | None = None,
     ) -> str:
         one_hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
         one_day_ago = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
@@ -838,12 +897,14 @@ class Store:
             b = conn.execute("SELECT * FROM briefs WHERE id = ?", (brief_id,)).fetchone()
             if b is None:
                 raise StoreError("brief not found")
+            if b["visibility"] == "personal" and b["owner_sub"] != person_sub:
+                raise PermissionDeniedError("cannot preview another user's personal brief")
+            if not _group_allowed(b["required_group"], viewer_groups):
+                raise PermissionDeniedError("missing required group for this brief")
             if self._row_to_brief(b).is_external():
                 raise StoreError(
                     "external briefs are published by their producer; view History instead"
                 )
-            if b["visibility"] == "personal" and b["owner_sub"] != person_sub:
-                raise PermissionDeniedError("cannot preview another user's personal brief")
             cnt = conn.execute(
                 """
                 SELECT COUNT(*) AS n FROM runs
@@ -938,11 +999,18 @@ class Store:
                 ),
             )
 
-    def get_run(self, run_id: str, *, viewer_sub: str | None = None) -> dict[str, Any] | None:
+    def get_run(
+        self,
+        run_id: str,
+        *,
+        viewer_sub: str | None = None,
+        viewer_groups: frozenset[str] | None = None,
+    ) -> dict[str, Any] | None:
         with self.connect() as conn:
             row = conn.execute(
                 """
-                SELECT r.*, b.visibility, b.owner_sub, b.title AS brief_title, b.archetype
+                SELECT r.*, b.visibility, b.owner_sub, b.required_group,
+                       b.title AS brief_title, b.archetype
                 FROM runs r
                 JOIN briefs b ON b.id = r.brief_id
                 WHERE r.run_id = ?
@@ -954,6 +1022,8 @@ class Store:
             if viewer_sub is not None:
                 if row["visibility"] == "personal" and row["owner_sub"] != viewer_sub:
                     raise PermissionDeniedError("cannot view another user's run")
+                if not _group_allowed(row["required_group"], viewer_groups):
+                    return None
                 if row["recipient_sub"] is not None and row["recipient_sub"] != viewer_sub:
                     raise PermissionDeniedError("cannot view another user's run")
                 if row["trigger"] == "preview" and row["requested_by"] not in (None, viewer_sub):
@@ -961,10 +1031,24 @@ class Store:
             return dict(row)
 
     def latest_run_for_brief(
-        self, brief_id: str, *, viewer_sub: str | None = None
+        self,
+        brief_id: str,
+        *,
+        viewer_sub: str | None = None,
+        viewer_groups: frozenset[str] | None = None,
     ) -> dict[str, Any] | None:
         with self.connect() as conn:
             if viewer_sub is not None:
+                brief_row = conn.execute(
+                    "SELECT visibility, owner_sub, required_group FROM briefs WHERE id = ?",
+                    (brief_id,),
+                ).fetchone()
+                if brief_row is None:
+                    return None
+                if brief_row["visibility"] == "personal" and brief_row["owner_sub"] != viewer_sub:
+                    return None
+                if not _group_allowed(brief_row["required_group"], viewer_groups):
+                    return None
                 row = conn.execute(
                     """
                     SELECT * FROM runs
@@ -987,11 +1071,25 @@ class Store:
             return dict(row) if row else None
 
     def latest_rendered_run_for_brief(
-        self, brief_id: str, *, viewer_sub: str | None = None
+        self,
+        brief_id: str,
+        *,
+        viewer_sub: str | None = None,
+        viewer_groups: frozenset[str] | None = None,
     ) -> dict[str, Any] | None:
         """Return the newest run with rendered HTML visible to viewer_sub (includes own previews)."""
         with self.connect() as conn:
             if viewer_sub is not None:
+                brief_row = conn.execute(
+                    "SELECT visibility, owner_sub, required_group FROM briefs WHERE id = ?",
+                    (brief_id,),
+                ).fetchone()
+                if brief_row is None:
+                    return None
+                if brief_row["visibility"] == "personal" and brief_row["owner_sub"] != viewer_sub:
+                    return None
+                if not _group_allowed(brief_row["required_group"], viewer_groups):
+                    return None
                 row = conn.execute(
                     """
                     SELECT * FROM runs
@@ -1018,10 +1116,25 @@ class Store:
             return dict(row) if row else None
 
     def gauge_history(
-        self, brief_id: str, *, viewer_sub: str | None = None, limit: int = 30
+        self,
+        brief_id: str,
+        *,
+        viewer_sub: str | None = None,
+        viewer_groups: frozenset[str] | None = None,
+        limit: int = 30,
     ) -> list[dict[str, Any]]:
         with self.connect() as conn:
             if viewer_sub is not None:
+                brief_row = conn.execute(
+                    "SELECT visibility, owner_sub, required_group FROM briefs WHERE id = ?",
+                    (brief_id,),
+                ).fetchone()
+                if brief_row is None:
+                    return []
+                if brief_row["visibility"] == "personal" and brief_row["owner_sub"] != viewer_sub:
+                    return []
+                if not _group_allowed(brief_row["required_group"], viewer_groups):
+                    return []
                 rows = conn.execute(
                     """
                     SELECT run_id, created_at, gauge_state, gauge_direction, subject, brief_json
@@ -1052,13 +1165,16 @@ class Store:
         brief_slug: str | None = None,
         include_previews: bool = False,
         limit: int = 20,
+        viewer_groups: frozenset[str] = frozenset(),
     ) -> list[dict[str, Any]]:
         """List recent runs visible to `person_sub` (curated + own personal briefs)."""
+        grp_clause, grp_params = _group_sql_clause(viewer_groups, alias="b")
         clauses = [
             "(b.visibility = 'curated' OR b.owner_sub = ?)",
+            grp_clause,
             "(r.recipient_sub IS NULL OR r.recipient_sub = ?)",
         ]
-        params: list[Any] = [person_sub, person_sub]
+        params: list[Any] = [person_sub, *grp_params, person_sub]
         if not include_previews:
             clauses.append("r.trigger != 'preview'")
         else:
@@ -1088,17 +1204,20 @@ class Store:
         *,
         brief_slug: str | None = None,
         limit: int = 15,
+        viewer_groups: frozenset[str] = frozenset(),
     ) -> list[dict[str, Any]]:
         """Case-insensitive substring search across past report subjects, markdown, and JSON."""
         needle = f"%{query.strip().lower()}%"
+        grp_clause, grp_params = _group_sql_clause(viewer_groups, alias="b")
         clauses = [
             "(b.visibility = 'curated' OR b.owner_sub = ?)",
+            grp_clause,
             "(r.recipient_sub IS NULL OR r.recipient_sub = ?)",
             "r.trigger != 'preview'",
             "r.state IN ('completed', 'quiet')",
             "(LOWER(r.subject) LIKE ? OR LOWER(COALESCE(r.rendered_md, '')) LIKE ? OR LOWER(COALESCE(r.brief_json, '')) LIKE ?)",
         ]
-        params: list[Any] = [person_sub, person_sub, needle, needle, needle]
+        params: list[Any] = [person_sub, *grp_params, person_sub, needle, needle, needle]
         if brief_slug:
             clauses.append("b.slug = ?")
             params.append(brief_slug.strip().lower())
@@ -1310,20 +1429,25 @@ class Store:
             return dict(row)
 
     def recent_deliveries_for_person(
-        self, person_sub: str, *, limit: int = 30
+        self,
+        person_sub: str,
+        *,
+        limit: int = 30,
+        viewer_groups: frozenset[str] = frozenset(),
     ) -> list[dict[str, Any]]:
+        grp_clause, grp_params = _group_sql_clause(viewer_groups, alias="b")
         with self.connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT d.*, r.subject, r.n_new, r.gauge_state, r.gauge_direction,
                        b.title AS brief_title, b.id AS brief_id, b.archetype
                 FROM deliveries d
                 JOIN runs r ON r.run_id = d.run_id
                 JOIN briefs b ON b.id = r.brief_id
-                WHERE d.person_sub = ?
+                WHERE d.person_sub = ? AND {grp_clause}
                 ORDER BY d.created_at DESC LIMIT ?
                 """,
-                (person_sub, limit),
+                [person_sub, *grp_params, limit],
             ).fetchall()
             return [dict(r) for r in rows]
 

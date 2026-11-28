@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.10.1] - 2026-11-28
+
+### Fixed
+
+- Preserve allowlisted local return paths (`/connections/runs/<id>` and `/?view=...`) across OIDC sign-in redirects via a short-lived `HttpOnly` return cookie so clicking a preview or history run after session expiry returns directly to that run.
+- Set `X-Frame-Options: SAMEORIGIN` on `/connections/runs/<id>/content` so OIDC response middleware does not inject `X-Frame-Options: DENY` onto the same-origin brief iframe.
+- Handle HTTP `401` and non-OK responses during live preview and AI builder polling in `app.js` instead of spinning until timeout.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `0.10.0`.
+
 ## [0.10.0] - 2026-11-27
 
 ### Added

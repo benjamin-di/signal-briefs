@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.17.1] - 2026-11-28
+
+### Fixed
+
+- Reconcile `possibly_sent` deliveries via the narrow bot-only `mail_sent_delivery_keys` MCP tool (falling back to `mail_search`/`mail_get` only on unknown-tool error) and log structured warnings on RPC/tool errors.
+- Preserve `possibly_sent` across all four `BriefWorker` send paths whenever `mail_sink.send()` raises an unclassified exception or `finalize_delivery(state="sent")` fails, preventing false downgrades to replayable `failed` rows; widen `SMTPSink` send guard to `(OSError, smtplib.SMTPException)`.
+- Enforce strict `YYYY-MM-DD` ISO date validation on `pause_until` and `global_pause_until` at the `Store` boundary and parse dates defensively in `subscriber_should_receive()`.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `0.17.0`; no SQLite schema changes.
+
 ## [0.17.0] - 2026-11-28
 
 ### Added

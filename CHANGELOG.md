@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.17.0] - 2026-11-28
+
+### Added
+
+- Centralized subscriber gating (`subscriber_should_receive`) exposed on `GET /internal/external/{slug}/subscribers` (`eligible`, `reason`, `schedule_hour`) and enforced authoritatively on `POST /internal/external/{slug}/publish` (recording `suppressed` deliveries when gated).
+- Filesystem-backed external run attachments (`/data/attachments/<run_id>/` + additive `run_attachments` table, pruned after 14 days for terminal deliveries) and `GET /internal/external/{slug}/deliveries/{delivery_key}` status readback.
+- Concurrent `BriefWorker` loops (`_delivery_loop` for external deliveries, `not_submitted` backoff retries, immediate polls, and batched SentItems reconciliation; `_scheduler_loop` for slot synthesis, manual runs, previews, and AI Builder jobs).
+- Static per-source field table (`SOURCE_KIND_META`) driving progressive Web UI field visibility, AI Brief Builder support for `newsclip` and `podcast`, History tab `Retry` action for failed deliveries, and MCP parity (`briefs_list` schedule/cadence metadata, multi-slot minutes/lookback/gauge CRUD, `briefs_read_report` sample fallback, `briefs_trigger`, `briefs_resend`).
+
+### Fixed
+
+- `NewsclipAdapter` wire contract: sends resolved `person_id` for `X-Fleet-Person`, `filters.published_after`, and parses `result.results[].{headline,provider,published}`.
+- `MCPMailSink` strict 3-state classification (`sent` / `MailNotSent` / `SendOutcomeUnknown`) and fail-closed attachment validation (never silently drops oversized attachments).
+- Startup `reap_stale_running()` frees uncommitted scheduled `slot_key` rows (zero delivery rows) so restarts inside `grace_minutes` re-claim without losing a brief.
+
+### Upgrade
+
+- Action required: None; `run_attachments` and additive `deliveries.{retryable,retry_count,next_retry_at}` columns are created idempotently on startup.
+- Rollback: Compatible with `0.16.0` (`make rollback-check` verified; additive table and defaulted columns only, no `CHECK` constraint changes).
+
 ## [0.16.0] - 2026-11-28
 
 ### Added

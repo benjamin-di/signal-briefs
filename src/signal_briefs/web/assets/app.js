@@ -283,6 +283,10 @@
       document.querySelectorAll("[data-source-field]").forEach((el) => {
         el.hidden = !active.has(el.dataset.sourceField || "");
       });
+      const dmode = document.getElementById("b-dmode");
+      if (dmode && !active.has("delivery_mode")) {
+        dmode.value = "slots";
+      }
     };
     kindSelect.addEventListener("change", syncSourceFields);
     syncSourceFields();

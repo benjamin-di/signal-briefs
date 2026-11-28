@@ -346,13 +346,18 @@ class MCPMailSink:
                         return val
         return str(msg.get("delivery_key") or "").strip()
 
-    async def lookup_sent(self, *, delivery_key: str) -> str | None:
-        """Best-effort SentItems reconciliation for `possibly_sent` deliveries.
+    async def lookup_sent_batch(self, *, delivery_keys: list[str]) -> dict[str, str]:
+        """Batch SentItems reconciliation for `possibly_sent` deliveries.
 
-        Returns the internet_message_id when positive SentItems evidence matches
-        `delivery_key`, or None if not found or if the bearer lacks search/get scope.
+        Scans recent SentItems once (1 `mail_search` + up to 15 `mail_get` calls)
+        and returns `{original_delivery_key: internet_message_id}` for every key
+        with positive SentItems evidence.
         """
-        wire_key = self._wire_delivery_key(delivery_key)
+        if not delivery_keys:
+            return {}
+        wire_to_orig = {self._wire_delivery_key(k): k for k in delivery_keys}
+        remaining = set(wire_to_orig)
+        found: dict[str, str] = {}
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
@@ -383,6 +388,14 @@ class MCPMailSink:
                 return None
             return self._extract_tool_payload(result)
 
+        def _msg_id(msg: dict[str, Any], fallback: str) -> str:
+            return str(
+                msg.get("internet_message_id")
+                or msg.get("internetMessageId")
+                or msg.get("id")
+                or fallback
+            )
+
         try:
             async with httpx.AsyncClient(timeout=20.0, transport=self._transport) as client:
                 raw = await _rpc(
@@ -394,42 +407,50 @@ class MCPMailSink:
                         "limit": 25,
                         "include_body": False,
                     },
-                    f"reconcile-search-{wire_key}",
+                    "reconcile-search-batch",
                 )
                 if isinstance(raw, list):
                     messages = raw
                 elif isinstance(raw, dict):
                     messages = raw.get("messages") or raw.get("items") or raw.get("result") or []
                 else:
-                    return None
+                    return {}
                 if not isinstance(messages, list):
-                    return None
+                    return {}
 
                 to_fetch: list[str] = []
                 for msg in messages:
                     if not isinstance(msg, dict):
                         continue
                     found_key = self._extract_delivery_key_from_message(msg)
-                    if found_key == wire_key:
-                        return str(msg.get("internet_message_id") or msg.get("id") or wire_key)
-                    if not found_key and msg.get("id"):
+                    if found_key in remaining:
+                        found[wire_to_orig[found_key]] = _msg_id(msg, found_key)
+                        remaining.discard(found_key)
+                    elif not found_key and msg.get("id"):
                         to_fetch.append(str(msg["id"]))
 
                 for idx, mid in enumerate(to_fetch[:15]):
+                    if not remaining:
+                        break
                     detail = await _rpc(
                         client,
                         "mail_get",
-                        {"mailbox": "bot", "message_id": mid, "include_body": False},
-                        f"reconcile-get-{wire_key}-{idx}",
+                        {"mailbox": "bot", "message_id": mid},
+                        f"reconcile-get-batch-{idx}",
                     )
                     if isinstance(detail, dict):
-                        if self._extract_delivery_key_from_message(detail) == wire_key:
-                            return str(
-                                detail.get("internet_message_id") or detail.get("id") or wire_key
-                            )
+                        found_key = self._extract_delivery_key_from_message(detail)
+                        if found_key in remaining:
+                            found[wire_to_orig[found_key]] = _msg_id(detail, found_key)
+                            remaining.discard(found_key)
         except (httpx.HTTPError, ValueError):
-            return None
-        return None
+            return found
+        return found
+
+    async def lookup_sent(self, *, delivery_key: str) -> str | None:
+        """Best-effort SentItems reconciliation for a single `possibly_sent` delivery."""
+        res = await self.lookup_sent_batch(delivery_keys=[delivery_key])
+        return res.get(delivery_key)
 
 
 def build_mail_sink(settings: MailSettings) -> DeliverySink:

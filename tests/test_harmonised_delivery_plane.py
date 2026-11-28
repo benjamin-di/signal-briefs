@@ -475,8 +475,9 @@ async def test_review_hardening_invariants(tmp_path: Path) -> None:
                 to="a@example.test", subject="S", html_body="<p>x</p>", delivery_key="k1"
             )
 
-    # 3. lookup_sent handles list response from mail_search + mail_get lookup
+    # 3. lookup_sent_batch handles list mail_search + strict mail_get args + camelCase internetMessageId
     wire_key = MCPMailSink._wire_delivery_key("r9:u1")
+    get_arg_keys: list[set[str]] = []
 
     def search_and_get(req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content.decode())
@@ -492,6 +493,7 @@ async def test_review_hardening_invariants(tmp_path: Path) -> None:
                     },
                 },
             )
+        get_arg_keys.append(set(body["params"]["arguments"].keys()))
         return httpx.Response(
             200,
             json={
@@ -500,7 +502,7 @@ async def test_review_hardening_invariants(tmp_path: Path) -> None:
                 "result": {
                     "structuredContent": {
                         "id": "msg-42",
-                        "internet_message_id": "<msg-42@test>",
+                        "internetMessageId": "<msg-42@test>",
                         "delivery_key": wire_key,
                     }
                 },
@@ -511,7 +513,10 @@ async def test_review_hardening_invariants(tmp_path: Path) -> None:
         MailSettings(sink="mcp_mail", mcp_url="http://mail.test/mcp", mcp_bearer_token="t"),
         transport=httpx.MockTransport(search_and_get),
     )
-    assert await sink_get.lookup_sent(delivery_key="r9:u1") == "<msg-42@test>"
+    assert await sink_get.lookup_sent_batch(delivery_keys=["r9:u1", "r9:missing"]) == {
+        "r9:u1": "<msg-42@test>"
+    }
+    assert get_arg_keys == [{"mailbox", "message_id"}]
 
     # 4. briefs_trigger refuses curated briefs (personal-only)
     mcp = create_mcp(settings, store)

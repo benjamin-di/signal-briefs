@@ -968,21 +968,34 @@ class BriefWorker:
 
     async def reconcile_possibly_sent(self) -> int:
         """Promote `possibly_sent` deliveries to `sent` when SentItems proves delivery."""
-        lookup = getattr(self.mail_sink, "lookup_sent", None)
-        if lookup is None:
+        rows = self.store.list_possibly_sent_deliveries(limit=20)
+        if not rows:
             return 0
-        reconciled = 0
-        for row in self.store.list_possibly_sent_deliveries(limit=20):
-            dkey = str(row["delivery_key"])
+        keys = [str(r["delivery_key"]) for r in rows]
+        lookup_batch = getattr(self.mail_sink, "lookup_sent_batch", None)
+        found: dict[str, str] = {}
+        if lookup_batch is not None:
             try:
-                mail_id = await lookup(delivery_key=dkey)
+                found = await lookup_batch(delivery_keys=keys)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("delivery.reconcile_error key=%s err=%s", dkey, exc)
-                continue
-            if mail_id:
-                self.store.finalize_delivery(delivery_key=dkey, state="sent", mail_id=mail_id)
-                logger.info("delivery.reconciled_sent key=%s mail_id=%s", dkey, mail_id)
-                reconciled += 1
+                logger.warning("delivery.reconcile_batch_error err=%s", exc)
+                return 0
+        else:
+            lookup = getattr(self.mail_sink, "lookup_sent", None)
+            if lookup is None:
+                return 0
+            for dkey in keys:
+                try:
+                    mail_id = await lookup(delivery_key=dkey)
+                    if mail_id:
+                        found[dkey] = str(mail_id)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("delivery.reconcile_error key=%s err=%s", dkey, exc)
+        reconciled = 0
+        for dkey, mail_id in found.items():
+            self.store.finalize_delivery(delivery_key=dkey, state="sent", mail_id=mail_id)
+            logger.info("delivery.reconciled_sent key=%s mail_id=%s", dkey, mail_id)
+            reconciled += 1
         return reconciled
 
     async def _delivery_loop(self, stop: asyncio.Event, *, poll_seconds: float) -> None:

@@ -1030,7 +1030,9 @@ def create_app(
                 slots.append(
                     ScheduleSlot(key="slot_b", hour=h2, minute=0, label="PM" if h2 >= 12 else "AM")
                 )
-        delivery_mode = str(form.get("delivery_mode") or "slots").strip()
+        delivery_mode = (
+            str(form.get("delivery_mode") or "slots").strip() if kind == "podcast" else "slots"
+        )
         if delivery_mode not in {"slots", "immediate"}:
             raise ValueError(f"invalid delivery_mode: {delivery_mode}")
         attach_transcript = form.get("attach_transcript") is not None

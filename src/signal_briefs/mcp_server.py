@@ -508,35 +508,41 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
             ZoneInfo(timezone_name)
         except (ValueError, ZoneInfoNotFoundError) as exc:
             raise ToolError(f"Invalid timezone: {timezone_name}") from exc
-        if slots is not None:
-            if not (1 <= len(slots) <= 4):
-                raise ToolError("slots must contain between 1 and 4 entries.")
-            parsed_slots = [
-                ScheduleSlot(
-                    key=str(
-                        s.get("key")
-                        or ("slot_a" if idx == 0 else "slot_b" if idx == 1 else f"slot_{idx + 1}")
-                    ),
-                    hour=int(s["hour"]),
-                    minute=int(s.get("minute", 0)),
-                    label=str(s.get("label") or ("AM" if int(s["hour"]) < 12 else "PM")),
-                )
-                for idx, s in enumerate(slots)
-            ]
-        else:
-            hours = fire_hours or [19]
-            if not (1 <= len(hours) <= 2):
-                raise ToolError("fire_hours must contain 1 or 2 hours.")
-            parsed_slots = [
-                ScheduleSlot(
-                    key="slot_a" if idx == 0 else "slot_b",
-                    hour=h,
-                    minute=0,
-                    label="AM" if h < 12 else "PM",
-                )
-                for idx, h in enumerate(hours)
-            ]
         try:
+            if slots is not None:
+                if not (1 <= len(slots) <= 4):
+                    raise ValueError("slots must contain between 1 and 4 entries.")
+                parsed_slots = [
+                    ScheduleSlot(
+                        key=str(
+                            s.get("key")
+                            or (
+                                "slot_a"
+                                if idx == 0
+                                else "slot_b"
+                                if idx == 1
+                                else f"slot_{idx + 1}"
+                            )
+                        ),
+                        hour=int(s["hour"]),
+                        minute=int(s.get("minute", 0)),
+                        label=str(s.get("label") or ("AM" if int(s["hour"]) < 12 else "PM")),
+                    )
+                    for idx, s in enumerate(slots)
+                ]
+            else:
+                hours = fire_hours or [19]
+                if not (1 <= len(hours) <= 2):
+                    raise ValueError("fire_hours must contain 1 or 2 hours.")
+                parsed_slots = [
+                    ScheduleSlot(
+                        key="slot_a" if idx == 0 else "slot_b",
+                        hour=h,
+                        minute=0,
+                        label="AM" if h < 12 else "PM",
+                    )
+                    for idx, h in enumerate(hours)
+                ]
             if sources is not None:
                 parsed_sources = [SourceSpec.model_validate(s) for s in sources]
             else:
@@ -594,7 +600,14 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                 max_handles=settings.quotas.max_handles_per_brief,
                 max_queries=settings.quotas.max_queries_per_brief,
             )
-        except (ValueError, StoreError, QuotaExceededError) as exc:
+        except (
+            ValueError,
+            KeyError,
+            TypeError,
+            AttributeError,
+            StoreError,
+            QuotaExceededError,
+        ) as exc:
             raise ToolError(str(exc)) from exc
         return {"ok": True, "brief": created.model_dump(mode="json")}
 
@@ -757,7 +770,15 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                 max_handles=settings.quotas.max_handles_per_brief,
                 max_queries=settings.quotas.max_queries_per_brief,
             )
-        except (PermissionDeniedError, QuotaExceededError, StoreError, ValueError) as exc:
+        except (
+            PermissionDeniedError,
+            QuotaExceededError,
+            StoreError,
+            ValueError,
+            KeyError,
+            TypeError,
+            AttributeError,
+        ) as exc:
             raise ToolError(str(exc)) from exc
         return {"ok": True, "brief": saved.model_dump(mode="json")}
 

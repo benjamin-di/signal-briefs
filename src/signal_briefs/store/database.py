@@ -1460,7 +1460,7 @@ class Store:
             return []
         base_dir = self._attachments_dir().resolve()
         run_dir = (base_dir / run_id).resolve()
-        if not run_dir.is_relative_to(base_dir):
+        if run_dir == base_dir or not run_dir.is_relative_to(base_dir):
             raise StoreError("invalid attachment directory")
         run_dir.mkdir(parents=True, exist_ok=True)
         saved: list[dict[str, Any]] = []
@@ -1569,7 +1569,7 @@ class Store:
         removed = 0
         for rid in run_ids:
             run_dir = (base_dir / rid).resolve()
-            if run_dir.is_relative_to(base_dir) and run_dir.is_dir():
+            if run_dir != base_dir and run_dir.is_relative_to(base_dir) and run_dir.is_dir():
                 shutil.rmtree(run_dir, ignore_errors=True)
                 removed += 1
         return removed

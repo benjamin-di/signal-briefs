@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.14.0] - 2026-11-28
+
+### Added
+
+- Request-scoped `required_group` access control on curated briefs (`BriefDefinition.required_group` + additive `briefs.required_group` SQLite migration) enforced fail-closed across Web UI (live OIDC `groups`) and MCP (configurable `X-Fleet-Groups` header, zero DB group cache).
+- Disabling pre-existing active subscriptions in `sync_curated_briefs` whenever a curated brief adds or changes `required_group`.
+
+### Upgrade
+
+- Action required: None; `briefs.required_group` is added idempotently under `BEGIN IMMEDIATE` on startup.
+- Rollback: Compatible with `0.13.0` (`make rollback-check` verified). Remove any `required_group`-gated brief from `curated.toml` and SQLite before downgrading to `0.13.0`.
+
 ## [0.13.0] - 2026-11-28
 
 ### Added

@@ -1,14 +1,20 @@
 {
   "schema": 1,
-  "version": "0.10.1",
+  "version": "0.11.0",
   "state": {
-    "change": "none",
-    "from": null,
-    "to": null
+    "change": "compatible",
+    "from": "0.10.1",
+    "to": "0.11.0",
+    "rollback_versions": ["0.10.1"]
   },
   "configuration": {
-    "change": "none",
-    "from": null,
-    "to": null
+    "change": "compatible",
+    "from": "0.10.1",
+    "to": "0.11.0",
+    "rollback_versions": ["0.10.1"]
+  },
+  "rollback_check": {
+    "command": ["make", "rollback-check"],
+    "receipt": ".artifacts/rollback-check.json"
   }
 }

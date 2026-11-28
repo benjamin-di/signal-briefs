@@ -1,4 +1,4 @@
-.PHONY: bootstrap check test ci-check
+.PHONY: bootstrap check test ci-check rollback-check
 
 JUNIT_XML ?=
 
@@ -22,3 +22,6 @@ ci-check: bootstrap
 	mkdir -p reports/junit
 	$(MAKE) check JUNIT_XML=reports/junit/check.xml
 	test -s reports/junit/check.xml
+
+rollback-check:
+	uv run --locked python scripts/rollback-check.py

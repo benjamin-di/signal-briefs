@@ -57,7 +57,7 @@ _BRIEF_CONTENT_CSP = (
 )
 
 _SAFE_RETURN_PATH_RE = re.compile(
-    r"^(/connections/runs/[A-Za-z0-9_-]{1,64}|/\?view=(briefs|new|history|settings))$"
+    r"^(/connections/runs/[A-Za-z0-9_-]{1,64}|/connections/briefs/[A-Za-z0-9_-]{1,64}/sample|/\?view=(briefs|new|history|settings))$"
 )
 
 
@@ -344,6 +344,7 @@ def create_app(
 
         curated_cards: list[str] = []
         personal_cards: list[str] = []
+        sample_brief_ids = store.brief_ids_with_samples()
 
         for item in entries:
             b: BriefDefinition = item["brief"]
@@ -451,6 +452,8 @@ def create_app(
             preview_action = (
                 f'<a class="button secondary btn-sm" href="/connections/runs/{html.escape(str(latest_rendered["run_id"]), quote=True)}">Preview</a>'
                 if latest_rendered
+                else f'<a class="button secondary btn-sm" href="/connections/briefs/{html.escape(b.id, quote=True)}/sample">Preview</a>'
+                if is_external and b.id in sample_brief_ids
                 else ""
                 if is_external
                 else f'<button type="button" class="button secondary btn-sm" data-preview-brief="{html.escape(b.id, quote=True)}">Preview</button>'
@@ -1274,6 +1277,76 @@ def create_app(
             },
         )
 
+    async def read_brief_sample(request: Request) -> Response:
+        res = _require_auth(request)
+        if isinstance(res, Response):
+            return res
+        ident, person = res
+        viewer_groups = _extract_groups(ident)
+        account_label = str(person.get("display_name") or person.get("email") or ident["sub"])
+        current_suite = _current_suite(request, ident, account_label)
+        brief_id = request.path_params["brief_id"]
+        try:
+            sample = store.get_brief_sample(
+                brief_id, viewer_sub=str(person["subject"]), viewer_groups=viewer_groups
+            )
+        except PermissionDeniedError:
+            return JSONResponse({"error": "forbidden"}, status_code=403)
+        if sample is None:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        content_url = f"/connections/briefs/{html.escape(brief_id, quote=True)}/sample/content"
+        meta_bits = [
+            bit
+            for bit in (
+                str(sample.get("subject") or ""),
+                "Example layout using synthetic data — your real runs will appear here once delivered.",
+            )
+            if bit
+        ]
+        body = (
+            f'<div class="card-head">{badge("Sample preview", "info")}</div>'
+            f'<p class="muted small">{html.escape(" · ".join(meta_bits))}</p>'
+            f'<iframe class="brief-frame" sandbox="" src="{content_url}" title="Sample brief preview"></iframe>'
+            '<div class="actions">'
+            '<a class="button secondary" href="/?view=briefs">← Back to Briefs</a>'
+            "</div>"
+        )
+        return _hub_html(
+            hub_page(
+                str(sample["brief_title"]),
+                body,
+                active_view="briefs",
+                account_label=account_label,
+                suite=current_suite,
+            )
+        )
+
+    async def read_brief_sample_content(request: Request) -> Response:
+        res = _require_auth(request)
+        if isinstance(res, Response):
+            return res
+        ident, person = res
+        viewer_groups = _extract_groups(ident)
+        brief_id = request.path_params["brief_id"]
+        try:
+            sample = store.get_brief_sample(
+                brief_id, viewer_sub=str(person["subject"]), viewer_groups=viewer_groups
+            )
+        except PermissionDeniedError:
+            return JSONResponse({"error": "forbidden"}, status_code=403)
+        if sample is None or not sample.get("rendered_html"):
+            return JSONResponse({"error": "not found"}, status_code=404)
+        return HTMLResponse(
+            str(sample["rendered_html"]),
+            status_code=200,
+            headers={
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-Frame-Options": "SAMEORIGIN",
+                "Content-Security-Policy": _BRIEF_CONTENT_CSP,
+            },
+        )
+
     async def enqueue_builder(request: Request) -> Response:
         if err := _check_post(request):
             return err
@@ -1491,6 +1564,54 @@ def create_app(
             return JSONResponse({"error": str(exc)}, status_code=403)
         return JSONResponse({"ok": True, **result})
 
+    async def internal_external_sample(request: Request) -> Response:
+        slug = str(request.path_params["slug"]).strip().lower()
+        if err := _authorize_publisher(request, slug):
+            return err
+        brief = store.get_brief_by_slug(slug)
+        if brief is None or not brief.is_external():
+            return JSONResponse({"error": "external brief not found"}, status_code=404)
+        content_len_hdr = request.headers.get("content-length")
+        if content_len_hdr:
+            try:
+                if int(content_len_hdr) > _MAX_PUBLISH_BODY_BYTES:
+                    return JSONResponse({"error": "payload too large"}, status_code=413)
+            except ValueError:
+                return JSONResponse({"error": "invalid content-length"}, status_code=400)
+        buf = bytearray()
+        async for chunk in request.stream():
+            buf.extend(chunk)
+            if len(buf) > _MAX_PUBLISH_BODY_BYTES:
+                return JSONResponse({"error": "payload too large"}, status_code=413)
+        try:
+            payload = json.loads(buf.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return JSONResponse({"error": "invalid JSON"}, status_code=400)
+        if not isinstance(payload, dict):
+            return JSONResponse({"error": "payload must be a JSON object"}, status_code=400)
+        for req_field in ("subject", "rendered_html"):
+            if not isinstance(payload.get(req_field), str):
+                return JSONResponse(
+                    {"error": f"{req_field} must be a non-empty string"},
+                    status_code=400,
+                )
+        subject = payload["subject"].strip()
+        rendered_html = payload["rendered_html"]
+        if not subject or not rendered_html.strip():
+            return JSONResponse(
+                {"error": "subject and rendered_html are required"},
+                status_code=400,
+            )
+        try:
+            result = store.upsert_brief_sample(
+                brief.id,
+                subject=subject,
+                rendered_html=rendered_html,
+            )
+        except StoreError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse({"ok": True, "slug": brief.slug, **result})
+
     routes: list[Any] = [
         Route("/", connections_home, methods=["GET"]),
         Route("/health", health, methods=["GET"]),
@@ -1504,6 +1625,11 @@ def create_app(
             internal_external_publish,
             methods=["POST"],
         ),
+        Route(
+            "/internal/external/{slug}/sample",
+            internal_external_sample,
+            methods=["PUT"],
+        ),
         Route("/connections", legacy_connections_redirect, methods=["GET"]),
         Route("/connections/", legacy_connections_redirect, methods=["GET"]),
         Route("/connections/assets/{name}", serve_asset, methods=["GET"]),
@@ -1512,6 +1638,12 @@ def create_app(
         Route("/connections/briefs/{brief_id}", update_brief, methods=["POST"]),
         Route("/connections/briefs/{brief_id}/delete", delete_brief, methods=["POST"]),
         Route("/connections/briefs/{brief_id}/preview", enqueue_preview, methods=["POST"]),
+        Route("/connections/briefs/{brief_id}/sample", read_brief_sample, methods=["GET"]),
+        Route(
+            "/connections/briefs/{brief_id}/sample/content",
+            read_brief_sample_content,
+            methods=["GET"],
+        ),
         Route("/connections/runs/{run_id}", read_run, methods=["GET"]),
         Route("/connections/runs/{run_id}/content", read_run_content, methods=["GET"]),
         Route("/connections/builder", enqueue_builder, methods=["POST"]),

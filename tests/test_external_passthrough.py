@@ -807,3 +807,212 @@ def test_schedule_config_custom_ux_and_validation(tmp_path: Path) -> None:
 
     home_after = client.get("/")
     assert 'value="slot_b" checked' in home_after.text
+
+
+def test_external_sample_preview_api_viewer_gating_and_fallback(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    store = Store(settings.db_path)
+    pn, _alerts = _seed_external_briefs(store)
+    gated = BriefDefinition(
+        slug="earnings-brief",
+        title="Gated External",
+        description="Group-restricted external brief.",
+        visibility=Visibility.CURATED,
+        archetype=Archetype.TOPIC,
+        required_group="vip-group",
+        sources=[SourceSpec(kind="external", per_person=True)],
+        schedule=ScheduleConfig(timezone="UTC", mode="immediate"),
+    )
+    store.sync_curated_briefs([pn, _alerts, gated])
+    saved_gated = store.get_brief_by_slug("earnings-brief")
+    assert saved_gated is not None
+
+    store.upsert_person("alice", email="alice@example.test", display_name="Alice")
+    store.upsert_person("bob", email="bob@example.test", display_name="Bob")
+
+    alice_app = create_app(
+        settings,
+        store,
+        identity_override=lambda _req: {
+            "sub": "alice",
+            "email": "alice@example.test",
+            "name": "Alice",
+            "groups": ["vip-group"],
+        },
+    )
+    alice_client = TestClient(alice_app, base_url="https://briefs.example.test")
+
+    bob_app = create_app(
+        settings,
+        store,
+        identity_override=lambda _req: {
+            "sub": "bob",
+            "email": "bob@example.test",
+            "name": "Bob",
+            "groups": [],
+        },
+    )
+    bob_client = TestClient(bob_app, base_url="https://briefs.example.test")
+
+    # Before sample exists: no Preview link on external card, /sample returns 404
+    home_empty = alice_client.get("/")
+    assert home_empty.status_code == 200
+    assert f"/connections/briefs/{pn.id}/sample" not in home_empty.text
+    assert alice_client.get(f"/connections/briefs/{pn.id}/sample").status_code == 404
+    assert alice_client.get(f"/connections/briefs/{pn.id}/sample/content").status_code == 404
+
+    # Auth & validation guards on PUT /internal/external/{slug}/sample
+    assert alice_client.put("/internal/external/portfolio-news/sample", json={}).status_code == 401
+    assert (
+        alice_client.put(
+            "/internal/external/earnings-brief/sample",
+            headers={"Authorization": f"Bearer {_TOKEN_PN}"},
+            json={"subject": "S", "rendered_html": "<p>x</p>"},
+        ).status_code
+        == 403
+    )
+    assert (
+        alice_client.put(
+            "/internal/external/portfolio-news/sample",
+            headers={"Authorization": f"Bearer {_TOKEN_PN}"},
+            json={"subject": "", "rendered_html": "<p>x</p>"},
+        ).status_code
+        == 400
+    )
+    assert (
+        alice_client.put(
+            "/internal/external/portfolio-news/sample",
+            headers={"Authorization": f"Bearer {_TOKEN_PN}"},
+            json={"subject": "Too big", "rendered_html": "x" * (2 * 1024 * 1024 + 10)},
+        ).status_code
+        == 413
+    )
+
+    # Valid sample upsert + overwrite idempotency
+    put1 = alice_client.put(
+        "/internal/external/portfolio-news/sample",
+        headers={"Authorization": f"Bearer {_TOKEN_PN}"},
+        json={
+            "subject": "Sample Portfolio News v1",
+            "rendered_html": "<html><body><h1>Synthetic Sample v1</h1></body></html>",
+        },
+    )
+    assert put1.status_code == 200
+    assert put1.json()["ok"] is True
+    assert put1.json()["slug"] == "portfolio-news"
+
+    put2 = alice_client.put(
+        "/internal/external/portfolio-news/sample",
+        headers={"Authorization": f"Bearer {_TOKEN_PN}"},
+        json={
+            "subject": "Sample Portfolio News v2",
+            "rendered_html": "<html><body><h1>Synthetic Sample v2</h1></body></html>",
+        },
+    )
+    assert put2.status_code == 200
+    assert put2.json()["subject"] == "Sample Portfolio News v2"
+
+    # Push sample for group-gated brief too
+    put_gated = alice_client.put(
+        "/internal/external/earnings-brief/sample",
+        headers={"Authorization": f"Bearer {_TOKEN_EARN}"},
+        json={
+            "subject": "Sample Gated Brief",
+            "rendered_html": "<html><body><p>VIP Synthetic Sample</p></body></html>",
+        },
+    )
+    assert put_gated.status_code == 200
+
+    # Card now shows Preview link to /sample, while still saying "No runs yet"
+    home_with_sample = alice_client.get("/")
+    assert home_with_sample.status_code == 200
+    assert f'href="/connections/briefs/{pn.id}/sample">Preview</a>' in home_with_sample.text
+    assert "No runs yet" in home_with_sample.text
+
+    # Viewer renders Sample preview badge + sandboxed iframe; /content has _BRIEF_CONTENT_CSP
+    viewer = alice_client.get(f"/connections/briefs/{pn.id}/sample")
+    assert viewer.status_code == 200
+    assert "Sample preview" in viewer.text
+    assert 'sandbox=""' in viewer.text
+    assert f"/connections/briefs/{pn.id}/sample/content" in viewer.text
+    content = alice_client.get(f"/connections/briefs/{pn.id}/sample/content")
+    assert content.status_code == 200
+    assert "Synthetic Sample v2" in content.text
+    assert "default-src 'none'" in content.headers.get("content-security-policy", "")
+    assert content.headers.get("cache-control") == "no-store"
+    assert content.headers.get("x-frame-options") == "SAMEORIGIN"
+
+    # Unauthenticated access is rejected on both /sample and /sample/content
+    anon_app = create_app(settings, store, identity_override=lambda _req: None)
+    anon_client = TestClient(anon_app, base_url="https://briefs.example.test")
+    assert anon_client.get(f"/connections/briefs/{pn.id}/sample").status_code == 401
+    assert anon_client.get(f"/connections/briefs/{pn.id}/sample/content").status_code == 401
+
+    # Non-external brief / whitespace HTML / invalid JSON rejected on PUT /sample
+    assert (
+        alice_client.put(
+            "/internal/external/portfolio-news/sample",
+            headers={"Authorization": f"Bearer {_TOKEN_PN}"},
+            json={"subject": "S", "rendered_html": "   \n  "},
+        ).status_code
+        == 400
+    )
+    assert (
+        alice_client.put(
+            "/internal/external/portfolio-news/sample",
+            headers={
+                "Authorization": f"Bearer {_TOKEN_PN}",
+                "Content-Type": "application/json",
+            },
+            content=b"{not-json",
+        ).status_code
+        == 400
+    )
+    assert (
+        alice_client.put(
+            "/internal/external/earnings-alerts/sample",
+            headers={"Authorization": f"Bearer {_TOKEN_EARN}"},
+            json={"subject": 123, "rendered_html": "<p>x</p>"},
+        ).status_code
+        == 400
+    )
+
+    # required_group gating fails closed with 404 (no existence oracle) for Bob
+    assert alice_client.get(f"/connections/briefs/{saved_gated.id}/sample").status_code == 200
+    assert bob_client.get(f"/connections/briefs/{saved_gated.id}/sample").status_code == 404
+    assert bob_client.get(f"/connections/briefs/{saved_gated.id}/sample/content").status_code == 404
+
+    # History, latest_run, and MCP report search remain completely unpolluted
+    assert store.latest_run_for_brief(pn.id, viewer_sub="alice") is None
+    assert store.list_runs_for_person("alice", brief_slug="portfolio-news") == []
+    assert store.search_runs_for_person("alice", "Synthetic Sample") == []
+
+    # Once a real run is published for Alice, card Preview switches from /sample to /runs/{run_id}
+    real = store.publish_external_run(
+        brief_id=pn.id,
+        person_sub="alice",
+        recipient_email="alice@example.test",
+        item_key="2026-11-28:real",
+        subject="Real Portfolio Digest",
+        rendered_html="<html><body><p>Real Digest</p></body></html>",
+        n_new=3,
+        deliver=False,
+    )
+    home_with_real = alice_client.get("/")
+    assert f'href="/connections/runs/{real["run_id"]}">Preview</a>' in home_with_real.text
+    assert f'href="/connections/briefs/{pn.id}/sample">Preview</a>' not in home_with_real.text
+    # Bob still has no real run, so Bob still sees the sample link
+    bob_home = bob_client.get("/")
+    assert f'href="/connections/briefs/{pn.id}/sample">Preview</a>' in bob_home.text
+
+    # Return-path allowlist accepts /connections/briefs/{id}/sample
+    from signal_briefs.web.app import _safe_return_path
+
+    assert _safe_return_path(f"/connections/briefs/{pn.id}/sample") == (
+        f"/connections/briefs/{pn.id}/sample"
+    )
+    assert _safe_return_path(f"/connections/briefs/{pn.id}/sample/content") is None
+    assert _safe_return_path("//evil.example/connections/briefs/x/sample") is None
+    assert _safe_return_path("/connections/briefs/../runs/x/sample") is None
+    assert _safe_return_path(f"/connections/briefs/{pn.id}/sample?next=1") is None
+    assert _safe_return_path(f"/connections/briefs/{pn.id}/sample\n") is None

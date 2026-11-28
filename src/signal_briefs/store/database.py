@@ -170,6 +170,14 @@ CREATE TABLE IF NOT EXISTS builder_jobs (
 
 CREATE INDEX IF NOT EXISTS idx_builder_jobs_person_created
     ON builder_jobs (person_sub, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS brief_samples (
+    brief_id TEXT PRIMARY KEY,
+    subject TEXT NOT NULL DEFAULT '',
+    rendered_html TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (brief_id) REFERENCES briefs(id) ON DELETE CASCADE
+);
 """
 
 
@@ -1407,6 +1415,84 @@ class Store:
                 "created": True,
                 "delivery_queued": delivery_queued,
             }
+
+    def upsert_brief_sample(
+        self,
+        brief_id: str,
+        *,
+        subject: str,
+        rendered_html: str,
+    ) -> dict[str, Any]:
+        """Store or replace the synthetic sample preview for an external curated brief."""
+        clean_subject = subject.strip()[:200]
+        if not clean_subject or not rendered_html.strip():
+            raise StoreError("subject and rendered_html are required")
+        now = _now_iso()
+        with self.connect(immediate=True) as conn:
+            row = conn.execute("SELECT * FROM briefs WHERE id = ?", (brief_id,)).fetchone()
+            if row is None or not self._row_to_brief(row).is_external():
+                raise StoreError("external brief not found")
+            conn.execute(
+                """
+                INSERT INTO brief_samples (brief_id, subject, rendered_html, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(brief_id) DO UPDATE SET
+                    subject = excluded.subject,
+                    rendered_html = excluded.rendered_html,
+                    updated_at = excluded.updated_at
+                """,
+                (brief_id, clean_subject, rendered_html, now),
+            )
+        return {
+            "brief_id": brief_id,
+            "subject": clean_subject,
+            "updated_at": now,
+        }
+
+    def get_brief_sample(
+        self,
+        brief_id: str,
+        *,
+        viewer_sub: str | None = None,
+        viewer_groups: frozenset[str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Return the stored sample preview for brief_id if visible to viewer_sub."""
+        with self.connect() as conn:
+            brief_row = conn.execute(
+                "SELECT id, slug, title, visibility, owner_sub, required_group FROM briefs WHERE id = ?",
+                (brief_id,),
+            ).fetchone()
+            if brief_row is None or brief_row["visibility"] != "curated":
+                return None
+            if viewer_sub is not None:
+                if not _group_allowed(brief_row["required_group"], viewer_groups):
+                    return None
+            elif (brief_row["required_group"] or "").strip():
+                return None
+            sample_row = conn.execute(
+                """
+                SELECT brief_id, subject, rendered_html, updated_at
+                FROM brief_samples
+                WHERE brief_id = ?
+                """,
+                (brief_id,),
+            ).fetchone()
+            if sample_row is None:
+                return None
+            return {
+                "brief_id": str(sample_row["brief_id"]),
+                "brief_slug": str(brief_row["slug"]),
+                "brief_title": str(brief_row["title"]),
+                "subject": str(sample_row["subject"]),
+                "rendered_html": str(sample_row["rendered_html"]),
+                "updated_at": str(sample_row["updated_at"]),
+            }
+
+    def brief_ids_with_samples(self) -> set[str]:
+        """Return brief IDs that currently have a stored sample preview."""
+        with self.connect() as conn:
+            rows = conn.execute("SELECT brief_id FROM brief_samples").fetchall()
+            return {str(r["brief_id"]) for r in rows}
 
     def claim_next_pending_external_delivery(self) -> dict[str, Any] | None:
         """Atomically transition one pending external delivery to `possibly_sent` before send."""

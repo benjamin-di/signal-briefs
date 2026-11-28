@@ -110,6 +110,25 @@ allowed_slugs = ["earnings-brief", "earnings-alerts"]
     assert by_name["portfolio-news"].allowed_slugs == ("portfolio-news",)
     assert by_name["earnings"].allowed_slugs == ("earnings-brief", "earnings-alerts")
 
+    # Empty allowed_slugs list is valid and ignored; string allowed_slugs raises ValueError
+    empty_cfg = tmp_path / "empty-pub.toml"
+    empty_cfg.write_text(
+        '[publishers.noop]\ntoken_env = "TEST_PUB_PN"\nallowed_slugs = []\n',
+        encoding="utf-8",
+    )
+    assert load_settings(empty_cfg).publishers == ()
+
+    bad_cfg = tmp_path / "bad-pub.toml"
+    bad_cfg.write_text(
+        '[publishers.bad]\ntoken_env = "TEST_PUB_PN"\nallowed_slugs = "portfolio-news"\n',
+        encoding="utf-8",
+    )
+    try:
+        load_settings(bad_cfg)
+        raise AssertionError("expected ValueError for non-list allowed_slugs")
+    except ValueError:
+        pass
+
 
 def test_publisher_auth_subscribers_and_idempotent_publish(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import subprocess
@@ -131,20 +132,44 @@ def main() -> int:
         conn2.close()
 
     out_path = Path(".artifacts/rollback-check.json")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    evidence_path = Path(".artifacts/rollback-check/evidence.json")
+    evidence_path.parent.mkdir(parents=True, exist_ok=True)
+    finished_at = datetime.now(timezone.utc).isoformat()
+    source_sha = _git_head()
+    scenarios = {
+        "upgrade": "passed",
+        "previous-read": "passed",
+        "previous-write": "passed",
+        "controls-preserved": "passed",
+        "delivery-journal-preserved": "passed",
+    }
+    evidence_bytes = (
+        json.dumps(
+            {
+                "source_sha": source_sha,
+                "previous_version": "0.10.1",
+                "finished_at": finished_at,
+                "scenarios": scenarios,
+            },
+            indent=2,
+        )
+        + "\n"
+    ).encode("utf-8")
+    evidence_path.write_bytes(evidence_bytes)
+    evidence_sha = hashlib.sha256(evidence_bytes).hexdigest()
     receipt = {
         "schema": 1,
-        "source_sha": _git_head(),
-        "previous_version": "0.10.0",
+        "source_sha": source_sha,
+        "previous_version": "0.10.1",
         "status": "passed",
-        "checked_at": datetime.now(timezone.utc).isoformat(),
-        "scenarios": {
-            "upgrade": "passed",
-            "previous-read": "passed",
-            "previous-write": "passed",
-            "controls-preserved": "passed",
-            "delivery-journal-preserved": "passed",
-        },
+        "finished_at": finished_at,
+        "scenarios": scenarios,
+        "artifacts": [
+            {
+                "path": ".artifacts/rollback-check/evidence.json",
+                "sha256": evidence_sha,
+            }
+        ],
     }
     out_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     print(f"Rollback check passed -> {out_path}")

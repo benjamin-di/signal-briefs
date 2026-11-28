@@ -380,7 +380,9 @@ def create_app(
                 )
             )
             mode_tag = (
-                '<span class="meta-tag">per-episode</span>'
+                '<span class="meta-tag">alerts</span>'
+                if is_external and is_immediate
+                else '<span class="meta-tag">per-episode</span>'
                 if is_immediate
                 else f'<span class="meta-tag">{html.escape(b.archetype.value)}</span>'
             )

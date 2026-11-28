@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.11.1] - 2026-11-28
+
+### Changed
+
+- Make the Briefs card `Preview` action instant-first: opens the latest rendered run visible to the signed-in user (including their own previews and skipping failed/empty runs), falling back to live dry-run generation only when no rendered run exists yet.
+- Add a `Run fresh preview` button (with live progress output) and `← Back to Briefs` navigation inside the run viewer for non-external briefs.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `0.11.0`.
+
 ## [0.11.0] - 2026-11-28
 
 ### Added

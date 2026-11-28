@@ -711,3 +711,92 @@ def test_expired_session_on_run_page_preserves_return_path_across_oidc_login(
     explicit_view = client.get("/?view=history")
     assert explicit_view.status_code == 200
     assert "Max-Age=0" in explicit_view.headers.get("set-cookie", "")
+
+
+def test_instant_preview_card_cta_and_viewer_regenerate_controls(tmp_path: Path) -> None:
+    """Card Preview opens the latest visible rendered run immediately; viewer offers Run fresh preview."""
+    client, store, curated = _make_client(tmp_path)
+    external = store.sync_curated_briefs(
+        [
+            curated,
+            BriefDefinition(
+                slug="external-digest",
+                title="External Digest",
+                visibility=Visibility.CURATED,
+                archetype=Archetype.TOPIC,
+                sources=SourceSpec(kind="external"),
+            ),
+        ]
+    )[1]
+    alice = {"X-Test-Sub": "alice"}
+    bob = {"X-Test-Sub": "bob"}
+
+    # 1. With no runs yet: non-external card triggers live preview; external card has no preview button.
+    initial = client.get("/", headers=alice)
+    assert initial.status_code == 200
+    assert f'data-preview-brief="{curated.id}">Preview</button>' in initial.text
+    assert f'data-preview-brief="{external.id}"' not in initial.text
+
+    # 2. Alice's completed preview makes Alice's card an instant link, without leaking to Bob.
+    alice_preview = store.enqueue_preview_run(curated.id, "alice")
+    store.finish_run(
+        alice_preview,
+        state="completed",
+        subject="Alice Preview",
+        rendered_html="<p>Alice preview</p>",
+        n_new=1,
+    )
+    alice_after_preview = client.get("/", headers=alice)
+    assert f'href="/connections/runs/{alice_preview}">Preview</a>' in alice_after_preview.text
+    assert f'data-preview-brief="{curated.id}"' not in alice_after_preview.text
+
+    bob_after_alice_preview = client.get("/", headers=bob)
+    assert f"/connections/runs/{alice_preview}" not in bob_after_alice_preview.text
+    assert f'data-preview-brief="{curated.id}">Preview</button>' in bob_after_alice_preview.text
+
+    # 3. A completed scheduled run becomes Bob's instant link too, and survives a later failed run.
+    sched_ok = store.claim_scheduled_run(curated.id, "2026-11-28:slot_a")
+    assert sched_ok is not None
+    store.finish_run(
+        sched_ok,
+        state="completed",
+        subject="Scheduled OK",
+        rendered_html="<p>Scheduled body</p>",
+        n_new=2,
+    )
+    sched_fail = store.claim_scheduled_run(curated.id, "2026-11-28:slot_b")
+    assert sched_fail is not None
+    store.finish_run(sched_fail, state="failed", error="upstream timeout")
+
+    bob_after_fail = client.get("/", headers=bob)
+    assert f'href="/connections/runs/{sched_ok}">Preview</a>' in bob_after_fail.text
+    assert f"/connections/runs/{sched_fail}" not in bob_after_fail.text
+
+    # 4. Run viewer shows Run fresh preview + #preview-output for non-external briefs.
+    viewer = client.get(f"/connections/runs/{sched_ok}", headers=bob)
+    assert viewer.status_code == 200
+    assert f'data-preview-brief="{curated.id}">Run fresh preview</button>' in viewer.text
+    assert 'id="preview-output"' in viewer.text
+    assert 'href="/?view=briefs"' in viewer.text
+    assert 'href="/?view=history"' in viewer.text
+
+    # 5. External brief with a rendered run gets instant Preview on card, but NO Run fresh preview in viewer.
+    ext_res = store.publish_external_run(
+        brief_id=external.id,
+        person_sub="alice",
+        recipient_email="alice@example.com",
+        item_key="ext-1",
+        subject="External Issue",
+        rendered_html="<p>External body</p>",
+        rendered_md="External body",
+        deliver=False,
+    )
+    ext_run = ext_res["run_id"]
+    alice_ext = client.get("/", headers=alice)
+    assert f'href="/connections/runs/{ext_run}">Preview</a>' in alice_ext.text
+    bob_ext = client.get("/", headers=bob)
+    assert f"/connections/runs/{ext_run}" not in bob_ext.text
+    ext_viewer = client.get(f"/connections/runs/{ext_run}", headers=alice)
+    assert ext_viewer.status_code == 200
+    assert "Run fresh preview" not in ext_viewer.text
+    assert f'data-preview-brief="{external.id}"' not in ext_viewer.text

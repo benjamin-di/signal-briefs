@@ -308,6 +308,7 @@ def create_app(
         for item in entries:
             b: BriefDefinition = item["brief"]
             latest = store.latest_run_for_brief(b.id, viewer_sub=sub)
+            latest_rendered = store.latest_rendered_run_for_brief(b.id, viewer_sub=sub)
             if not item["subscribed"] or not item["sub_enabled"]:
                 pill = badge("Off", "neutral")
             elif item["pause_until"]:
@@ -387,13 +388,11 @@ def create_app(
                 else f'<span class="meta-tag">{html.escape(b.archetype.value)}</span>'
             )
             preview_action = (
-                (
-                    f'<a class="button secondary btn-sm" href="/connections/runs/{html.escape(str(latest["run_id"]), quote=True)}">Read latest →</a>'
-                    if latest
-                    else ""
-                )
+                f'<a class="button secondary btn-sm" href="/connections/runs/{html.escape(str(latest_rendered["run_id"]), quote=True)}">Preview</a>'
+                if latest_rendered
+                else ""
                 if is_external
-                else f'<button type="button" class="button secondary btn-sm" data-preview-brief="{html.escape(b.id, quote=True)}">Live preview</button>'
+                else f'<button type="button" class="button secondary btn-sm" data-preview-brief="{html.escape(b.id, quote=True)}">Preview</button>'
             )
             card = (
                 '<article class="panel">'
@@ -1126,10 +1125,38 @@ def create_app(
         # endpoint with its own CSP allowing inline email styles (srcdoc inherits HUB_CSP
         # which strips inline/<style> rules and breaks dark-mode colors).
         content_url = f"/connections/runs/{html.escape(run_id, quote=True)}/content"
+        brief_id = str(run["brief_id"])
+        brief_def = store.get_brief(brief_id, viewer_sub=str(person["subject"]))
+        can_preview = brief_def is not None and not brief_def.is_external()
+        trigger_label = str(run.get("trigger") or "run").capitalize()
+        created_label = str(run.get("created_at") or "")[:16].replace("T", " ")
+        meta_bits = [
+            bit
+            for bit in (
+                str(run.get("subject") or ""),
+                f"{trigger_label} · {created_label} UTC" if created_label else trigger_label,
+            )
+            if bit
+        ]
+        fresh_btn = (
+            f'<button type="button" class="button secondary" data-preview-brief="{html.escape(brief_id, quote=True)}">Run fresh preview</button>'
+            if can_preview
+            else ""
+        )
+        preview_slot = (
+            '<div id="preview-output" class="preview-slot" aria-live="polite" hidden></div>'
+            if can_preview
+            else ""
+        )
         body = (
-            f'<p class="muted small">{html.escape(str(run["subject"]))}</p>'
+            f'<p class="muted small">{html.escape(" · ".join(meta_bits))}</p>'
             f'<iframe class="brief-frame" sandbox="" src="{content_url}" title="Rendered brief"></iframe>'
-            '<div class="actions"><a class="button secondary" href="/?view=history">← Back to History</a></div>'
+            '<div class="actions">'
+            '<a class="button secondary" href="/?view=briefs">← Back to Briefs</a>'
+            '<a class="button secondary" href="/?view=history">← Back to History</a>'
+            f"{fresh_btn}"
+            "</div>"
+            f"{preview_slot}"
         )
         return _hub_html(
             hub_page(

@@ -939,6 +939,37 @@ class Store:
                 ).fetchone()
             return dict(row) if row else None
 
+    def latest_rendered_run_for_brief(
+        self, brief_id: str, *, viewer_sub: str | None = None
+    ) -> dict[str, Any] | None:
+        """Return the newest run with rendered HTML visible to viewer_sub (includes own previews)."""
+        with self.connect() as conn:
+            if viewer_sub is not None:
+                row = conn.execute(
+                    """
+                    SELECT * FROM runs
+                    WHERE brief_id = ?
+                      AND rendered_html IS NOT NULL AND rendered_html != ''
+                      AND (recipient_sub IS NULL OR recipient_sub = ?)
+                      AND (trigger != 'preview' OR requested_by = ?)
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (brief_id, viewer_sub, viewer_sub),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT * FROM runs
+                    WHERE brief_id = ?
+                      AND rendered_html IS NOT NULL AND rendered_html != ''
+                      AND trigger != 'preview'
+                      AND recipient_sub IS NULL
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (brief_id,),
+                ).fetchone()
+            return dict(row) if row else None
+
     def gauge_history(
         self, brief_id: str, *, viewer_sub: str | None = None, limit: int = 30
     ) -> list[dict[str, Any]]:

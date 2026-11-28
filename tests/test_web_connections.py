@@ -847,9 +847,7 @@ def test_oidc_zoneinfo_seeds_timezone_and_settings_renders_hint(tmp_path: Path) 
     assert store.get_person("sub-utc")["timezone"] == "Asia/Tokyo"
 
     # 3. Explicit non-UTC timezone is NOT clobbered by OIDC zoneinfo
-    store.update_person_settings(
-        "sub-hk", timezone_name="Europe/Lisbon", global_pause_until=""
-    )
+    store.update_person_settings("sub-hk", timezone_name="Europe/Lisbon", global_pause_until="")
     r3 = client.get(
         "/?view=settings",
         headers={"X-Test-Sub": "sub-hk", "X-Test-Zoneinfo": "Asia/Hong_Kong"},

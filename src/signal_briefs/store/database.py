@@ -288,7 +288,16 @@ class Store:
                     )
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (subject, email, display_name, clean_pid, clean_tz or "UTC", int(active), now, now),
+                    (
+                        subject,
+                        email,
+                        display_name,
+                        clean_pid,
+                        clean_tz or "UTC",
+                        int(active),
+                        now,
+                        now,
+                    ),
                 )
             else:
                 conn.execute(

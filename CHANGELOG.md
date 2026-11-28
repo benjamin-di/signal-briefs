@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.19.0] - 2026-11-29
+
+### Added
+
+- Run-centric Master-Detail Intelligence Reader on `/?view=history`: lists all visible runs (LEFT JOIN `deliveries` and `subscriptions`) grouped by local calendar day in the viewer's Pocket ID timezone, with a side-by-side split reader on desktop/iPad (`>=960px`, progressive JS with `j`/`k` navigation and graceful full-page fallback on mobile/no-JS).
+- Compact Signal Gauge Ribbon displaying current state/direction (mapped by index against `editorial.gauge_labels`), `gauge.one_line` verdict, and a clickable spark-strip that loads historical readings directly into the reader pane.
+- Server-driven search (`q`), brief filter (`brief`), scope tabs (`Digests`, `Previews`, and `Issues` when failures exist), clickable `$TICKER` cross-filter pills, same-day collapsing for `immediate`-mode briefs, and pagination.
+- Authenticated attachment download route (`GET /connections/runs/{run_id}/attachments/{attachment_id}` with strict tenant/group enforcement and `nosniff`/`attachment` headers), plus local timestamps, delivery receipts, and Prev/Next navigation on `/connections/runs/{run_id}`.
+
+### Fixed
+
+- `_clean_subject()` now truncates at word/comma boundaries with `…` instead of slicing mid-word at 96 characters.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `0.18.0`; no SQLite schema changes.
+
 ## [0.18.0] - 2026-11-29
 
 ### Changed

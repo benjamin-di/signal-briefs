@@ -75,8 +75,17 @@ def _make_env(*, autoescape: bool) -> Environment:
     return env
 
 
-def _clean_subject(text: str) -> str:
-    return " ".join(text.replace("\r", " ").replace("\n", " ").split())[:96]
+def _clean_subject(text: str, *, max_len: int = 112) -> str:
+    cleaned = " ".join(text.replace("\r", " ").replace("\n", " ").split())
+    if len(cleaned) <= max_len:
+        return cleaned
+    cutoff = max_len - 1
+    candidate = cleaned[:cutoff]
+    split_at = max(candidate.rfind(" "), candidate.rfind(","))
+    if split_at >= int(max_len * 0.45):
+        candidate = candidate[:split_at]
+    candidate = candidate.rstrip(" ,·-—:;")
+    return f"{candidate}…"
 
 
 def render_subject(

@@ -293,6 +293,23 @@ def test_format_author_only_prepends_at_for_x_citations() -> None:
     assert "[Acquired](https://acquired.fm/ep1)" in md_out and "@Acquired" not in md_out
 
 
+def test_clean_subject_trims_at_word_boundary_with_ellipsis() -> None:
+    from signal_briefs.engine.render import _clean_subject
+
+    short = "Podcast Daily — PM 2026-11-28 · Nvidia export controls"
+    assert _clean_subject(short) == short
+
+    long_subj = (
+        "Podcast Daily — PM 2026-11-28 · Nvidia export controls, AI human-data market, "
+        "AI application-layer startup economics and margin compression"
+    )
+    trimmed = _clean_subject(long_subj, max_len=96)
+    assert len(trimmed) <= 96
+    assert trimmed.endswith("…")
+    assert "application-lay…" not in trimmed
+    assert not trimmed[:-1].endswith((",", " ", "·"))
+
+
 def test_topic_podcast_depth_verify_and_render() -> None:
     from signal_briefs.models import EpisodeGuide, Theme
 

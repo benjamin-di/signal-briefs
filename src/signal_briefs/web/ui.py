@@ -204,6 +204,76 @@ def format_slot_local(slot: ScheduleSlot, source_tz: str, target_tz: str) -> str
     return base.astimezone(dst).strftime("%H:%M %Z")
 
 
+def _safe_tz(tz_name: str) -> ZoneInfo:
+    try:
+        return ZoneInfo(tz_name)
+    except (ValueError, ZoneInfoNotFoundError):
+        return ZoneInfo("UTC")
+
+
+def _parse_utc_iso(iso_str: str) -> datetime | None:
+    raw = (iso_str or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def format_local_datetime(iso_str: str, target_tz: str) -> tuple[str, str, str]:
+    """Return `(local_date_iso, local_hhmm, full_human_label)` in `target_tz`."""
+    dt = _parse_utc_iso(iso_str)
+    if dt is None:
+        return ("", "", "")
+    local_dt = dt.astimezone(_safe_tz(target_tz))
+    date_key = local_dt.date().isoformat()
+    hhmm = local_dt.strftime("%H:%M")
+    tz_abbr = local_dt.strftime("%Z") or target_tz
+    day_num = local_dt.day
+    full_label = f"{local_dt.strftime('%a')} {day_num} {local_dt.strftime('%b')}, {hhmm} {tz_abbr}"
+    return (date_key, hhmm, full_label)
+
+
+def format_day_heading(date_key: str, target_tz: str, *, now_utc: datetime | None = None) -> str:
+    """Format `YYYY-MM-DD` as `Today · Sat 28 Nov`, `Yesterday · Fri 27 Nov`, or `Thu 26 Nov`."""
+    if not date_key:
+        return "Earlier"
+    try:
+        d = datetime.fromisoformat(date_key).date()
+    except ValueError:
+        return date_key
+    today = (now_utc or datetime.now(timezone.utc)).astimezone(_safe_tz(target_tz)).date()
+    delta = (today - d).days
+    pretty = f"{d.strftime('%a')} {d.day} {d.strftime('%b')}"
+    if delta == 0:
+        return f"Today · {pretty}"
+    if delta == 1:
+        return f"Yesterday · {pretty}"
+    return pretty
+
+
+def format_relative_age(iso_str: str, *, now_utc: datetime | None = None) -> str:
+    dt = _parse_utc_iso(iso_str)
+    if dt is None:
+        return ""
+    now = now_utc or datetime.now(timezone.utc)
+    secs = max(0, int((now - dt).total_seconds()))
+    if secs < 90:
+        return "just now"
+    mins = secs // 60
+    if mins < 60:
+        return f"{mins}m ago"
+    hours = mins // 60
+    if hours < 48:
+        return f"{hours}h ago"
+    days = hours // 24
+    return f"{days}d ago"
+
+
 def _identity_footer() -> str:
     service = html.escape(BUILD.service, quote=True)
     version = html.escape(BUILD.version, quote=True)
@@ -228,6 +298,8 @@ def hub_page(
     show_nav: bool = True,
     suite: Suite | None = None,
     show_endpoint: bool = False,
+    wide: bool = False,
+    hide_page_top: bool = False,
 ) -> str:
     asset_v = html.escape(f"{BUILD.version}-{BUILD.short_revision}", quote=True)
     effective_suite = suite if show_nav else None
@@ -247,6 +319,12 @@ def hub_page(
     )
     eyebrow_html = "" if effective_suite else '<div class="eyebrow">Signal Briefs</div>'
     intro_html = f'<p class="intro">{html.escape(intro)}</p>' if intro else ""
+    page_top_html = (
+        ""
+        if hide_page_top
+        else f'<div class="page-top">{eyebrow_html}<h1>{html.escape(title)}</h1>{intro_html}</div>'
+    )
+    shell_cls = "app-shell app-shell-wide" if wide else "app-shell"
     endpoint_html = _endpoint(effective_suite) if show_endpoint else ""
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
@@ -258,10 +336,10 @@ def hub_page(
         "</head><body>"
         '<a class="skip" href="#main">Skip to content</a>'
         f"{_suite_bar(account_label, show_nav=show_nav, suite=effective_suite)}"
-        '<div class="app-shell">'
+        f'<div class="{shell_cls}">'
         f"{nav_html}"
         '<main id="main" tabindex="-1">'
-        f'<div class="page-top">{eyebrow_html}<h1>{html.escape(title)}</h1>{intro_html}</div>'
+        f"{page_top_html}"
         '<div id="status-banner" class="status-banner" role="status" aria-live="polite" hidden></div>'
         f"{body}"
         f"{endpoint_html}</main>"

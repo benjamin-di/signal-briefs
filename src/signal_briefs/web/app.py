@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from importlib import resources
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from signin_window.connections import Suite, SuiteDirectory, badge
@@ -43,7 +43,16 @@ from ..models import (
     Visibility,
 )
 from ..store import PermissionDeniedError, QuotaExceededError, Store, StoreError
-from .ui import HUB_CSP, format_slot_local, hub_page, render_hour_select, render_timezone_select
+from .ui import (
+    HUB_CSP,
+    format_day_heading,
+    format_local_datetime,
+    format_relative_age,
+    format_slot_local,
+    hub_page,
+    render_hour_select,
+    render_timezone_select,
+)
 
 _STATIC_ASSETS = {
     "app.css": "text/css; charset=utf-8",
@@ -128,6 +137,192 @@ def _health_pill(health: dict[str, Any] | None) -> str:
     if quiet >= 6:
         return badge(f"quiet ({quiet}x)", "warn")
     return badge("active", "ok")
+
+
+def _gauge_tone(state: str, labels: tuple[str, str, str]) -> str:
+    low = state.strip().lower()
+    if low == labels[0].strip().lower() or low in {"tight", "high", "red"}:
+        return "high"
+    if low == labels[2].strip().lower() or low in {"loose", "low", "green"}:
+        return "low"
+    return "mid"
+
+
+def _gauge_arrow(direction: str, labels: tuple[str, str, str]) -> str:
+    low = direction.strip().lower()
+    if low == labels[0].strip().lower() or low in {"tightening", "rising", "up"}:
+        return "↑"
+    if low == labels[2].strip().lower() or low in {"easing", "falling", "down"}:
+        return "↓"
+    return "→"
+
+
+def _strip_subject_prefix(subject: str, brief_title: str) -> str:
+    text = (subject or "").strip()
+    if not text:
+        return ""
+    if text.startswith("[Podcast] "):
+        return text[len("[Podcast] ") :].strip()
+    # Strip redundant leading "<Brief Title> — ..." or emoji + "<Brief Title> ..."
+    if brief_title:
+        m = re.match(
+            rf"^(?:[^\w\s]\s*)?{re.escape(brief_title)}\s*(?:[—–-]\s*)?",
+            text,
+            re.IGNORECASE,
+        )
+        if m and m.end() < len(text):
+            rest = text[m.end() :].strip()
+            # Strip slot + date + middle dot prefix: "PM 2026-11-28 · ..." or "TIGHT ↑ · 2026-11-27 · ..."
+            rest = re.sub(
+                r"^(?:(?:AM|PM|PREVIEW)\s+)?\d{4}-\d{2}-\d{2}\s*[·•—–-]\s*",
+                "",
+                rest,
+                flags=re.IGNORECASE,
+            )
+            rest = re.sub(
+                r"^[A-Z0-9 _-]+\s*[↑↓→]\s*[·•]\s*\d{4}-\d{2}-\d{2}\s*[·•]\s*",
+                "",
+                rest,
+            )
+            if rest:
+                return rest
+    return text
+
+
+def _search_excerpt(text: str, query: str, *, radius: int = 85) -> str:
+    if not text:
+        return ""
+    idx = text.lower().find(query.strip().lower())
+    if idx == -1:
+        return ""
+    start = max(0, idx - radius)
+    end = min(len(text), idx + len(query) + radius)
+    snippet = " ".join(text[start:end].split())
+    if start > 0:
+        snippet = "…" + snippet
+    if end < len(text):
+        snippet = snippet + "…"
+    return snippet
+
+
+def _extract_run_preview(row: dict[str, Any], *, query: str = "") -> tuple[str, list[str], str]:
+    """Return `(lead_line, tickers[:4], slot_label)` for a History list row."""
+    raw_json = row.get("brief_json")
+    parsed: dict[str, Any] = {}
+    if isinstance(raw_json, str) and raw_json.strip():
+        try:
+            obj = json.loads(raw_json)
+            if isinstance(obj, dict):
+                parsed = obj
+        except json.JSONDecodeError:
+            parsed = {}
+
+    tickers: list[str] = []
+    raw_tickers = parsed.get("tickers")
+    if isinstance(raw_tickers, list):
+        for tk in raw_tickers:
+            s = str(tk or "").strip()
+            if s and s not in tickers:
+                tickers.append(s)
+            if len(tickers) >= 4:
+                break
+
+    slot_label = ""
+    slot_key = str(row.get("slot_key") or "")
+    subj = str(row.get("subject") or "")
+    if row.get("trigger") == "preview":
+        slot_label = "Preview"
+    elif " — AM " in subj or slot_key.endswith(":slot_a"):
+        slot_label = "AM"
+    elif " — PM " in subj or slot_key.endswith(":slot_b"):
+        slot_label = "PM"
+
+    if query.strip():
+        excerpt = _search_excerpt(str(row.get("rendered_md") or ""), query)
+        if excerpt:
+            return excerpt, tickers, slot_label
+
+    lead = ""
+    arch = str(row.get("archetype") or "")
+    if arch == "gauge":
+        stripped = _strip_subject_prefix(subj, str(row.get("brief_title") or ""))
+        if stripped:
+            gstate = str(row.get("gauge_state") or "").strip().upper()
+            lead = (
+                f"{gstate} · {stripped}" if gstate and gstate not in stripped.upper() else stripped
+            )
+        if not lead:
+            gauge = parsed.get("gauge")
+            if isinstance(gauge, dict):
+                lead = str(gauge.get("one_line") or "").strip()
+    if not lead:
+        top_sig = parsed.get("top_signal")
+        if isinstance(top_sig, list) and top_sig and isinstance(top_sig[0], dict):
+            lead = str(top_sig[0].get("headline") or "").strip()
+    if not lead:
+        lead = _strip_subject_prefix(subj, str(row.get("brief_title") or ""))
+    if not lead:
+        rstate = str(row.get("run_state") or "")
+        lead = str(row.get("run_error") or f"Run {rstate}" if rstate else "(no summary)")
+    return lead, tickers, slot_label
+
+
+def _delivery_status_info(row: dict[str, Any]) -> tuple[str, str, str]:
+    """Return `(dot_tone, receipt_label, badge_tone)` for a History run row."""
+    dstate = str(row.get("delivery_state") or "")
+    derr = str(row.get("delivery_error") or "")
+    rstate = str(row.get("run_state") or row.get("state") or "")
+    trigger = str(row.get("trigger") or "")
+    if dstate == "sent":
+        return ("ok", "Sent to email", "ok")
+    if dstate == "failed":
+        return ("bad", "Delivery failed", "bad")
+    if dstate == "possibly_sent":
+        return ("warn", "Delivery uncertain", "warn")
+    if dstate == "pending":
+        return ("info", "Queued for email", "info")
+    if dstate == "suppressed":
+        lbl = f"Skipped ({derr})" if derr else "Skipped"
+        return ("neutral", lbl, "neutral")
+    if rstate == "failed":
+        return ("bad", "Run failed", "bad")
+    if rstate == "quiet":
+        return ("neutral", "Quiet window", "neutral")
+    if trigger == "preview":
+        return ("info", "Live preview", "info")
+    if row.get("sub_enabled"):
+        return ("neutral", "Archived", "neutral")
+    return ("neutral", "Not emailed", "neutral")
+
+
+def _history_url(
+    *,
+    scope: str = "digests",
+    brief: str = "",
+    q: str = "",
+    run: str = "",
+    offset: int = 0,
+) -> str:
+    params: list[tuple[str, str]] = [("view", "history")]
+    if scope and scope != "digests":
+        params.append(("scope", scope))
+    if brief:
+        params.append(("brief", brief))
+    if q:
+        params.append(("q", q))
+    if run:
+        params.append(("run", run))
+    if offset > 0:
+        params.append(("offset", str(offset)))
+    return "/?" + urlencode(params)
+
+
+def _format_bytes(size_bytes: int) -> str:
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+    if size_bytes < 1024 * 1024:
+        return f"{size_bytes / 1024:.0f} KB"
+    return f"{size_bytes / (1024 * 1024):.1f} MB"
 
 
 def create_app(
@@ -729,12 +924,37 @@ def create_app(
         )
         return builder_panel + health_html + form_html
 
-    def _render_history_view(person: dict[str, Any], viewer_groups: frozenset[str]) -> str:
+    def _render_history_view(
+        person: dict[str, Any],
+        viewer_groups: frozenset[str],
+        query_params: Any = None,
+    ) -> str:
         sub = str(person["subject"])
-        entries = store.list_briefs_for_person(sub, viewer_groups=viewer_groups)
+        tz = str(person.get("timezone") or "UTC")
+        qp = query_params or {}
+        raw_scope = str(qp.get("scope") or "").strip().lower()
+        brief_filter = str(qp.get("brief") or "").strip().lower()
+        search_q = str(qp.get("q") or "").strip()
+        requested_run = str(qp.get("run") or "").strip()
+        try:
+            offset = max(0, int(str(qp.get("offset") or "0")))
+        except ValueError:
+            offset = 0
 
-        # Render compact 30-day gauge strips for any Gauge briefs visible to the user.
-        gauge_strips: list[str] = []
+        entries = store.list_briefs_for_person(sub, viewer_groups=viewer_groups)
+        counts = store.count_history_scopes(sub, viewer_groups=viewer_groups)
+
+        if raw_scope in {"digests", "previews", "issues", "emailed"}:
+            scope = raw_scope
+        elif (
+            counts["digests"] == 0 and counts["previews"] > 0 and not brief_filter and not search_q
+        ):
+            scope = "previews"
+        else:
+            scope = "digests"
+
+        # 1. Compact Gauge Ribbon(s) for any Gauge briefs visible to the user.
+        gauge_cards: list[str] = []
         for item in entries:
             b: BriefDefinition = item["brief"]
             if b.archetype != Archetype.GAUGE:
@@ -742,70 +962,374 @@ def create_app(
             pts = store.gauge_history(b.id, viewer_sub=sub, viewer_groups=viewer_groups, limit=30)
             if not pts:
                 continue
-            cells = "".join(
-                f'<a class="gauge-cell gauge-{html.escape(str(p["gauge_state"]).lower(), quote=True)}" '
-                f'href="/connections/runs/{html.escape(p["run_id"], quote=True)}" '
-                f'title="{html.escape(str(p["created_at"])[:10])} · {html.escape(str(p["gauge_state"]).upper())} ({html.escape(str(p["gauge_direction"]))})"></a>'
-                for p in pts
-            )
-            gauge_strips.append(
-                f'<article class="panel"><h3>{html.escape(b.title)} — 30-day Gauge</h3>'
-                f'<div class="gauge-strip">{cells}</div></article>'
-            )
-
-        deliveries = store.recent_deliveries_for_person(sub, limit=30, viewer_groups=viewer_groups)
-        if deliveries:
-            rows = []
-            for d in deliveries:
-                state = str(d["state"])
-                tone = {
-                    "sent": "ok",
-                    "possibly_sent": "warn",
-                    "failed": "bad",
-                }.get(state, "neutral")
-                retry_btn = (
-                    f'<form class="inline-form" method="post" action="/connections/runs/{html.escape(d["run_id"], quote=True)}/retry" data-async="reload">'
-                    '<button type="submit" class="button secondary btn-sm">Retry</button></form>'
-                    if state == "failed"
-                    else ""
+            latest = pts[-1]
+            latest_state = str(latest.get("gauge_state") or "")
+            latest_dir = str(latest.get("gauge_direction") or "")
+            tone = _gauge_tone(latest_state, b.editorial.gauge_labels)
+            arrow = _gauge_arrow(latest_dir, b.editorial.gauge_direction_labels)
+            badge_tone = {"high": "bad", "low": "ok", "mid": "warn"}[tone]
+            verdict = ""
+            if latest.get("brief_json"):
+                try:
+                    verdict = str(
+                        (json.loads(str(latest["brief_json"])).get("gauge") or {}).get("one_line")
+                        or ""
+                    ).strip()
+                except json.JSONDecodeError:
+                    verdict = ""
+            if not verdict:
+                verdict = _strip_subject_prefix(str(latest.get("subject") or ""), b.title)
+            _, _, latest_local = format_local_datetime(str(latest.get("created_at") or ""), tz)
+            # Build compact 14-point spark strip (pad leading slots lightly when sparse).
+            display_pts = pts[-14:]
+            pad = max(0, 12 - len(display_pts))
+            spark_parts = ['<i class="spark-empty" aria-hidden="true"></i>' for _ in range(pad)]
+            for p in display_pts:
+                ptone = _gauge_tone(str(p.get("gauge_state") or ""), b.editorial.gauge_labels)
+                pdate, _, plocal = format_local_datetime(str(p.get("created_at") or ""), tz)
+                prid = str(p["run_id"])
+                plabel = f"{pdate} · {str(p.get('gauge_state') or '').upper()} ({p.get('gauge_direction') or ''})"
+                spark_parts.append(
+                    f'<a class="spark-bar spark-{ptone}" '
+                    f'href="{html.escape(_history_url(scope=scope, brief=brief_filter, q=search_q, run=prid), quote=True)}" '
+                    f'data-run-select="{html.escape(prid, quote=True)}" '
+                    f'aria-label="{html.escape(b.title + ": " + plabel, quote=True)}" '
+                    f'title="{html.escape(plocal + " · " + plabel, quote=True)}"></a>'
                 )
-                rows.append(
-                    "<li>"
-                    '<div class="row-main"><div class="row-head">'
-                    f'<a href="/connections/runs/{html.escape(d["run_id"], quote=True)}"><b>{html.escape(d["brief_title"])}</b></a>'
-                    f"{badge(state, tone)}{retry_btn}</div>"
-                    f'<p class="muted small">{html.escape(d["subject"] or "(no subject)")}</p></div>'
-                    f'<span class="muted small">{html.escape(str(d["created_at"])[:16].replace("T", " "))} UTC</span>'
-                    "</li>"
-                )
-            hist_html = f'<article class="panel"><h2>Recent Deliveries</h2><ul class="rows">{"".join(rows)}</ul></article>'
-        else:
-            hist_html = '<article class="panel"><h2>Recent Deliveries</h2><p class="muted small">No deliveries recorded yet.</p></article>'
-
-        all_runs = store.list_runs_for_person(
-            sub, include_previews=True, limit=20, viewer_groups=viewer_groups
+            latest_rid = str(latest["run_id"])
+            latest_href = _history_url(scope=scope, brief=brief_filter, q=search_q, run=latest_rid)
+            gauge_cards.append(
+                '<div class="gauge-ribbon">'
+                '<div class="gauge-ribbon-left">'
+                f"{badge(f'{latest_state.upper()} {arrow}', badge_tone)}"
+                '<div class="gauge-ribbon-copy">'
+                f'<a class="gauge-ribbon-title" href="{html.escape(latest_href, quote=True)}" '
+                f'data-run-select="{html.escape(latest_rid, quote=True)}">{html.escape(b.title)}</a>'
+                f'<p class="gauge-ribbon-verdict">{html.escape(verdict)}</p>'
+                "</div></div>"
+                '<div class="gauge-ribbon-right">'
+                f'<div class="gauge-spark" role="group" aria-label="{html.escape(b.title, quote=True)} recent gauge readings">'
+                f"{''.join(spark_parts)}</div>"
+                f'<span class="gauge-ribbon-meta">{len(pts)}d · {html.escape(latest_local)}</span>'
+                "</div></div>"
+            )
+        gauges_html = (
+            f'<section class="gauge-ribbons" aria-label="Signal gauges">{"".join(gauge_cards)}</section>'
+            if gauge_cards
+            else ""
         )
-        previews = [r for r in all_runs if r.get("trigger") == "preview"]
-        if previews:
-            prows = []
-            for r in previews:
-                rstate = str(r["state"])
-                rtone = {"completed": "ok", "quiet": "neutral", "failed": "bad"}.get(rstate, "info")
-                psubj = str(r["subject"] or f"{r['n_new']} new items")
-                prows.append(
-                    "<li>"
-                    '<div class="row-main"><div class="row-head">'
-                    f'<a href="/connections/runs/{html.escape(r["run_id"], quote=True)}"><b>{html.escape(r["brief_title"])}</b></a>'
-                    f"{badge(rstate, rtone)}</div>"
-                    f'<p class="muted small">{html.escape(psubj)}</p></div>'
-                    f'<span class="muted small">{html.escape(str(r["created_at"])[:16].replace("T", " "))} UTC</span>'
-                    "</li>"
-                )
-            previews_html = f'<article class="panel"><h2>Recent Live Previews</h2><ul class="rows">{"".join(prows)}</ul></article>'
-        else:
-            previews_html = ""
 
-        return "".join(gauge_strips) + hist_html + previews_html
+        # 2. Fetch History runs for the selected scope/filter.
+        page_size = 35
+        runs, has_more = store.list_history_runs(
+            sub,
+            scope=scope,
+            brief_slug=brief_filter or None,
+            query=search_q or None,
+            limit=page_size,
+            offset=offset,
+            viewer_groups=viewer_groups,
+        )
+
+        # Pick selected run for the split reader pane.
+        selected_run: dict[str, Any] | None = None
+        if requested_run:
+            selected_run = next((r for r in runs if str(r["run_id"]) == requested_run), None)
+            if selected_run is None:
+                try:
+                    fetched = store.get_run(
+                        requested_run, viewer_sub=sub, viewer_groups=viewer_groups
+                    )
+                except PermissionDeniedError:
+                    fetched = None
+                if fetched is not None:
+                    deliv = store.get_delivery_for_run(requested_run, sub)
+                    selected_run = {
+                        **fetched,
+                        "run_state": fetched["state"],
+                        "has_html": 1 if fetched.get("rendered_html") else 0,
+                        "delivery_state": deliv["state"] if deliv else None,
+                        "delivery_error": deliv["error"] if deliv else "",
+                        "recipient_email": deliv["recipient_email"] if deliv else "",
+                        "sent_at": deliv["sent_at"] if deliv else None,
+                        "attachments": store.list_run_attachments_meta(requested_run),
+                    }
+        if selected_run is None and runs:
+            selected_run = next((r for r in runs if r.get("has_html")), runs[0])
+        selected_id = str(selected_run["run_id"]) if selected_run else ""
+
+        # 3. Build Left Rail (Search + Brief Select + Scope Tabs + Day-grouped Items).
+        brief_opts = ['<option value="">All briefs</option>']
+        for item in entries:
+            b = item["brief"]
+            sel = " selected" if b.slug == brief_filter else ""
+            brief_opts.append(
+                f'<option value="{html.escape(b.slug, quote=True)}"{sel}>{html.escape(b.title)}</option>'
+            )
+
+        scope_tabs: list[tuple[str, str, int]] = [
+            ("digests", "Digests", counts["digests"]),
+            ("previews", "Previews", counts["previews"]),
+        ]
+        if counts["issues"] > 0 or scope == "issues":
+            scope_tabs.append(("issues", "Issues", counts["issues"]))
+        scope_links = "".join(
+            f'<a class="scope-pill{" active" if key == scope else ""}{" tone-bad" if key == "issues" and cnt > 0 else ""}" '
+            f'href="{html.escape(_history_url(scope=key, brief=brief_filter, q=search_q), quote=True)}">'
+            f"{html.escape(lbl)}"
+            + (f' <span class="scope-count">{cnt}</span>' if cnt > 0 else "")
+            + "</a>"
+            for key, lbl, cnt in scope_tabs
+        )
+        clear_q = (
+            f'<a class="clear-search" href="{html.escape(_history_url(scope=scope, brief=brief_filter), quote=True)}" '
+            'aria-label="Clear search">×</a>'
+            if search_q
+            else ""
+        )
+        rail_controls = (
+            '<div class="rail-controls">'
+            '<form class="history-search-form" method="get" action="/">'
+            '<input type="hidden" name="view" value="history">'
+            f'<input type="hidden" name="scope" value="{html.escape(scope, quote=True)}">'
+            '<div class="search-wrap">'
+            f'<input type="search" name="q" value="{html.escape(search_q, quote=True)}" '
+            'placeholder="Search reports, $tickers, topics…" aria-label="Search reports">'
+            f"{clear_q}"
+            "</div>"
+            '<div class="rail-filter-row">'
+            f'<select name="brief" class="brief-select" aria-label="Filter by brief" data-auto-submit="true">{"".join(brief_opts)}</select>'
+            f'<div class="scope-pills" role="navigation" aria-label="Report scope">{scope_links}</div>'
+            "</div>"
+            "</form></div>"
+        )
+
+        # Render one list row.
+        def _render_item(r: dict[str, Any]) -> str:
+            rid = str(r["run_id"])
+            is_sel = rid == selected_id
+            _, hhmm, full_local = format_local_datetime(str(r.get("created_at") or ""), tz)
+            dot_tone, receipt_lbl, _ = _delivery_status_info(r)
+            lead, tickers, slot_lbl = _extract_run_preview(r, query=search_q)
+            title_bit = (
+                f"{r['brief_title']} · {slot_lbl}"
+                if slot_lbl and slot_lbl != "Preview"
+                else str(r["brief_title"])
+            )
+            fail_tag = (
+                f" {badge('failed', 'bad')}"
+                if dot_tone == "bad"
+                else f" {badge('uncertain', 'warn')}"
+                if dot_tone == "warn"
+                else ""
+            )
+            atts = r.get("attachments") or []
+            att_tag = (
+                f'<span class="item-att" title="{len(atts)} attachment(s)">📎</span>'
+                if atts
+                else ""
+            )
+            ticker_html = ""
+            if tickers:
+                tk_links = "".join(
+                    f'<a class="ticker-chip" href="{html.escape(_history_url(scope=scope, brief=brief_filter, q=tk), quote=True)}">'
+                    f"{html.escape(tk)}</a>"
+                    for tk in tickers
+                )
+                ticker_html = f'<div class="ticker-row">{tk_links}</div>'
+            return (
+                f'<div class="history-item{" is-selected" if is_sel else ""}" data-run-id="{html.escape(rid, quote=True)}">'
+                f'<a class="history-item-link" href="/connections/runs/{html.escape(rid, quote=True)}" '
+                f'data-run-select="{html.escape(rid, quote=True)}"'
+                + (' aria-current="true"' if is_sel else "")
+                + ">"
+                '<div class="item-top">'
+                f'<span class="item-brief"><i class="status-dot dot-{dot_tone}" title="{html.escape(receipt_lbl, quote=True)}"></i>'
+                f"{html.escape(title_bit)}{fail_tag}{att_tag}</span>"
+                f'<span class="item-time" title="{html.escape(full_local, quote=True)}">{html.escape(hhmm)}</span>'
+                "</div>"
+                f'<p class="item-lead">{html.escape(lead)}</p>'
+                "</a>"
+                f"{ticker_html}"
+                "</div>"
+            )
+
+        # Group runs by local calendar day, collapsing immediate-mode floods when unfiltered.
+        collapse_immediate = scope == "digests" and not brief_filter and not search_q
+        day_buckets: list[tuple[str, list[dict[str, Any]]]] = []
+        bucket_map: dict[str, list[dict[str, Any]]] = {}
+        for r in runs:
+            dkey, _, _ = format_local_datetime(str(r.get("created_at") or ""), tz)
+            if dkey not in bucket_map:
+                bucket_map[dkey] = []
+                day_buckets.append((dkey, bucket_map[dkey]))
+            bucket_map[dkey].append(r)
+
+        def _is_immediate_run(r: dict[str, Any]) -> bool:
+            raw_sched = r.get("schedule_json")
+            if not isinstance(raw_sched, str) or not raw_sched:
+                return False
+            try:
+                return str(json.loads(raw_sched).get("mode") or "") == "immediate"
+            except json.JSONDecodeError:
+                return False
+
+        list_chunks: list[str] = []
+        for dkey, day_runs in day_buckets:
+            list_chunks.append(
+                f'<div class="day-heading">{html.escape(format_day_heading(dkey, tz))}</div>'
+            )
+            if collapse_immediate:
+                # Group same-day immediate runs per brief when 2+ occur on that day.
+                imm_counts: dict[str, list[dict[str, Any]]] = {}
+                for r in day_runs:
+                    if _is_immediate_run(r):
+                        imm_counts.setdefault(str(r["brief_id"]), []).append(r)
+                emitted_groups: set[str] = set()
+                for r in day_runs:
+                    bid = str(r["brief_id"])
+                    grp = imm_counts.get(bid)
+                    if grp and len(grp) >= 2:
+                        if bid in emitted_groups:
+                            continue
+                        emitted_groups.add(bid)
+                        has_sel = any(str(x["run_id"]) == selected_id for x in grp)
+                        inner = "".join(_render_item(x) for x in grp)
+                        list_chunks.append(
+                            f'<details class="immediate-group"{" open" if has_sel else ""}>'
+                            f"<summary><b>{html.escape(str(r['brief_title']))}</b>"
+                            f'<span class="muted small">{len(grp)} items</span></summary>'
+                            f'<div class="immediate-group-body">{inner}</div>'
+                            "</details>"
+                        )
+                    else:
+                        list_chunks.append(_render_item(r))
+            else:
+                for r in day_runs:
+                    list_chunks.append(_render_item(r))
+
+        if not list_chunks:
+            if search_q:
+                empty_msg = f'No reports matched "{html.escape(search_q)}".'
+            elif scope == "previews":
+                empty_msg = "No live previews yet. Trigger one from any brief card."
+            elif scope == "issues":
+                empty_msg = "No delivery or run issues."
+            else:
+                empty_msg = "No reports recorded yet."
+            list_chunks.append(f'<p class="rail-empty muted small">{empty_msg}</p>')
+
+        pager_html = ""
+        if offset > 0 or has_more:
+            prev_link = (
+                f'<a class="button secondary btn-sm" href="{html.escape(_history_url(scope=scope, brief=brief_filter, q=search_q, offset=max(0, offset - page_size)), quote=True)}">← Newer</a>'
+                if offset > 0
+                else ""
+            )
+            next_link = (
+                f'<a class="button secondary btn-sm" href="{html.escape(_history_url(scope=scope, brief=brief_filter, q=search_q, offset=offset + page_size), quote=True)}">Older reports →</a>'
+                if has_more
+                else ""
+            )
+            pager_html = f'<div class="rail-pager">{prev_link}{next_link}</div>'
+
+        rail_html = (
+            '<aside class="history-rail" aria-label="Report list">'
+            f"{rail_controls}"
+            f'<div class="rail-list">{"".join(list_chunks)}</div>'
+            f"{pager_html}"
+            "</aside>"
+        )
+
+        # 4. Build Right Reader Pane (pre-loaded with selected_run).
+        if selected_run is not None:
+            s_rid = str(selected_run["run_id"])
+            _, _, s_local = format_local_datetime(str(selected_run.get("created_at") or ""), tz)
+            s_age = format_relative_age(str(selected_run.get("created_at") or ""))
+            _, s_receipt, s_tone = _delivery_status_info(selected_run)
+            s_can_retry = str(selected_run.get("delivery_state") or "") == "failed"
+            s_retry_html = (
+                f'<form class="inline-form" method="post" action="/connections/runs/{html.escape(s_rid, quote=True)}/retry" data-async="reload">'
+                '<button type="submit" class="button secondary btn-xs">Retry send</button></form>'
+                if s_can_retry
+                else ""
+            )
+            s_err = str(selected_run.get("delivery_error") or selected_run.get("run_error") or "")
+            s_err_banner = (
+                f'<div class="reader-error callout bad"><p>{html.escape(s_err)}</p></div>'
+                if s_err and s_tone == "bad"
+                else ""
+            )
+            s_atts = selected_run.get("attachments") or []
+            s_att_bar = ""
+            if s_atts:
+                att_chips = "".join(
+                    f'<a class="att-chip" href="/connections/runs/{html.escape(s_rid, quote=True)}/attachments/{int(a["id"])}">'
+                    f"📎 {html.escape(str(a['filename']))} <small>({html.escape(_format_bytes(int(a['size_bytes'])))})</small></a>"
+                    for a in s_atts
+                )
+                s_att_bar = (
+                    f'<div class="reader-attachments" id="reader-attachments">{att_chips}</div>'
+                )
+            else:
+                s_att_bar = '<div class="reader-attachments" id="reader-attachments" hidden></div>'
+
+            if selected_run.get("has_html"):
+                reader_body = (
+                    f'<iframe id="reader-frame" class="reader-frame" sandbox="" '
+                    f'src="/connections/runs/{html.escape(s_rid, quote=True)}/content" '
+                    'title="Rendered brief"></iframe>'
+                    '<div id="reader-empty" class="reader-empty" hidden></div>'
+                )
+            else:
+                reader_body = (
+                    '<iframe id="reader-frame" class="reader-frame" sandbox="" src="about:blank" '
+                    'title="Rendered brief" hidden></iframe>'
+                    f'<div id="reader-empty" class="reader-empty"><div class="callout info">'
+                    f"<p>Run <code>{html.escape(s_rid)}</code> is <b>{html.escape(str(selected_run.get('run_state') or selected_run.get('state') or ''))}</b>"
+                    " and has no rendered HTML report.</p></div></div>"
+                )
+
+            reader_html = (
+                f'<section class="history-reader" id="history-reader" data-active-run="{html.escape(s_rid, quote=True)}">'
+                '<div class="reader-bar">'
+                '<div class="reader-meta">'
+                f'<b id="reader-title">{html.escape(str(selected_run["brief_title"]))}</b>'
+                f'<span id="reader-time" class="muted small">{html.escape(s_local)}'
+                + (f" ({html.escape(s_age)})" if s_age else "")
+                + "</span>"
+                f'<span id="reader-receipt">{badge(s_receipt, s_tone)}</span>'
+                f'<span id="reader-retry">{s_retry_html}</span>'
+                "</div>"
+                '<div class="reader-actions">'
+                '<button type="button" class="button secondary btn-xs" id="reader-prev" title="Newer report (k)">← Prev</button>'
+                '<button type="button" class="button secondary btn-xs" id="reader-next" title="Older report (j)">Next →</button>'
+                f'<a class="button secondary btn-xs" id="reader-full" href="/connections/runs/{html.escape(s_rid, quote=True)}">Full page ↗</a>'
+                "</div></div>"
+                f'<div id="reader-error-slot">{s_err_banner}</div>'
+                f"{s_att_bar}"
+                f"{reader_body}"
+                "</section>"
+            )
+        else:
+            reader_html = (
+                '<section class="history-reader" id="history-reader">'
+                '<div class="reader-empty"><p class="muted">Select a report from the list to read it here.</p></div>'
+                "</section>"
+            )
+
+        page_head = (
+            '<div class="history-head">'
+            "<div><h1>History &amp; Gauges</h1>"
+            '<p class="muted small">All reports across your briefs, delivery status, and gauge trends.</p></div>'
+            f'<span class="tz-pill">Times in {html.escape(tz)}</span>'
+            "</div>"
+        )
+        return (
+            page_head
+            + gauges_html
+            + f'<div class="history-workspace">{rail_html}{reader_html}</div>'
+        )
 
     # ---------- HTTP handlers ---------------------------------------------
 
@@ -895,11 +1419,12 @@ def create_app(
                 _hub_html(
                     hub_page(
                         "History & Gauges",
-                        _render_history_view(person, viewer_groups),
-                        intro="Recent deliveries and 30-day gauge trends.",
+                        _render_history_view(person, viewer_groups, request.query_params),
                         active_view="history",
                         account_label=account_label,
                         suite=current_suite,
+                        wide=True,
+                        hide_page_top=True,
                     )
                 )
             )
@@ -1169,36 +1694,78 @@ def create_app(
         if isinstance(res, Response):
             return res
         ident, person = res
+        sub = str(person["subject"])
+        tz = str(person.get("timezone") or "UTC")
         viewer_groups = _extract_groups(ident)
         account_label = str(person.get("display_name") or person.get("email") or ident["sub"])
         current_suite = _current_suite(request, ident, account_label)
         run_id = request.path_params["run_id"]
         try:
-            run = store.get_run(
-                run_id, viewer_sub=str(person["subject"]), viewer_groups=viewer_groups
-            )
+            run = store.get_run(run_id, viewer_sub=sub, viewer_groups=viewer_groups)
         except PermissionDeniedError:
             return JSONResponse({"error": "forbidden"}, status_code=403)
         if run is None:
             return JSONResponse({"error": "not found"}, status_code=404)
+
+        deliv = store.get_delivery_for_run(run_id, sub)
+        attachments = store.list_run_attachments_meta(run_id)
+        _, _, local_label = format_local_datetime(str(run.get("created_at") or ""), tz)
+        rel_age = format_relative_age(str(run.get("created_at") or ""))
+        row_info = {
+            **run,
+            "run_state": run["state"],
+            "delivery_state": deliv["state"] if deliv else None,
+            "delivery_error": deliv["error"] if deliv else "",
+            "sub_enabled": True if deliv else False,
+        }
+        _, receipt_label, receipt_tone = _delivery_status_info(row_info)
+        can_retry = bool(deliv and str(deliv.get("state") or "") == "failed")
+        err_text = str((deliv.get("error") if deliv else "") or run.get("error") or "")
+
         if _wants_json(request):
             return JSONResponse(
                 {
                     "run_id": run["run_id"],
+                    "brief_title": run["brief_title"],
                     "state": run["state"],
                     "subject": run["subject"],
                     "n_new": run["n_new"],
-                    "error": run["error"],
+                    "error": err_text,
+                    "has_html": bool(run.get("rendered_html")),
+                    "local_time": f"{local_label} ({rel_age})"
+                    if local_label and rel_age
+                    else local_label,
+                    "receipt_label": receipt_label,
+                    "receipt_tone": receipt_tone,
+                    "can_retry": can_retry,
+                    "attachments": [
+                        {
+                            "id": a["id"],
+                            "filename": a["filename"],
+                            "size_label": _format_bytes(int(a["size_bytes"])),
+                            "url": f"/connections/runs/{run['run_id']}/attachments/{a['id']}",
+                        }
+                        for a in attachments
+                    ],
+                    "content_url": f"/connections/runs/{run['run_id']}/content",
                     "url": f"/connections/runs/{run['run_id']}",
                 }
             )
         if not run.get("rendered_html"):
+            err_block = (
+                f'<div class="callout bad"><p>{html.escape(err_text)}</p></div>'
+                if err_text and receipt_tone == "bad"
+                else ""
+            )
             return _hub_html(
                 hub_page(
                     "Brief run",
                     '<article class="panel">'
-                    f'<div class="card-head"><h2>Run status</h2>{badge(str(run["state"]), "info")}</div>'
-                    f'<p class="muted">Run <code>{html.escape(run_id)}</code> is <b>{html.escape(run["state"])}</b>.</p>'
+                    f'<div class="card-head"><h2>Run status</h2>{badge(str(run["state"]), "bad" if run["state"] == "failed" else "info")}</div>'
+                    f'<p class="muted">Run <code>{html.escape(run_id)}</code> is <b>{html.escape(run["state"])}</b>'
+                    + (f" · {html.escape(local_label)}" if local_label else "")
+                    + ".</p>"
+                    f"{err_block}"
                     '<div class="actions"><a class="button secondary" href="/?view=history">← Back to History</a></div>'
                     "</article>",
                     active_view="history",
@@ -1211,22 +1778,36 @@ def create_app(
         # which strips inline/<style> rules and breaks dark-mode colors).
         content_url = f"/connections/runs/{html.escape(run_id, quote=True)}/content"
         brief_id = str(run["brief_id"])
-        brief_def = store.get_brief(
-            brief_id, viewer_sub=str(person["subject"]), viewer_groups=viewer_groups
-        )
+        brief_def = store.get_brief(brief_id, viewer_sub=sub, viewer_groups=viewer_groups)
         can_preview = brief_def is not None and not brief_def.is_external()
         trigger_label = str(run.get("trigger") or "run").capitalize()
-        created_label = str(run.get("created_at") or "")[:16].replace("T", " ")
         meta_bits = [
             bit
             for bit in (
                 str(run.get("subject") or ""),
-                f"{trigger_label} · {created_label} UTC" if created_label else trigger_label,
+                f"{trigger_label} · {local_label}" if local_label else trigger_label,
             )
             if bit
         ]
+        newer_id, older_id = store.get_adjacent_runs(run_id, sub, viewer_groups=viewer_groups)
+        newer_btn = (
+            f'<a class="button secondary btn-sm" href="/connections/runs/{html.escape(newer_id, quote=True)}">← Newer</a>'
+            if newer_id
+            else ""
+        )
+        older_btn = (
+            f'<a class="button secondary btn-sm" href="/connections/runs/{html.escape(older_id, quote=True)}">Older →</a>'
+            if older_id
+            else ""
+        )
+        retry_btn = (
+            f'<form class="inline-form" method="post" action="/connections/runs/{html.escape(run_id, quote=True)}/retry" data-async="reload">'
+            '<button type="submit" class="button secondary btn-sm">Retry send</button></form>'
+            if can_retry
+            else ""
+        )
         fresh_btn = (
-            f'<button type="button" class="button secondary" data-preview-brief="{html.escape(brief_id, quote=True)}">Run fresh preview</button>'
+            f'<button type="button" class="button secondary btn-sm" data-preview-brief="{html.escape(brief_id, quote=True)}">Run fresh preview</button>'
             if can_preview
             else ""
         )
@@ -1235,12 +1816,31 @@ def create_app(
             if can_preview
             else ""
         )
+        att_html = ""
+        if attachments:
+            chips = "".join(
+                f'<a class="att-chip" href="/connections/runs/{html.escape(run_id, quote=True)}/attachments/{int(a["id"])}">'
+                f"📎 {html.escape(str(a['filename']))} <small>({html.escape(_format_bytes(int(a['size_bytes'])))})</small></a>"
+                for a in attachments
+            )
+            att_html = f'<div class="reader-attachments standalone">{chips}</div>'
+        err_callout = (
+            f'<div class="callout bad"><p>{html.escape(err_text)}</p></div>'
+            if err_text and receipt_tone == "bad"
+            else ""
+        )
         body = (
+            '<div class="run-meta-bar">'
             f'<p class="muted small">{html.escape(" · ".join(meta_bits))}</p>'
+            f'<div class="run-meta-badges">{badge(receipt_label, receipt_tone)}{retry_btn}</div>'
+            "</div>"
+            f"{err_callout}"
+            f"{att_html}"
             f'<iframe class="brief-frame" sandbox="" src="{content_url}" title="Rendered brief"></iframe>'
             '<div class="actions">'
-            '<a class="button secondary" href="/?view=briefs">← Back to Briefs</a>'
-            '<a class="button secondary" href="/?view=history">← Back to History</a>'
+            '<a class="button secondary btn-sm" href="/?view=history">← Back to History</a>'
+            f"{newer_btn}{older_btn}"
+            '<a class="button secondary btn-sm" href="/?view=briefs">Briefs</a>'
             f"{fresh_btn}"
             "</div>"
             f"{preview_slot}"
@@ -1253,6 +1853,41 @@ def create_app(
                 account_label=account_label,
                 suite=current_suite,
             )
+        )
+
+    async def download_run_attachment(request: Request) -> Response:
+        res = _require_auth(request)
+        if isinstance(res, Response):
+            return res
+        ident, person = res
+        viewer_groups = _extract_groups(ident)
+        run_id = request.path_params["run_id"]
+        try:
+            attachment_id = int(request.path_params["attachment_id"])
+        except (TypeError, ValueError):
+            return JSONResponse({"error": "not found"}, status_code=404)
+        try:
+            run = store.get_run(
+                run_id, viewer_sub=str(person["subject"]), viewer_groups=viewer_groups
+            )
+        except PermissionDeniedError:
+            return JSONResponse({"error": "forbidden"}, status_code=403)
+        if run is None:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        loaded = store.read_run_attachment(run_id, attachment_id)
+        if loaded is None:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        filename, content_type, raw = loaded
+        safe_hdr_name = re.sub(r'["\\\r\n/]+', "_", filename).strip() or "attachment.bin"
+        return Response(
+            raw,
+            media_type=content_type or "application/octet-stream",
+            headers={
+                "Content-Disposition": f'attachment; filename="{safe_hdr_name}"',
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-Content-Type-Options": "nosniff",
+            },
         )
 
     async def read_run_content(request: Request) -> Response:
@@ -1725,6 +2360,11 @@ def create_app(
         ),
         Route("/connections/runs/{run_id}", read_run, methods=["GET"]),
         Route("/connections/runs/{run_id}/content", read_run_content, methods=["GET"]),
+        Route(
+            "/connections/runs/{run_id}/attachments/{attachment_id:int}",
+            download_run_attachment,
+            methods=["GET"],
+        ),
         Route("/connections/runs/{run_id}/retry", retry_run_delivery, methods=["POST"]),
         Route("/connections/builder", enqueue_builder, methods=["POST"]),
         Route("/connections/builder/{job_id}", read_builder_job, methods=["GET"]),

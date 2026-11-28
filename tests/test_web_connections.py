@@ -510,14 +510,14 @@ def test_settings_oidc_email_claim_and_history_shows_previews(tmp_path: Path) ->
     assert "pocket@example.com" in resp.text
     assert store.get_person("pocketuser")["email"] == "pocket@example.com"
 
-    # Enqueue and complete a preview run -> visible on History page.
+    # Enqueue and complete a preview run -> visible on History page (auto-selects Previews when no digests exist).
     run_id = store.enqueue_preview_run(curated.id, "pocketuser")
     store.finish_run(
         run_id, state="completed", subject="Preview Subject", rendered_html="<p>hi</p>", n_new=3
     )
     hist = client.get("/?view=history", headers={"X-Test-Sub": "pocketuser"})
     assert hist.status_code == 200
-    assert "Recent Live Previews" in hist.text
+    assert "Previews" in hist.text
     assert f"/connections/runs/{run_id}" in hist.text
     assert "Preview Subject" in hist.text
 
@@ -908,3 +908,213 @@ def test_oidc_zoneinfo_is_authoritative_and_hero_renders_pause(tmp_path: Path) -
     assert r6.status_code == 200
     assert "Vacation pause until 2026-12-20" in r6.text
     assert "Clear pause" in r6.text
+
+
+def test_history_master_detail_gauges_filters_collapsing_and_attachments(tmp_path: Path) -> None:
+    import base64
+
+    from signal_briefs.models import EditorialConfig, MailAttachment, ScheduleConfig
+
+    client, store, gauge_brief = _make_client(tmp_path)
+    # Sync additional curated briefs: one custom-label gauge, one topic digest, one immediate brief.
+    extra = store.sync_curated_briefs(
+        [
+            BriefDefinition(
+                slug="curated-gauge",
+                title="Curated Gauge",
+                visibility=Visibility.CURATED,
+                archetype=Archetype.GAUGE,
+                editorial=EditorialConfig(
+                    gauge_labels=("scarce", "normal", "abundant"),
+                    gauge_direction_labels=("rising", "flat", "falling"),
+                ),
+                sources=SourceSpec(
+                    kind="x_topics",
+                    queries=[TopicQuerySpec(key="prices", query="GPU prices")],
+                ),
+            ),
+            BriefDefinition(
+                slug="podcast-daily",
+                title="Podcast Daily",
+                visibility=Visibility.CURATED,
+                archetype=Archetype.TOPIC,
+                sources=SourceSpec(kind="podcast"),
+            ),
+            BriefDefinition(
+                slug="podcast-episodes",
+                title="Podcast Episodes",
+                visibility=Visibility.CURATED,
+                archetype=Archetype.TOPIC,
+                sources=SourceSpec(kind="podcast"),
+                schedule=ScheduleConfig(mode="immediate"),
+            ),
+        ]
+    )
+    gauge_b, daily_b, imm_b = extra[0], extra[1], extra[2]
+
+    # Seed Alice in Asia/Hong_Kong.
+    store.upsert_person(
+        "alice",
+        email="alice@example.com",
+        display_name="Alice",
+        default_timezone="Asia/Hong_Kong",
+    )
+
+    # 1. Gauge run with custom label + one_line verdict (NOT emailed to Alice -> still visible in History!).
+    g_run = store.claim_scheduled_run(gauge_b.id, "2026-11-28:slot_b")
+    assert g_run is not None
+    store.finish_run(
+        g_run,
+        state="completed",
+        subject="Curated Gauge — SCARCE ↑ · 2026-11-28 · Spot up",
+        brief_json=json.dumps(
+            {
+                "gauge": {
+                    "state": "scarce",
+                    "direction": "rising",
+                    "one_line": "B200 spot rates up 17% in 4 days; lead times 26-40w.",
+                },
+                "tickers": ["$NVDA"],
+            }
+        ),
+        rendered_html="<h1>Gauge report</h1>",
+        rendered_md="B200 spot rates up 17%",
+        gauge_state="scarce",
+        gauge_direction="rising",
+        n_new=5,
+    )
+
+    # 2. Topic digest run with top_signal + tickers + sent delivery + attachment.
+    d_run = store.claim_scheduled_run(daily_b.id, "2026-11-28:slot_b")
+    assert d_run is not None
+    store.finish_run(
+        d_run,
+        state="completed",
+        subject="Podcast Daily — PM 2026-11-28 · Nvidia export controls",
+        brief_json=json.dumps(
+            {
+                "top_signal": [{"headline": "Nvidia China channel tightening on new export rules"}],
+                "tickers": ["$NVDA", "$DELL", "$SMCI"],
+            }
+        ),
+        rendered_html="<h1>Podcast Daily PM</h1>",
+        rendered_md="Nvidia China channel tightening on new export rules",
+        n_new=3,
+    )
+    store.record_delivery_intent(
+        run_id=d_run,
+        person_sub="alice",
+        recipient_email="alice@example.com",
+        delivery_key=f"{d_run}:alice",
+    )
+    store.finalize_delivery(delivery_key=f"{d_run}:alice", state="sent", mail_id="m1")
+    saved_atts = store.save_run_attachments(
+        d_run,
+        [
+            MailAttachment(
+                filename="summary.txt",
+                content_type="text/plain",
+                content_base64=base64.b64encode(b"hello attachment").decode("ascii"),
+            )
+        ],
+    )
+    assert len(saved_atts) == 1
+
+    # 3. Two same-day immediate-mode runs -> should collapse into <details class="immediate-group">.
+    ep1 = store.claim_scheduled_run(imm_b.id, "item:ep1")
+    ep2 = store.claim_scheduled_run(imm_b.id, "item:ep2")
+    assert ep1 and ep2
+    store.finish_run(
+        ep1, state="completed", subject="[Podcast] Show A — Ep 1", rendered_html="<p>ep1</p>"
+    )
+    store.finish_run(
+        ep2, state="completed", subject="[Podcast] Show B — Ep 2", rendered_html="<p>ep2</p>"
+    )
+
+    # History renders Gauge Ribbon (custom label mapped to spark-high + one_line), local timezone,
+    # unsubscribed gauge run, top_signal headline, clickable tickers, collapsed immediate group, and split reader.
+    hist = client.get("/?view=history", headers={"X-Test-Sub": "alice"})
+    assert hist.status_code == 200
+    assert "Times in Asia/Hong_Kong" in hist.text
+    assert "SCARCE ↑" in hist.text
+    assert "spark-high" in hist.text
+    assert "B200 spot rates up 17% in 4 days" in hist.text
+    assert "Nvidia China channel tightening on new export rules" in hist.text
+    assert "$NVDA" in hist.text
+    assert 'class="immediate-group"' in hist.text
+    assert "2 items" in hist.text
+    assert 'id="history-reader"' in hist.text
+    assert "HKT" in hist.text
+
+    # Filtering to the immediate brief expands its episodes without collapsing.
+    imm_hist = client.get("/?view=history&brief=podcast-episodes", headers={"X-Test-Sub": "alice"})
+    assert imm_hist.status_code == 200
+    assert 'class="immediate-group"' not in imm_hist.text
+    assert "Show A — Ep 1" in imm_hist.text
+
+    # Searching by ticker matches only relevant runs.
+    tk_hist = client.get("/?view=history&q=%24DELL", headers={"X-Test-Sub": "alice"})
+    assert tk_hist.status_code == 200
+    assert d_run in tk_hist.text
+    assert ep1 not in tk_hist.text
+
+    # Selecting a specific run via ?run= loads it into the split reader & exposes attachment download.
+    sel_hist = client.get(f"/?view=history&run={d_run}", headers={"X-Test-Sub": "alice"})
+    assert sel_hist.status_code == 200
+    assert f'src="/connections/runs/{d_run}/content"' in sel_hist.text
+    assert "summary.txt" in sel_hist.text
+
+    # Standalone run JSON returns enriched metadata for split-pane switching.
+    run_json = client.get(
+        f"/connections/runs/{d_run}",
+        headers={"X-Test-Sub": "alice", "Accept": "application/json"},
+    )
+    assert run_json.status_code == 200
+    payload = run_json.json()
+    assert payload["brief_title"] == "Podcast Daily"
+    assert payload["receipt_label"] == "Sent to email"
+    assert len(payload["attachments"]) == 1
+    att_url = payload["attachments"][0]["url"]
+
+    # Authorized attachment download succeeds with safe headers.
+    att_resp = client.get(att_url, headers={"X-Test-Sub": "alice"})
+    assert att_resp.status_code == 200
+    assert att_resp.content == b"hello attachment"
+    assert 'attachment; filename="summary.txt"' in att_resp.headers["content-disposition"]
+    assert att_resp.headers["x-content-type-options"] == "nosniff"
+
+    # Unauthenticated attachment download is refused.
+    assert client.get(att_url).status_code == 401
+
+    # Private personal brief attachment cannot be downloaded by another user (403).
+    personal = store.create_personal_brief(
+        "alice",
+        BriefDefinition(
+            slug="alice-priv",
+            title="Alice Private",
+            owner_sub="alice",
+            visibility=Visibility.PERSONAL,
+            archetype=Archetype.TOPIC,
+            sources=SourceSpec(
+                kind="x_topics", queries=[TopicQuerySpec(key="k", query="private query")]
+            ),
+        ),
+    )
+    p_run = store.claim_scheduled_run(personal.id, "2026-11-28:slot_a")
+    assert p_run is not None
+    store.finish_run(p_run, state="completed", subject="Secret", rendered_html="<p>secret</p>")
+    store.save_run_attachments(
+        p_run,
+        [
+            MailAttachment(
+                filename="secret.pdf",
+                content_type="application/pdf",
+                content_base64=base64.b64encode(b"%PDF-secret").decode("ascii"),
+            )
+        ],
+    )
+    p_atts = store.list_run_attachments_meta(p_run)
+    assert len(p_atts) == 1
+    p_att_url = f"/connections/runs/{p_run}/attachments/{p_atts[0]['id']}"
+    assert client.get(p_att_url, headers={"X-Test-Sub": "alice"}).status_code == 200
+    assert client.get(p_att_url, headers={"X-Test-Sub": "bob"}).status_code == 403

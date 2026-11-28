@@ -291,4 +291,193 @@
     kindSelect.addEventListener("change", syncSourceFields);
     syncSourceFields();
   }
+
+  // Auto-submit filter dropdowns (History brief filter).
+  document.querySelectorAll('select[data-auto-submit="true"]').forEach((sel) => {
+    sel.addEventListener("change", () => {
+      if (sel.form) sel.form.submit();
+    });
+  });
+
+  // Master-Detail split reader on History (>=960px); falls back to full-page navigation on mobile.
+  const readerPane = document.getElementById("history-reader");
+  if (readerPane) {
+    const splitMQ = window.matchMedia("(min-width: 960px)");
+    const frameEl = document.getElementById("reader-frame");
+    const emptyEl = document.getElementById("reader-empty");
+    const titleEl = document.getElementById("reader-title");
+    const timeEl = document.getElementById("reader-time");
+    const receiptEl = document.getElementById("reader-receipt");
+    const retryEl = document.getElementById("reader-retry");
+    const errSlot = document.getElementById("reader-error-slot");
+    const attSlot = document.getElementById("reader-attachments");
+    const fullLink = document.getElementById("reader-full");
+    const prevBtn = document.getElementById("reader-prev");
+    const nextBtn = document.getElementById("reader-next");
+
+    const orderedRunIds = () =>
+      Array.from(document.querySelectorAll(".history-item[data-run-id]")).map(
+        (el) => el.dataset.runId || "",
+      );
+
+    const syncPrevNext = (activeId) => {
+      const ids = orderedRunIds();
+      const idx = ids.indexOf(activeId);
+      if (prevBtn) prevBtn.disabled = idx <= 0;
+      if (nextBtn) nextBtn.disabled = idx === -1 || idx >= ids.length - 1;
+    };
+
+    const selectRunInPane = async (runId) => {
+      if (!runId) return;
+      readerPane.dataset.activeRun = runId;
+      document.querySelectorAll(".history-item[data-run-id]").forEach((item) => {
+        const match = item.dataset.runId === runId;
+        item.classList.toggle("is-selected", match);
+        const link = item.querySelector(".history-item-link");
+        if (link) {
+          if (match) link.setAttribute("aria-current", "true");
+          else link.removeAttribute("aria-current");
+        }
+        if (match) {
+          const parentGroup = item.closest("details.immediate-group");
+          if (parentGroup) parentGroup.open = true;
+          item.scrollIntoView({ block: "nearest" });
+        }
+      });
+      syncPrevNext(runId);
+
+      // Update URL without full-page reload.
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.set("view", "history");
+        url.searchParams.set("run", runId);
+        window.history.replaceState(null, "", url.pathname + url.search);
+      } catch (_) {}
+
+      if (fullLink) fullLink.setAttribute("href", `/connections/runs/${encodeURIComponent(runId)}`);
+      if (frameEl) {
+        frameEl.hidden = false;
+        frameEl.setAttribute("src", `/connections/runs/${encodeURIComponent(runId)}/content`);
+      }
+      if (emptyEl) emptyEl.hidden = true;
+
+      try {
+        const resp = await fetch(`/connections/runs/${encodeURIComponent(runId)}`, {
+          headers: { Accept: "application/json" },
+          credentials: "same-origin",
+          cache: "no-store",
+        });
+        if (!resp.ok) return;
+        const data = await resp.json();
+        if (readerPane.dataset.activeRun !== runId) return;
+        if (titleEl) titleEl.textContent = data.brief_title || "";
+        if (timeEl) timeEl.textContent = data.local_time || "";
+        if (receiptEl) {
+          const pill = document.createElement("span");
+          pill.className = `badge ${data.receipt_tone || "neutral"}`;
+          pill.textContent = data.receipt_label || "";
+          receiptEl.replaceChildren(pill);
+        }
+        if (retryEl) {
+          if (data.can_retry) {
+            const f = document.createElement("form");
+            f.className = "inline-form";
+            f.method = "post";
+            f.action = `/connections/runs/${encodeURIComponent(runId)}/retry`;
+            f.dataset.async = "reload";
+            const b = document.createElement("button");
+            b.type = "submit";
+            b.className = "button secondary btn-xs";
+            b.textContent = "Retry send";
+            f.append(b);
+            retryEl.replaceChildren(f);
+          } else {
+            retryEl.replaceChildren();
+          }
+        }
+        if (errSlot) {
+          if (data.error && data.receipt_tone === "bad") {
+            const box = document.createElement("div");
+            box.className = "reader-error callout bad";
+            const p = document.createElement("p");
+            p.textContent = data.error;
+            box.append(p);
+            errSlot.replaceChildren(box);
+          } else {
+            errSlot.replaceChildren();
+          }
+        }
+        if (attSlot) {
+          const atts = Array.isArray(data.attachments) ? data.attachments : [];
+          if (atts.length > 0) {
+            attSlot.replaceChildren(
+              ...atts.map((a) => {
+                const link = document.createElement("a");
+                link.className = "att-chip";
+                link.setAttribute("href", a.url);
+                link.textContent = `📎 ${a.filename} (${a.size_label})`;
+                return link;
+              }),
+            );
+            attSlot.hidden = false;
+          } else {
+            attSlot.replaceChildren();
+            attSlot.hidden = true;
+          }
+        }
+        if (!data.has_html && frameEl && emptyEl) {
+          frameEl.hidden = true;
+          frameEl.setAttribute("src", "about:blank");
+          const box = document.createElement("div");
+          box.className = "callout info";
+          const p = document.createElement("p");
+          p.textContent = `Run ${runId} is ${data.state || "pending"} and has no rendered HTML report.`;
+          box.append(p);
+          emptyEl.replaceChildren(box);
+          emptyEl.hidden = false;
+        }
+      } catch (_) {}
+    };
+
+    document.addEventListener("click", (event) => {
+      if (!splitMQ.matches) return;
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) {
+        return;
+      }
+      const trigger = event.target.closest("a[data-run-select]");
+      if (!trigger) return;
+      event.preventDefault();
+      selectRunInPane(trigger.dataset.runSelect || "");
+    });
+
+    const stepRun = (delta) => {
+      const ids = orderedRunIds();
+      if (!ids.length) return;
+      const cur = readerPane.dataset.activeRun || "";
+      const idx = ids.indexOf(cur);
+      const nextIdx = idx === -1 ? 0 : idx + delta;
+      if (nextIdx >= 0 && nextIdx < ids.length) {
+        selectRunInPane(ids[nextIdx]);
+      }
+    };
+
+    prevBtn?.addEventListener("click", () => stepRun(-1));
+    nextBtn?.addEventListener("click", () => stepRun(1));
+
+    document.addEventListener("keydown", (event) => {
+      if (!splitMQ.matches) return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const tag = (event.target?.tagName || "").toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select") return;
+      if (event.key === "j") {
+        event.preventDefault();
+        stepRun(1);
+      } else if (event.key === "k") {
+        event.preventDefault();
+        stepRun(-1);
+      }
+    });
+
+    syncPrevNext(readerPane.dataset.activeRun || "");
+  }
 })();

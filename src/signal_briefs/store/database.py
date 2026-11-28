@@ -1946,6 +1946,266 @@ class Store:
                 return None
             return dict(row)
 
+    def list_run_attachments_meta(self, run_id: str) -> list[dict[str, Any]]:
+        """Return persisted attachment metadata for `run_id` (only rows whose file exists on disk)."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, filename, content_type, rel_path, size_bytes
+                FROM run_attachments
+                WHERE run_id = ?
+                ORDER BY id ASC
+                """,
+                (run_id,),
+            ).fetchall()
+        base_dir = self._attachments_dir().resolve()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            target = (self._attachments_dir() / str(r["rel_path"])).resolve()
+            if target.is_relative_to(base_dir) and target.is_file():
+                out.append(
+                    {
+                        "id": int(r["id"]),
+                        "filename": str(r["filename"]),
+                        "content_type": str(r["content_type"]),
+                        "size_bytes": int(r["size_bytes"]),
+                    }
+                )
+        return out
+
+    def read_run_attachment(self, run_id: str, attachment_id: int) -> tuple[str, str, bytes] | None:
+        """Read one persisted attachment after path and SHA-256 verification."""
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT filename, content_type, rel_path, sha256
+                FROM run_attachments
+                WHERE run_id = ? AND id = ?
+                """,
+                (run_id, attachment_id),
+            ).fetchone()
+        if row is None:
+            return None
+        base_dir = self._attachments_dir().resolve()
+        target = (self._attachments_dir() / str(row["rel_path"])).resolve()
+        if not target.is_relative_to(base_dir) or not target.is_file():
+            return None
+        raw = target.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != str(row["sha256"]):
+            return None
+        return (str(row["filename"]), str(row["content_type"]), raw)
+
+    def get_delivery_for_run(self, run_id: str, person_sub: str) -> dict[str, Any] | None:
+        """Return this user's delivery record for `run_id`, if any."""
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT state, recipient_email, error, created_at, sent_at
+                FROM deliveries
+                WHERE run_id = ? AND person_sub = ?
+                """,
+                (run_id, person_sub),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_adjacent_runs(
+        self,
+        run_id: str,
+        person_sub: str,
+        *,
+        viewer_groups: frozenset[str] = frozenset(),
+    ) -> tuple[str | None, str | None]:
+        """Return `(newer_run_id, older_run_id)` within the same brief visible to `person_sub`."""
+        grp_clause, grp_params = _group_sql_clause(viewer_groups, alias="b")
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                SELECT r.brief_id, r.created_at, r.trigger
+                FROM runs r
+                JOIN briefs b ON b.id = r.brief_id
+                WHERE r.run_id = ?
+                """,
+                (run_id,),
+            ).fetchone()
+            if cur is None:
+                return (None, None)
+            is_preview = str(cur["trigger"]) == "preview"
+            trig_clause = (
+                "r.trigger = 'preview' AND r.requested_by = ?"
+                if is_preview
+                else "r.trigger != 'preview'"
+            )
+            base_params: list[Any] = [
+                cur["brief_id"],
+                person_sub,
+                *grp_params,
+                person_sub,
+            ]
+            if is_preview:
+                base_params.append(person_sub)
+            newer = conn.execute(
+                f"""
+                SELECT r.run_id
+                FROM runs r
+                JOIN briefs b ON b.id = r.brief_id
+                WHERE r.brief_id = ?
+                  AND (b.visibility = 'curated' OR b.owner_sub = ?)
+                  AND {grp_clause}
+                  AND (r.recipient_sub IS NULL OR r.recipient_sub = ?)
+                  AND {trig_clause}
+                  AND (r.created_at > ? OR (r.created_at = ? AND r.run_id > ?))
+                ORDER BY r.created_at ASC, r.run_id ASC
+                LIMIT 1
+                """,
+                [*base_params, cur["created_at"], cur["created_at"], run_id],
+            ).fetchone()
+            older = conn.execute(
+                f"""
+                SELECT r.run_id
+                FROM runs r
+                JOIN briefs b ON b.id = r.brief_id
+                WHERE r.brief_id = ?
+                  AND (b.visibility = 'curated' OR b.owner_sub = ?)
+                  AND {grp_clause}
+                  AND (r.recipient_sub IS NULL OR r.recipient_sub = ?)
+                  AND {trig_clause}
+                  AND (r.created_at < ? OR (r.created_at = ? AND r.run_id < ?))
+                ORDER BY r.created_at DESC, r.run_id DESC
+                LIMIT 1
+                """,
+                [*base_params, cur["created_at"], cur["created_at"], run_id],
+            ).fetchone()
+            return (
+                str(newer["run_id"]) if newer else None,
+                str(older["run_id"]) if older else None,
+            )
+
+    def list_history_runs(
+        self,
+        person_sub: str,
+        *,
+        scope: str = "digests",
+        brief_slug: str | None = None,
+        query: str | None = None,
+        limit: int = 40,
+        offset: int = 0,
+        viewer_groups: frozenset[str] = frozenset(),
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """List visible runs LEFT JOIN deliveries & subscriptions for the History Reader."""
+        grp_clause, grp_params = _group_sql_clause(viewer_groups, alias="b")
+        clauses = [
+            "(b.visibility = 'curated' OR b.owner_sub = ?)",
+            grp_clause,
+            "(r.recipient_sub IS NULL OR r.recipient_sub = ?)",
+        ]
+        params: list[Any] = [person_sub, person_sub, person_sub, *grp_params, person_sub]
+        if scope == "previews":
+            clauses.append("r.trigger = 'preview' AND r.requested_by = ?")
+            params.append(person_sub)
+        elif scope == "issues":
+            clauses.append(
+                "r.trigger != 'preview' AND (r.state = 'failed' OR d.state IN ('failed', 'possibly_sent'))"
+            )
+        elif scope == "emailed":
+            clauses.append("r.trigger != 'preview' AND d.id IS NOT NULL")
+        else:
+            clauses.append("r.trigger != 'preview'")
+        if brief_slug:
+            clauses.append("b.slug = ?")
+            params.append(brief_slug.strip().lower())
+        q_clean = (query or "").strip()
+        if q_clean:
+            needle = f"%{q_clean.lower()}%"
+            clauses.append(
+                "(LOWER(r.subject) LIKE ? OR LOWER(COALESCE(r.rendered_md, '')) LIKE ? OR LOWER(COALESCE(r.brief_json, '')) LIKE ?)"
+            )
+            params.extend([needle, needle, needle])
+        capped = max(1, min(limit, 100))
+        safe_offset = max(0, offset)
+        params.extend([capped + 1, safe_offset])
+        sql = f"""
+            SELECT r.run_id, r.brief_id, b.slug AS brief_slug, b.title AS brief_title,
+                   b.archetype, b.schedule_json, r.slot_key, r.trigger,
+                   r.state AS run_state, r.subject, r.brief_json, r.rendered_md,
+                   CASE WHEN r.rendered_html IS NOT NULL AND r.rendered_html != '' THEN 1 ELSE 0 END AS has_html,
+                   r.gauge_state, r.gauge_direction, r.n_new, r.error AS run_error,
+                   r.created_at, r.finished_at,
+                   d.state AS delivery_state, d.recipient_email, d.error AS delivery_error, d.sent_at,
+                   s.enabled AS sub_enabled
+            FROM runs r
+            JOIN briefs b ON b.id = r.brief_id
+            LEFT JOIN deliveries d ON d.run_id = r.run_id AND d.person_sub = ?
+            LEFT JOIN subscriptions s ON s.brief_id = b.id AND s.person_sub = ?
+            WHERE {" AND ".join(clauses)}
+            ORDER BY r.created_at DESC, r.run_id DESC
+            LIMIT ? OFFSET ?
+        """
+        with self.connect() as conn:
+            raw_rows = conn.execute(sql, params).fetchall()
+            has_more = len(raw_rows) > capped
+            items = [dict(r) for r in raw_rows[:capped]]
+            if items:
+                run_ids = [str(it["run_id"]) for it in items]
+                placeholders = ", ".join("?" for _ in run_ids)
+                att_rows = conn.execute(
+                    f"""
+                    SELECT run_id, id, filename, content_type, rel_path, size_bytes
+                    FROM run_attachments
+                    WHERE run_id IN ({placeholders})
+                    ORDER BY id ASC
+                    """,
+                    run_ids,
+                ).fetchall()
+                base_dir = self._attachments_dir().resolve()
+                att_map: dict[str, list[dict[str, Any]]] = {}
+                for ar in att_rows:
+                    target = (self._attachments_dir() / str(ar["rel_path"])).resolve()
+                    if target.is_relative_to(base_dir) and target.is_file():
+                        att_map.setdefault(str(ar["run_id"]), []).append(
+                            {
+                                "id": int(ar["id"]),
+                                "filename": str(ar["filename"]),
+                                "content_type": str(ar["content_type"]),
+                                "size_bytes": int(ar["size_bytes"]),
+                            }
+                        )
+                for it in items:
+                    it["attachments"] = att_map.get(str(it["run_id"]), [])
+            return items, has_more
+
+    def count_history_scopes(
+        self,
+        person_sub: str,
+        *,
+        viewer_groups: frozenset[str] = frozenset(),
+    ) -> dict[str, int]:
+        """Count visible runs by History scope (`digests`, `issues`, `previews`)."""
+        grp_clause, grp_params = _group_sql_clause(viewer_groups, alias="b")
+        with self.connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT
+                    SUM(CASE WHEN r.trigger != 'preview' THEN 1 ELSE 0 END) AS digests,
+                    SUM(CASE WHEN r.trigger != 'preview' AND (r.state = 'failed' OR d.state IN ('failed', 'possibly_sent')) THEN 1 ELSE 0 END) AS issues,
+                    SUM(CASE WHEN r.trigger = 'preview' AND r.requested_by = ? THEN 1 ELSE 0 END) AS previews
+                FROM runs r
+                JOIN briefs b ON b.id = r.brief_id
+                LEFT JOIN deliveries d ON d.run_id = r.run_id AND d.person_sub = ?
+                WHERE (b.visibility = 'curated' OR b.owner_sub = ?)
+                  AND {grp_clause}
+                  AND (r.recipient_sub IS NULL OR r.recipient_sub = ?)
+                  AND (r.trigger != 'preview' OR r.requested_by = ?)
+                """,
+                [person_sub, person_sub, person_sub, *grp_params, person_sub, person_sub],
+            ).fetchone()
+            if row is None:
+                return {"digests": 0, "issues": 0, "previews": 0}
+            return {
+                "digests": int(row["digests"] or 0),
+                "issues": int(row["issues"] or 0),
+                "previews": int(row["previews"] or 0),
+            }
+
     def recent_deliveries_for_person(
         self,
         person_sub: str,

@@ -87,6 +87,8 @@ class QuotaSettings:
     daily_source_call_budget: int = 60
     previews_per_hour: int = 6
     builder_drafts_per_hour: int = 12
+    attachment_retention_days: int = 90
+    preview_retention_days: int = 30
 
 
 @dataclass(frozen=True)
@@ -228,6 +230,20 @@ def load_settings(config_path: Path | None = None) -> Settings:
         daily_source_call_budget=int(q_raw.get("daily_source_call_budget", 60)),
         previews_per_hour=int(q_raw.get("previews_per_hour", 6)),
         builder_drafts_per_hour=int(q_raw.get("builder_drafts_per_hour", 12)),
+        attachment_retention_days=max(
+            1,
+            int(
+                os.environ.get("SIGNAL_BRIEFS_ATTACHMENT_RETENTION_DAYS", "").strip()
+                or q_raw.get("attachment_retention_days", 90)
+            ),
+        ),
+        preview_retention_days=max(
+            1,
+            int(
+                os.environ.get("SIGNAL_BRIEFS_PREVIEW_RETENTION_DAYS", "").strip()
+                or q_raw.get("preview_retention_days", 30)
+            ),
+        ),
     )
 
     pubs_raw = raw.get("publishers", {})

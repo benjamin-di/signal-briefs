@@ -778,11 +778,15 @@ def test_instant_preview_card_cta_and_viewer_regenerate_controls(tmp_path: Path)
         n_new=1,
     )
     alice_after_preview = client.get("/", headers=alice)
-    assert f'href="/connections/runs/{alice_preview}">Preview</a>' in alice_after_preview.text
+    assert (
+        f'href="/?view=history&amp;scope=previews&amp;run={alice_preview}">Read latest →</a>'
+        in alice_after_preview.text
+    )
+    assert 'class="card-options"' in alice_after_preview.text
     assert f'data-preview-brief="{curated.id}"' not in alice_after_preview.text
 
     bob_after_alice_preview = client.get("/", headers=bob)
-    assert f"/connections/runs/{alice_preview}" not in bob_after_alice_preview.text
+    assert f"run={alice_preview}" not in bob_after_alice_preview.text
     assert f'data-preview-brief="{curated.id}">Preview</button>' in bob_after_alice_preview.text
 
     # 3. A completed scheduled run becomes Bob's instant link too, and survives a later failed run.
@@ -800,8 +804,8 @@ def test_instant_preview_card_cta_and_viewer_regenerate_controls(tmp_path: Path)
     store.finish_run(sched_fail, state="failed", error="upstream timeout")
 
     bob_after_fail = client.get("/", headers=bob)
-    assert f'href="/connections/runs/{sched_ok}">Preview</a>' in bob_after_fail.text
-    assert f"/connections/runs/{sched_fail}" not in bob_after_fail.text
+    assert f'href="/?view=history&amp;run={sched_ok}">Read latest →</a>' in bob_after_fail.text
+    assert f"run={sched_fail}" not in bob_after_fail.text
 
     # 4. Run viewer shows Run fresh preview + #preview-output for non-external briefs.
     viewer = client.get(f"/connections/runs/{sched_ok}", headers=bob)
@@ -811,7 +815,7 @@ def test_instant_preview_card_cta_and_viewer_regenerate_controls(tmp_path: Path)
     assert 'href="/?view=briefs"' in viewer.text
     assert 'href="/?view=history"' in viewer.text
 
-    # 5. External brief with a rendered run gets instant Preview on card, but NO Run fresh preview in viewer.
+    # 5. External brief with a rendered run gets instant Read latest on card, but NO Run fresh preview in viewer.
     ext_res = store.publish_external_run(
         brief_id=external.id,
         person_sub="alice",
@@ -824,9 +828,9 @@ def test_instant_preview_card_cta_and_viewer_regenerate_controls(tmp_path: Path)
     )
     ext_run = ext_res["run_id"]
     alice_ext = client.get("/", headers=alice)
-    assert f'href="/connections/runs/{ext_run}">Preview</a>' in alice_ext.text
+    assert f'href="/?view=history&amp;run={ext_run}">Read latest →</a>' in alice_ext.text
     bob_ext = client.get("/", headers=bob)
-    assert f"/connections/runs/{ext_run}" not in bob_ext.text
+    assert f"run={ext_run}" not in bob_ext.text
     ext_viewer = client.get(f"/connections/runs/{ext_run}", headers=alice)
     assert ext_viewer.status_code == 200
     assert "Run fresh preview" not in ext_viewer.text
@@ -1118,3 +1122,85 @@ def test_history_master_detail_gauges_filters_collapsing_and_attachments(tmp_pat
     p_att_url = f"/connections/runs/{p_run}/attachments/{p_atts[0]['id']}"
     assert client.get(p_att_url, headers={"X-Test-Sub": "alice"}).status_code == 200
     assert client.get(p_att_url, headers={"X-Test-Sub": "bob"}).status_code == 403
+
+
+def test_external_archive_only_attachments_preview_prune_and_history_days_filter(
+    tmp_path: Path,
+) -> None:
+    import base64
+    from datetime import datetime, timedelta, timezone
+
+    from signal_briefs.models import MailAttachment
+
+    client, store, curated = _make_client(tmp_path)
+    external = store.sync_curated_briefs(
+        [
+            BriefDefinition(
+                slug="portfolio-pnl",
+                title="Portfolio P&L",
+                visibility=Visibility.CURATED,
+                archetype=Archetype.TOPIC,
+                sources=SourceSpec(kind="external"),
+            )
+        ]
+    )[0]
+    store.upsert_person("alice", email="alice@example.com", display_name="Alice")
+
+    # 1. External publish with deliver=False STILL persists attachments for History download.
+    res = store.publish_external_run(
+        brief_id=external.id,
+        person_sub="alice",
+        recipient_email="alice@example.com",
+        item_key="2026-11-28:final",
+        subject="Final daily P&L",
+        rendered_html="<p>P&amp;L</p>",
+        rendered_md="P&L summary",
+        deliver=False,
+        attachments=[
+            MailAttachment(
+                filename="pnl.pdf",
+                content_type="application/pdf",
+                content_base64=base64.b64encode(b"%PDF-pnl").decode("ascii"),
+            )
+        ],
+    )
+    ext_rid = res["run_id"]
+    atts = store.list_run_attachments_meta(ext_rid)
+    assert len(atts) == 1 and atts[0]["filename"] == "pnl.pdf"
+    dl = client.get(
+        f"/connections/runs/{ext_rid}/attachments/{atts[0]['id']}",
+        headers={"X-Test-Sub": "alice"},
+    )
+    assert dl.status_code == 200 and dl.content == b"%PDF-pnl"
+
+    # 2. History ?days=7 excludes runs older than 7 days while keeping recent ones.
+    old_rid = store.claim_scheduled_run(curated.id, "2026-10-01:slot_a")
+    assert old_rid is not None
+    store.finish_run(old_rid, state="completed", subject="Old Report", rendered_html="<p>old</p>")
+    old_ts = (datetime.now(timezone.utc) - timedelta(days=20)).isoformat()
+    with store.connect(immediate=True) as conn:
+        conn.execute("UPDATE runs SET created_at = ? WHERE run_id = ?", (old_ts, old_rid))
+
+    h7 = client.get("/?view=history&days=7", headers={"X-Test-Sub": "alice"})
+    assert h7.status_code == 200
+    assert ext_rid in h7.text
+    assert old_rid not in h7.text
+
+    h30 = client.get("/?view=history&days=30", headers={"X-Test-Sub": "alice"})
+    assert h30.status_code == 200
+    assert ext_rid in h30.text
+    assert old_rid in h30.text
+
+    # 3. prune_old_previews deletes expired terminal previews but never touches scheduled runs.
+    old_prev = store.enqueue_preview_run(curated.id, "alice")
+    store.finish_run(
+        old_prev, state="completed", subject="Expired Preview", rendered_html="<p>p</p>"
+    )
+    very_old_ts = (datetime.now(timezone.utc) - timedelta(days=45)).isoformat()
+    with store.connect(immediate=True) as conn:
+        conn.execute("UPDATE runs SET created_at = ? WHERE run_id = ?", (very_old_ts, old_prev))
+
+    deleted = store.prune_old_previews(days=30)
+    assert deleted == 1
+    assert store.get_run(old_prev) is None
+    assert store.get_run(old_rid) is not None

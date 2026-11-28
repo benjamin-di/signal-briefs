@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "signal-briefs"
-version = "0.19.0"
+version = "0.20.0"
 description = "Multi-user scheduled X & web intelligence briefs with pluggable sources, structured synthesis, an OIDC web UI, and an MCP server"
 requires-python = ">=3.12"
 license = "MIT"

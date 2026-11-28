@@ -223,7 +223,7 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
 
     @server.tool(
         name="briefs_recent_reports",
-        description="List recent brief runs/reports visible to you, optionally filtered by brief slug.",
+        description="List recent brief runs/reports visible to you, with optional brief, date-window, offset, and delivery-issue filters.",
         annotations={"readOnlyHint": True, "openWorldHint": False},
     )
     def briefs_recent_reports(
@@ -231,22 +231,64 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         include_previews: Annotated[
             bool, Field(description="Include your own dry-run previews")
         ] = False,
+        issues_only: Annotated[
+            bool, Field(description="Only return failed runs or failed/uncertain deliveries")
+        ] = False,
+        since: Annotated[
+            str | None, Field(description="Optional inclusive start date (YYYY-MM-DD, UTC)")
+        ] = None,
+        until: Annotated[
+            str | None, Field(description="Optional inclusive end date (YYYY-MM-DD, UTC)")
+        ] = None,
         limit: Annotated[int, Field(ge=1, le=50, description="Max reports to return")] = 15,
+        offset: Annotated[int, Field(ge=0, le=5000, description="Pagination offset")] = 0,
     ) -> dict[str, Any]:
         sub = _caller()
         groups = groups_context.get()
-        runs = store.list_runs_for_person(
-            sub,
-            brief_slug=slug,
-            include_previews=include_previews,
-            limit=limit,
-            viewer_groups=groups,
-        )
-        return {"reports": runs, "count": len(runs)}
+        try:
+            runs = store.list_runs_for_person(
+                sub,
+                brief_slug=slug,
+                include_previews=include_previews,
+                issues_only=issues_only,
+                since=since,
+                until=until,
+                limit=limit,
+                offset=offset,
+                viewer_groups=groups,
+            )
+        except StoreError as exc:
+            raise ToolError(str(exc)) from exc
+        enriched = []
+        for r in runs:
+            lead = ""
+            tickers: list[str] = []
+            raw_json = r.get("brief_json")
+            if isinstance(raw_json, str) and raw_json.strip():
+                try:
+                    parsed = json.loads(raw_json)
+                    if isinstance(parsed, dict):
+                        if r.get("archetype") == "gauge":
+                            lead = str((parsed.get("gauge") or {}).get("one_line") or "").strip()
+                        if not lead:
+                            ts = parsed.get("top_signal")
+                            if isinstance(ts, list) and ts and isinstance(ts[0], dict):
+                                lead = str(ts[0].get("headline") or "").strip()
+                        raw_tks = parsed.get("tickers")
+                        if isinstance(raw_tks, list):
+                            tickers = [str(t).strip() for t in raw_tks[:6] if str(t).strip()]
+                except json.JSONDecodeError:
+                    pass
+            item = {k: v for k, v in r.items() if k != "brief_json"}
+            item["lead_headline"] = lead or str(r.get("subject") or "")
+            item["tickers"] = tickers
+            item["attachment_count"] = int(r.get("attachment_count") or 0)
+            enriched.append(item)
+        return {"reports": enriched, "count": len(enriched), "offset": offset}
 
     @server.tool(
         name="briefs_read_report",
-        description="Read a past report's structured JSON and Markdown by run_id, or the latest report for a brief slug (with optional synthetic sample fallback for external briefs).",
+        description="Read a past report's structured JSON, Markdown, and persisted attachment metadata by run_id or brief slug.",
         annotations={"readOnlyHint": True, "openWorldHint": False},
     )
     def briefs_read_report(
@@ -300,6 +342,7 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                         "updated_at": sample["updated_at"],
                         "brief": None,
                         "markdown": "",
+                        "attachments": [],
                     }
             raise ToolError("Report not found.")
         return {
@@ -315,11 +358,12 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
             "created_at": run["created_at"],
             "brief": json.loads(run["brief_json"]) if run.get("brief_json") else None,
             "markdown": run.get("rendered_md") or "",
+            "attachments": store.list_run_attachments_meta(str(run["run_id"])),
         }
 
     @server.tool(
         name="briefs_search_reports",
-        description="Search past reports (subjects, tickers, and body text) across briefs visible to you.",
+        description="Search past reports (subjects, tickers, and body text) across briefs visible to you, with optional date bounds.",
         annotations={"readOnlyHint": True, "openWorldHint": False},
     )
     def briefs_search_reports(
@@ -327,13 +371,28 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
             str, Field(min_length=2, max_length=120, description="Search term or ticker")
         ],
         slug: Annotated[str | None, Field(description="Optional brief slug filter")] = None,
+        since: Annotated[
+            str | None, Field(description="Optional inclusive start date (YYYY-MM-DD, UTC)")
+        ] = None,
+        until: Annotated[
+            str | None, Field(description="Optional inclusive end date (YYYY-MM-DD, UTC)")
+        ] = None,
         limit: Annotated[int, Field(ge=1, le=30, description="Max matches")] = 10,
     ) -> dict[str, Any]:
         sub = _caller()
         groups = groups_context.get()
-        rows = store.search_runs_for_person(
-            sub, query, brief_slug=slug, limit=limit, viewer_groups=groups
-        )
+        try:
+            rows = store.search_runs_for_person(
+                sub,
+                query,
+                brief_slug=slug,
+                since=since,
+                until=until,
+                limit=limit,
+                viewer_groups=groups,
+            )
+        except StoreError as exc:
+            raise ToolError(str(exc)) from exc
         hits = [
             {
                 "run_id": r["run_id"],

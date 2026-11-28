@@ -272,6 +272,124 @@ def test_http_mcp_auth_boundary(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_mcp_date_windows_issues_only_and_attachment_metadata(tmp_path: Path) -> None:
+    import base64
+
+    from signal_briefs.models import MailAttachment
+
+    settings, store, curated = _seed_store(tmp_path)
+    # Seed a second run on an earlier date with a failed delivery and an attachment.
+    r_old = store.claim_scheduled_run(curated.id, "2026-10-15:slot_b")
+    assert r_old is not None
+    store.finish_run(
+        r_old,
+        state="completed",
+        subject="Compute watch — LOOSE ↓ · 2026-10-15 · Old pricing",
+        brief_json=json.dumps(
+            {
+                "gauge": {
+                    "state": "loose",
+                    "direction": "easing",
+                    "one_line": "October GPU spot prices fell 12%.",
+                },
+                "tickers": ["$NVDA", "$AMD"],
+            }
+        ),
+        rendered_html="<p>old</p>",
+        rendered_md="October GPU spot prices fell 12% for $NVDA.",
+        gauge_state="loose",
+        gauge_direction="easing",
+        n_new=4,
+    )
+    with store.connect(immediate=True) as conn:
+        conn.execute(
+            "UPDATE runs SET created_at = '2026-10-15T12:00:00+00:00' WHERE run_id = ?",
+            (r_old,),
+        )
+    store.record_delivery_intent(
+        run_id=r_old,
+        person_sub="alice",
+        recipient_email="alice@example.com",
+        delivery_key=f"{r_old}:alice",
+    )
+    store.finalize_delivery(delivery_key=f"{r_old}:alice", state="failed", error="smtp 550")
+    store.save_run_attachments(
+        r_old,
+        [
+            MailAttachment(
+                filename="report.pdf",
+                content_type="application/pdf",
+                content_base64=base64.b64encode(b"%PDF-1.4").decode("ascii"),
+            )
+        ],
+    )
+
+    mcp = create_mcp(settings, store)
+    tok = person_context.set("alice")
+    try:
+        async with Client(mcp) as client:
+            # Date window narrows to October only and returns enriched fields.
+            oct_res = json.loads(
+                (
+                    await client.call_tool(
+                        "briefs_recent_reports",
+                        {"since": "2026-10-01", "until": "2026-10-31"},
+                    )
+                )
+                .content[0]
+                .text
+            )
+            assert oct_res["count"] == 1
+            rep = oct_res["reports"][0]
+            assert rep["run_id"] == r_old
+            assert rep["delivery_state"] == "failed"
+            assert rep["lead_headline"] == "October GPU spot prices fell 12%."
+            assert rep["tickers"] == ["$NVDA", "$AMD"]
+            assert rep["attachment_count"] == 1
+
+            # issues_only returns only the failed delivery run.
+            iss = json.loads(
+                (await client.call_tool("briefs_recent_reports", {"issues_only": True}))
+                .content[0]
+                .text
+            )
+            assert [r["run_id"] for r in iss["reports"]] == [r_old]
+
+            # briefs_read_report exposes persisted attachment metadata.
+            read_res = json.loads(
+                (await client.call_tool("briefs_read_report", {"run_id": r_old})).content[0].text
+            )
+            assert len(read_res["attachments"]) == 1
+            assert read_res["attachments"][0]["filename"] == "report.pdf"
+
+            # briefs_search_reports honors since/until date bounds.
+            search_oct = json.loads(
+                (
+                    await client.call_tool(
+                        "briefs_search_reports",
+                        {"query": "October", "since": "2026-10-01", "until": "2026-10-31"},
+                    )
+                )
+                .content[0]
+                .text
+            )
+            assert search_oct["count"] == 1
+            search_nov = json.loads(
+                (
+                    await client.call_tool(
+                        "briefs_search_reports",
+                        {"query": "October", "since": "2026-11-01"},
+                    )
+                )
+                .content[0]
+                .text
+            )
+            assert search_nov["count"] == 0
+    finally:
+        person_context.reset(tok)
+
+
+@pytest.mark.asyncio
 async def test_mcp_multisource_and_empty_email_warning(tmp_path: Path) -> None:
     settings, store, _curated = _seed_store(tmp_path)
     mcp = create_mcp(settings, store)

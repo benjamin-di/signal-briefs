@@ -238,6 +238,34 @@ def _group_sql_clause(
     return f"({alias}.required_group = '' OR {alias}.required_group IN ({placeholders}))", groups
 
 
+def _date_bounds_sql(
+    since: str | None,
+    until: str | None,
+    *,
+    col: str = "r.created_at",
+) -> tuple[list[str], list[Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if since and since.strip():
+        raw = since.strip()
+        try:
+            d = datetime.strptime(raw, "%Y-%m-%d").date()
+        except ValueError as exc:
+            raise StoreError(f"invalid since date (expected YYYY-MM-DD): {raw!r}") from exc
+        clauses.append(f"{col} >= ?")
+        params.append(f"{d.isoformat()}T00:00:00")
+    if until and until.strip():
+        raw = until.strip()
+        try:
+            d = datetime.strptime(raw, "%Y-%m-%d").date()
+        except ValueError as exc:
+            raise StoreError(f"invalid until date (expected YYYY-MM-DD): {raw!r}") from exc
+        next_day = d + timedelta(days=1)
+        clauses.append(f"{col} < ?")
+        params.append(f"{next_day.isoformat()}T00:00:00")
+    return clauses, params
+
+
 class Store:
     """Thread-safe / process-safe SQLite store (WAL + explicit transactions)."""
 
@@ -1302,7 +1330,11 @@ class Store:
         *,
         brief_slug: str | None = None,
         include_previews: bool = False,
+        issues_only: bool = False,
+        since: str | None = None,
+        until: str | None = None,
         limit: int = 20,
+        offset: int = 0,
         viewer_groups: frozenset[str] = frozenset(),
     ) -> list[dict[str, Any]]:
         """List recent runs visible to `person_sub` (curated + own personal briefs)."""
@@ -1312,25 +1344,35 @@ class Store:
             grp_clause,
             "(r.recipient_sub IS NULL OR r.recipient_sub = ?)",
         ]
-        params: list[Any] = [person_sub, *grp_params, person_sub]
+        params: list[Any] = [person_sub, person_sub, *grp_params, person_sub]
         if not include_previews:
             clauses.append("r.trigger != 'preview'")
         else:
             clauses.append("(r.trigger != 'preview' OR r.requested_by = ?)")
             params.append(person_sub)
+        if issues_only:
+            clauses.append("(r.state = 'failed' OR d.state IN ('failed', 'possibly_sent'))")
         if brief_slug:
             clauses.append("b.slug = ?")
             params.append(brief_slug.strip().lower())
+        date_clauses, date_params = _date_bounds_sql(since, until)
+        clauses.extend(date_clauses)
+        params.extend(date_params)
         params.append(max(1, min(limit, 100)))
+        params.append(max(0, offset))
         sql = f"""
             SELECT r.run_id, r.brief_id, b.slug AS brief_slug, b.title AS brief_title,
                    b.archetype, r.slot_key, r.trigger, r.state, r.subject,
-                   r.gauge_state, r.gauge_direction, r.n_new, r.created_at, r.finished_at
+                   r.brief_json, r.gauge_state, r.gauge_direction, r.n_new,
+                   r.created_at, r.finished_at,
+                   d.state AS delivery_state,
+                   (SELECT COUNT(*) FROM run_attachments ra WHERE ra.run_id = r.run_id) AS attachment_count
             FROM runs r
             JOIN briefs b ON b.id = r.brief_id
+            LEFT JOIN deliveries d ON d.run_id = r.run_id AND d.person_sub = ?
             WHERE {" AND ".join(clauses)}
-            ORDER BY r.created_at DESC
-            LIMIT ?
+            ORDER BY r.created_at DESC, r.run_id DESC
+            LIMIT ? OFFSET ?
         """
         with self.connect() as conn:
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
@@ -1341,6 +1383,8 @@ class Store:
         query: str,
         *,
         brief_slug: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
         limit: int = 15,
         viewer_groups: frozenset[str] = frozenset(),
     ) -> list[dict[str, Any]]:
@@ -1359,6 +1403,9 @@ class Store:
         if brief_slug:
             clauses.append("b.slug = ?")
             params.append(brief_slug.strip().lower())
+        date_clauses, date_params = _date_bounds_sql(since, until)
+        clauses.extend(date_clauses)
+        params.extend(date_params)
         params.append(max(1, min(limit, 50)))
         sql = f"""
             SELECT r.run_id, r.brief_id, b.slug AS brief_slug, b.title AS brief_title,
@@ -1592,6 +1639,35 @@ class Store:
                 removed += 1
         return removed
 
+    def prune_old_previews(self, *, days: int = 30) -> int:
+        """Delete terminal dry-run preview runs older than `days` (never touches scheduled/manual runs)."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        with self.connect(immediate=True) as conn:
+            rows = conn.execute(
+                """
+                SELECT run_id FROM runs
+                WHERE trigger = 'preview'
+                  AND state IN ('completed', 'quiet', 'failed')
+                  AND created_at < ?
+                """,
+                (cutoff,),
+            ).fetchall()
+            if not rows:
+                return 0
+            run_ids = [str(r["run_id"]) for r in rows]
+            placeholders = ", ".join("?" for _ in run_ids)
+            cur = conn.execute(
+                f"DELETE FROM runs WHERE run_id IN ({placeholders})",
+                run_ids,
+            )
+            deleted = cur.rowcount
+        base_dir = self._attachments_dir().resolve()
+        for rid in run_ids:
+            run_dir = (base_dir / rid).resolve()
+            if run_dir != base_dir and run_dir.is_relative_to(base_dir) and run_dir.is_dir():
+                shutil.rmtree(run_dir, ignore_errors=True)
+        return deleted
+
     def list_external_subscribers(
         self,
         slug: str,
@@ -1741,6 +1817,10 @@ class Store:
                 ),
             )
 
+            # Persist attachments for the run archive regardless of mail gating (`deliver=False` or suppressed).
+            if decoded_attachments:
+                self._write_attachments_in_tx(conn, run_id, decoded_attachments, now)
+
             delivery_queued = False
             delivery_state = "none"
             suppress_reason = ""
@@ -1774,9 +1854,6 @@ class Store:
                     suppress_reason = "no_email"
 
                 if should_send and effective_email:
-                    # Persist attachments BEFORE marking delivery pending inside the same tx.
-                    if decoded_attachments:
-                        self._write_attachments_in_tx(conn, run_id, decoded_attachments, now)
                     conn.execute(
                         """
                         INSERT INTO deliveries (
@@ -2087,6 +2164,8 @@ class Store:
         scope: str = "digests",
         brief_slug: str | None = None,
         query: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
         limit: int = 40,
         offset: int = 0,
         viewer_groups: frozenset[str] = frozenset(),
@@ -2120,6 +2199,9 @@ class Store:
                 "(LOWER(r.subject) LIKE ? OR LOWER(COALESCE(r.rendered_md, '')) LIKE ? OR LOWER(COALESCE(r.brief_json, '')) LIKE ?)"
             )
             params.extend([needle, needle, needle])
+        date_clauses, date_params = _date_bounds_sql(since, until)
+        clauses.extend(date_clauses)
+        params.extend(date_params)
         capped = max(1, min(limit, 100))
         safe_offset = max(0, offset)
         params.extend([capped + 1, safe_offset])

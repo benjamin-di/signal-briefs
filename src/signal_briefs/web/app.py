@@ -10,7 +10,7 @@ import os
 import re
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from importlib import resources
 from typing import Any, Callable
 from urllib.parse import urlencode, urlparse
@@ -300,6 +300,7 @@ def _history_url(
     scope: str = "digests",
     brief: str = "",
     q: str = "",
+    days: int = 0,
     run: str = "",
     offset: int = 0,
 ) -> str:
@@ -310,6 +311,8 @@ def _history_url(
         params.append(("brief", brief))
     if q:
         params.append(("q", q))
+    if days in {7, 30, 90}:
+        params.append(("days", str(days)))
     if run:
         params.append(("run", run))
     if offset > 0:
@@ -683,28 +686,59 @@ def create_app(
                 if is_immediate
                 else f'<span class="meta-tag">{html.escape(b.archetype.value)}</span>'
             )
-            preview_action = (
-                f'<a class="button secondary btn-sm" href="/connections/runs/{html.escape(str(latest_rendered["run_id"]), quote=True)}">Preview</a>'
-                if latest_rendered
-                else f'<a class="button secondary btn-sm" href="/connections/briefs/{html.escape(b.id, quote=True)}/sample">Preview</a>'
-                if is_external and b.id in sample_brief_ids
-                else ""
-                if is_external
-                else f'<button type="button" class="button secondary btn-sm" data-preview-brief="{html.escape(b.id, quote=True)}">Preview</button>'
-            )
+            latest_link = ""
+            if latest_rendered:
+                lr_id = str(latest_rendered["run_id"])
+                lr_href = _history_url(
+                    scope="previews" if latest_rendered.get("trigger") == "preview" else "digests",
+                    run=lr_id,
+                )
+                preview_action = f'<a class="button btn-sm" href="{html.escape(lr_href, quote=True)}">Read latest →</a>'
+                _, _, lr_local = format_local_datetime(
+                    str(latest_rendered.get("created_at") or ""), tz
+                )
+                lr_lead = _strip_subject_prefix(str(latest_rendered.get("subject") or ""), b.title)
+                if lr_lead:
+                    latest_link = (
+                        f'<p class="card-latest small"><a href="{html.escape(lr_href, quote=True)}">'
+                        f"{html.escape(lr_lead)}</a>"
+                        + (
+                            f' <span class="muted">· {html.escape(lr_local)}</span>'
+                            if lr_local
+                            else ""
+                        )
+                        + "</p>"
+                    )
+            elif is_external and b.id in sample_brief_ids:
+                preview_action = f'<a class="button secondary btn-sm" href="/connections/briefs/{html.escape(b.id, quote=True)}/sample">Preview</a>'
+            elif is_external:
+                preview_action = ""
+            else:
+                preview_action = f'<button type="button" class="button secondary btn-sm" data-preview-brief="{html.escape(b.id, quote=True)}">Preview</button>'
+
             card = (
-                '<article class="panel">'
+                '<article class="panel brief-card">'
                 f'<div class="card-head"><div><h2>{html.escape(b.title)}</h2>'
                 '<div class="meta-tags">'
                 f"{mode_tag}"
                 f'<span class="meta-tag">{html.escape(" + ".join(b.source_kinds()))}</span>'
                 f"</div></div>{pill}</div>"
                 f'<p class="muted small">{html.escape(b.description or b.editorial.focus)}</p>'
-                f'<p class="muted small">{html.escape(schedule_line)} · {html.escape(last_meta)}</p>'
-                '<form method="post" action="/connections/subscription" data-async="reload">'
-                f'<input type="hidden" name="brief_id" value="{html.escape(b.id, quote=True)}">'
-                '<div class="stack">'
-                '<label class="check"><input type="checkbox" name="enabled"'
+                f'<p class="muted small">{html.escape(schedule_line)}'
+                + ("" if latest_link else f" · {html.escape(last_meta)}")
+                + "</p>"
+                f"{latest_link}"
+                '<div class="actions card-primary-actions">'
+                + preview_action
+                + edit_link
+                + "</div>"
+                + '<div class="preview-slot" aria-live="polite" hidden></div>'
+                + '<details class="card-options">'
+                + "<summary>Delivery options</summary>"
+                + '<form method="post" action="/connections/subscription" data-async="reload">'
+                + f'<input type="hidden" name="brief_id" value="{html.escape(b.id, quote=True)}">'
+                + '<div class="stack">'
+                + '<label class="check"><input type="checkbox" name="enabled"'
                 + (" checked" if item["sub_enabled"] else "")
                 + f"> <b>{enable_label}</b></label>"
                 + slot_radios
@@ -715,11 +749,8 @@ def create_app(
                 + '<div class="form-error" role="alert"></div>'
                 + '<div class="actions">'
                 + '<button type="submit" class="button btn-sm">Save</button>'
-                + edit_link
-                + preview_action
                 + "</div>"
-                + '<div class="preview-slot" aria-live="polite" hidden></div>'
-                + "</div></form></article>"
+                + "</div></form></details></article>"
             )
             if b.visibility == Visibility.CURATED:
                 curated_cards.append(card)
@@ -937,6 +968,16 @@ def create_app(
         search_q = str(qp.get("q") or "").strip()
         requested_run = str(qp.get("run") or "").strip()
         try:
+            days_raw = int(str(qp.get("days") or "0"))
+        except ValueError:
+            days_raw = 0
+        days_filter = days_raw if days_raw in {7, 30, 90} else 0
+        since_iso = (
+            (datetime.now(timezone.utc) - timedelta(days=days_filter)).date().isoformat()
+            if days_filter
+            else None
+        )
+        try:
             offset = max(0, int(str(qp.get("offset") or "0")))
         except ValueError:
             offset = 0
@@ -1026,6 +1067,7 @@ def create_app(
             scope=scope,
             brief_slug=brief_filter or None,
             query=search_q or None,
+            since=since_iso,
             limit=page_size,
             offset=offset,
             viewer_groups=viewer_groups,
@@ -1075,14 +1117,23 @@ def create_app(
             scope_tabs.append(("issues", "Issues", counts["issues"]))
         scope_links = "".join(
             f'<a class="scope-pill{" active" if key == scope else ""}{" tone-bad" if key == "issues" and cnt > 0 else ""}" '
-            f'href="{html.escape(_history_url(scope=key, brief=brief_filter, q=search_q), quote=True)}">'
+            f'href="{html.escape(_history_url(scope=key, brief=brief_filter, q=search_q, days=days_filter), quote=True)}">'
             f"{html.escape(lbl)}"
             + (f' <span class="scope-count">{cnt}</span>' if cnt > 0 else "")
             + "</a>"
             for key, lbl, cnt in scope_tabs
         )
+        days_links = "".join(
+            f'<a class="days-pill{" active" if dval == days_filter else ""}" '
+            f'href="{html.escape(_history_url(scope=scope, brief=brief_filter, q=search_q, days=dval), quote=True)}">'
+            f"{dlbl}</a>"
+            for dval, dlbl in ((7, "7d"), (30, "30d"), (90, "90d"), (0, "All"))
+        )
+        days_hidden = (
+            f'<input type="hidden" name="days" value="{days_filter}">' if days_filter else ""
+        )
         clear_q = (
-            f'<a class="clear-search" href="{html.escape(_history_url(scope=scope, brief=brief_filter), quote=True)}" '
+            f'<a class="clear-search" href="{html.escape(_history_url(scope=scope, brief=brief_filter, days=days_filter), quote=True)}" '
             'aria-label="Clear search">×</a>'
             if search_q
             else ""
@@ -1092,6 +1143,7 @@ def create_app(
             '<form class="history-search-form" method="get" action="/">'
             '<input type="hidden" name="view" value="history">'
             f'<input type="hidden" name="scope" value="{html.escape(scope, quote=True)}">'
+            f"{days_hidden}"
             '<div class="search-wrap">'
             f'<input type="search" name="q" value="{html.escape(search_q, quote=True)}" '
             'placeholder="Search reports, $tickers, topics…" aria-label="Search reports">'
@@ -1101,6 +1153,7 @@ def create_app(
             f'<select name="brief" class="brief-select" aria-label="Filter by brief" data-auto-submit="true">{"".join(brief_opts)}</select>'
             f'<div class="scope-pills" role="navigation" aria-label="Report scope">{scope_links}</div>'
             "</div>"
+            f'<div class="days-pills" role="navigation" aria-label="Time window">{days_links}</div>'
             "</form></div>"
         )
 

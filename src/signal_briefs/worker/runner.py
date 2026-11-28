@@ -411,6 +411,17 @@ class BriefWorker:
                     synth_provider="podcast-digest-passthrough",
                 )
                 self.store.record_seen_keys(brief.id, [ep["item_key"]])
+                ep_attachments = env["attachments"] if brief.schedule.attach_transcript else None
+                if ep_attachments:
+                    try:
+                        self.store.save_run_attachments(run_id, ep_attachments)
+                    except Exception:  # noqa: BLE001
+                        logger.warning(
+                            "passthrough.save_attachments_failed brief=%s run_id=%s",
+                            brief.slug,
+                            run_id,
+                            exc_info=True,
+                        )
                 await self._deliver_to_subscribers(
                     brief,
                     run_id=run_id,
@@ -419,7 +430,7 @@ class BriefWorker:
                     slot_key_name="all",
                     now_utc=now_utc,
                     is_quiet=False,
-                    attachments=env["attachments"] if brief.schedule.attach_transcript else None,
+                    attachments=ep_attachments,
                 )
                 delivered += 1
             except Exception as exc:  # noqa: BLE001
@@ -1122,11 +1133,21 @@ class BriefWorker:
             if today_key != last_prune_day:
                 last_prune_day = today_key
                 try:
-                    pruned = self.store.prune_old_attachments(days=14)
+                    pruned = self.store.prune_old_attachments(
+                        days=self.settings.quotas.attachment_retention_days
+                    )
                     if pruned:
                         logger.info("worker.pruned_attachments dirs=%d", pruned)
                 except Exception:  # noqa: BLE001
                     logger.exception("worker.prune_attachments_failed")
+                try:
+                    pruned_previews = self.store.prune_old_previews(
+                        days=self.settings.quotas.preview_retention_days
+                    )
+                    if pruned_previews:
+                        logger.info("worker.pruned_previews count=%d", pruned_previews)
+                except Exception:  # noqa: BLE001
+                    logger.exception("worker.prune_previews_failed")
             if not did_work:
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=poll_seconds)

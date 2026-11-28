@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.20.0] - 2026-11-29
+
+### Added
+
+- Durable attachment archiving across all report types: `publish_external_run()` now persists `run_attachments` even when `deliver=False` or gated/suppressed, and `BriefWorker` persists `Podcast Episodes` transcript attachments to `run_attachments` so every emailed or archived document is downloadable from History.
+- Configurable `attachment_retention_days` (default `90`, up from `14`) and `preview_retention_days` (default `30`, with periodic `prune_old_previews()` cleanup in the worker).
+- Date-window filtering across History UI (`7d` · `30d` · `90d` · `All` via `?days=`) and MCP (`since`, `until`, `offset`, and `issues_only` on `briefs_recent_reports`; `since`/`until` on `briefs_search_reports`), plus enriched `delivery_state`, `lead_headline`, `tickers`, `attachment_count`, and `briefs_read_report` `attachments` metadata with zero new MCP tools.
+- Read-first `Briefs` dashboard cards: latest run headline and `Read latest →` deep-link straight into the History split-reader (`/?view=history&run=<id>`), with per-brief subscription/cadence/pause controls folded into a collapsible `Delivery options` drawer.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `0.19.0`; no SQLite schema changes.
+
 ## [0.19.0] - 2026-11-29
 
 ### Added

@@ -865,6 +865,36 @@ details.endpoint .address code { flex: 1 1 14rem; min-width: 0; user-select: all
 .scope-pill.tone-bad { color: var(--bad); border-color: var(--bad-border); background: var(--bad-bg); }
 .scope-count { font-size: .72rem; opacity: .82; }
 
+.days-pills { display: flex; gap: .3rem; align-items: center; }
+.days-pill {
+  padding: .12rem .55rem;
+  border-radius: 99px;
+  font-size: .74rem;
+  font-weight: 600;
+  color: var(--faint);
+  border: 1px solid transparent;
+  text-decoration: none;
+}
+.days-pill:hover { color: var(--text); background: var(--hover); text-decoration: none; }
+.days-pill.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--info-border);
+}
+
+.card-latest {
+  margin: .45rem 0 0;
+  padding: .5rem .7rem;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  line-height: 1.4;
+}
+.card-latest a { font-weight: 550; }
+.card-primary-actions { margin-top: .75rem; }
+details.card-options { margin-top: .85rem; padding-top: .25rem; }
+details.card-options > summary { font-size: .86rem; min-height: 36px; padding: .35rem 0; }
+
 .rail-list {
   overflow-y: auto;
   flex: 1 1 auto;

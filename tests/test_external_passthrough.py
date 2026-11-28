@@ -799,8 +799,8 @@ def test_schedule_config_custom_ux_and_validation(tmp_path: Path) -> None:
     body = home.text
     # schedule_label renders truthfully
     assert "Schedule: Daily after close + Sunday weekly recap" in body
-    # External slots brief shows real subject line instead of "N new items"
-    assert "Last: Market Recap — +1.4% today" in body
+    # External slots brief shows real subject headline instead of "N new items"
+    assert "+1.4% today" in body
     assert "1 new items" not in body
     # Custom cadence_labels render in declared order
     idx_all = body.index("Daily + Weekly recap")
@@ -1030,7 +1030,9 @@ def test_external_sample_preview_api_viewer_gating_and_fallback(tmp_path: Path) 
         deliver=False,
     )
     home_with_real = alice_client.get("/")
-    assert f'href="/connections/runs/{real["run_id"]}">Preview</a>' in home_with_real.text
+    assert (
+        f'href="/?view=history&amp;run={real["run_id"]}">Read latest →</a>' in home_with_real.text
+    )
     assert f'href="/connections/briefs/{pn.id}/sample">Preview</a>' not in home_with_real.text
     # Bob still has no real run, so Bob still sees the sample link
     bob_home = bob_client.get("/")

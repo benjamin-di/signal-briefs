@@ -375,3 +375,150 @@ async def test_mcp_parity_and_ui_source_fields(tmp_path: Path) -> None:
     assert 'data-source-field="handles"' in editor.text
     assert 'data-source-field="providers"' in editor.text
     assert 'data-source-field="shows"' in editor.text
+
+
+@pytest.mark.asyncio
+async def test_review_hardening_invariants(tmp_path: Path) -> None:
+    """Regression proofs for P1 review findings: atomic attachments, strict 3-state sink,
+    list+mail_get SentItems reconciliation, and personal-only rate-limited briefs_trigger.
+    """
+    settings = _settings(tmp_path)
+    store = Store(settings.db_path)
+    store.upsert_person("alice", email="alice@example.test", display_name="Alice")
+    ext = store.sync_curated_briefs(
+        [
+            BriefDefinition(
+                slug="ext-brief",
+                title="External Brief",
+                visibility=Visibility.CURATED,
+                archetype=Archetype.TOPIC,
+                sources=[SourceSpec(kind="external", per_person=True)],
+            ),
+            BriefDefinition(
+                slug="curated-x",
+                title="Curated X",
+                visibility=Visibility.CURATED,
+                archetype=Archetype.PEOPLE_THEMES,
+                sources=[SourceSpec(kind="x_handles", handles=["alice"])],
+            ),
+        ]
+    )[0]
+    store.upsert_subscription(ext.id, "alice", enabled=True)
+
+    # 1. Invalid attachment rejects atomically without poisoning slot_key
+    app = create_app(settings, store, identity_override=lambda _req: None)
+    client = TestClient(app, base_url="https://briefs.example.test")
+    bad = client.post(
+        "/internal/external/ext-brief/publish",
+        headers={"Authorization": f"Bearer {_PUB_TOKEN}"},
+        json={
+            "person_sub": "alice",
+            "item_key": "2026-11-28:atomic",
+            "subject": "Bad Att",
+            "rendered_html": "<p>x</p>",
+            "deliver": True,
+            "attachments": [
+                {
+                    "filename": "bad.pdf",
+                    "content_type": "application/pdf",
+                    "content_base64": "!!!not-base64!!!",
+                }
+            ],
+        },
+    )
+    assert bad.status_code == 400
+    assert store.list_runs_for_person("alice", brief_slug="ext-brief") == []
+
+    # Corrected publish with the same item_key succeeds cleanly
+    good = client.post(
+        "/internal/external/ext-brief/publish",
+        headers={"Authorization": f"Bearer {_PUB_TOKEN}"},
+        json={
+            "person_sub": "alice",
+            "item_key": "2026-11-28:atomic",
+            "subject": "Good Att",
+            "rendered_html": "<p>x</p>",
+            "deliver": True,
+            "attachments": [
+                {
+                    "filename": "good.pdf",
+                    "content_type": "application/pdf",
+                    "content_base64": base64.b64encode(b"%PDF-1.4 ok").decode("ascii"),
+                }
+            ],
+        },
+    )
+    assert good.status_code == 200
+    assert good.json()["delivery_queued"] is True
+
+    # 2. HTTP 500 and graph_unavailable without not_submitted MUST raise SendOutcomeUnknown
+    for resp_obj in (
+        httpx.Response(500, text="boom"),
+        httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": "1",
+                "result": {
+                    "isError": True,
+                    "structuredContent": {"status": "error", "code": "graph_unavailable"},
+                },
+            },
+        ),
+    ):
+        sink = MCPMailSink(
+            MailSettings(sink="mcp_mail", mcp_url="http://mail.test/mcp", mcp_bearer_token="t"),
+            transport=httpx.MockTransport(lambda _r, r=resp_obj: r),
+        )
+        with pytest.raises(SendOutcomeUnknown):
+            await sink.send(
+                to="a@example.test", subject="S", html_body="<p>x</p>", delivery_key="k1"
+            )
+
+    # 3. lookup_sent handles list response from mail_search + mail_get lookup
+    wire_key = MCPMailSink._wire_delivery_key("r9:u1")
+
+    def search_and_get(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode())
+        name = body["params"]["name"]
+        if name == "mail_search":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps([{"id": "msg-42"}])}]
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {
+                    "structuredContent": {
+                        "id": "msg-42",
+                        "internet_message_id": "<msg-42@test>",
+                        "delivery_key": wire_key,
+                    }
+                },
+            },
+        )
+
+    sink_get = MCPMailSink(
+        MailSettings(sink="mcp_mail", mcp_url="http://mail.test/mcp", mcp_bearer_token="t"),
+        transport=httpx.MockTransport(search_and_get),
+    )
+    assert await sink_get.lookup_sent(delivery_key="r9:u1") == "<msg-42@test>"
+
+    # 4. briefs_trigger refuses curated briefs (personal-only)
+    mcp = create_mcp(settings, store)
+    tok = person_context.set("alice")
+    try:
+        async with Client(mcp) as mclient:
+            with pytest.raises(Exception, match="personal"):
+                await mclient.call_tool("briefs_trigger", {"slug": "curated-x"})
+    finally:
+        person_context.reset(tok)

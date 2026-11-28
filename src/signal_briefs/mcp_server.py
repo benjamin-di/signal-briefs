@@ -811,11 +811,11 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
 
     @server.tool(
         name="briefs_trigger",
-        description="Queue an immediate manual run for an owned personal or native curated brief (delivers email to eligible subscribers); poll status with briefs_read_report.",
+        description="Queue an immediate manual run for one of your own personal briefs (delivers email to you); poll status with briefs_read_report.",
         annotations={"openWorldHint": False},
     )
     def briefs_trigger(
-        slug: Annotated[str, Field(description="Brief slug to run now")],
+        slug: Annotated[str, Field(description="Slug of your personal brief to run now")],
     ) -> dict[str, Any]:
         sub = _caller()
         groups = groups_context.get()
@@ -824,6 +824,7 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
             run_id = store.enqueue_manual_run(
                 b.id,
                 sub,
+                triggers_per_hour=settings.quotas.previews_per_hour,
                 daily_source_call_budget=settings.quotas.daily_source_call_budget,
                 viewer_groups=groups,
             )

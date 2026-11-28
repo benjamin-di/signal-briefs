@@ -38,11 +38,14 @@ def _validate_attachments(
         try:
             raw = base64.b64decode(att.content_base64, validate=True)
         except (binascii.Error, ValueError) as exc:
-            raise MailNotSent(f"invalid base64 attachment {att.filename!r}: {exc}") from exc
+            raise MailNotSent(
+                f"invalid base64 attachment {att.filename!r}: {exc}", retryable=False
+            ) from exc
         if total + len(raw) > MAX_ATTACHMENTS_BYTES:
             raise MailNotSent(
                 f"attachment {att.filename!r} exceeds total limit "
-                f"({total + len(raw)} > {MAX_ATTACHMENTS_BYTES} bytes)"
+                f"({total + len(raw)} > {MAX_ATTACHMENTS_BYTES} bytes)",
+                retryable=False,
             )
         total += len(raw)
         kept.append((att, raw))
@@ -50,7 +53,16 @@ def _validate_attachments(
 
 
 class MailNotSent(RuntimeError):
-    """Definitive pre-submission failure; safe to retry without risking duplicate delivery."""
+    """Definitive pre-submission failure; never risks duplicate delivery.
+
+    `retryable=True` means transient pre-submission failure (connect error, 429,
+    explicit not_submitted transient error) eligible for automatic backoff retry.
+    `retryable=False` means permanent pre-submission rejection (4xx/validation/oversize).
+    """
+
+    def __init__(self, message: str, *, retryable: bool = True) -> None:
+        super().__init__(message)
+        self.retryable = retryable
 
 
 class SendOutcomeUnknown(RuntimeError):
@@ -174,9 +186,9 @@ class MCPMailSink:
         self._transport = transport
 
     @staticmethod
-    def _extract_tool_payload(result: dict[str, Any]) -> dict[str, Any]:
+    def _extract_tool_payload(result: dict[str, Any]) -> Any:
         structured = result.get("structuredContent")
-        if isinstance(structured, dict):
+        if isinstance(structured, (dict, list)):
             return structured
         content = result.get("content")
         if isinstance(content, list):
@@ -184,7 +196,7 @@ class MCPMailSink:
                 if isinstance(part, dict) and isinstance(part.get("text"), str):
                     try:
                         parsed = json.loads(part["text"])
-                        if isinstance(parsed, dict):
+                        if isinstance(parsed, (dict, list)):
                             return parsed
                     except json.JSONDecodeError:
                         continue
@@ -246,57 +258,99 @@ class MCPMailSink:
             async with httpx.AsyncClient(timeout=45.0, transport=self._transport) as client:
                 resp = await client.post(self._settings.mcp_url, json=payload, headers=headers)
         except httpx.ConnectError as exc:
-            raise MailNotSent(f"mail backend unreachable before submission: {exc}") from exc
-        except (httpx.TimeoutException, httpx.ReadError, httpx.RemoteProtocolError) as exc:
+            raise MailNotSent(
+                f"mail backend unreachable before submission: {exc}", retryable=True
+            ) from exc
+        except httpx.HTTPError as exc:
             raise SendOutcomeUnknown(f"mail transport interrupted: {exc}") from exc
 
-        if resp.status_code in {502, 503, 504}:
-            raise SendOutcomeUnknown(f"ambiguous gateway status {resp.status_code}")
-        if resp.status_code in {400, 401, 403, 404, 422, 429}:
+        if resp.status_code >= 500:
+            raise SendOutcomeUnknown(f"ambiguous server status {resp.status_code}")
+        if resp.status_code == 429:
+            raise MailNotSent("mail backend rate limited before send (HTTP 429)", retryable=True)
+        if 400 <= resp.status_code < 500:
             raise MailNotSent(
-                f"mail backend rejected request before send (HTTP {resp.status_code})"
+                f"mail backend rejected request before send (HTTP {resp.status_code})",
+                retryable=False,
             )
-        resp.raise_for_status()
-        body = resp.json()
+        if resp.status_code != 200:
+            raise SendOutcomeUnknown(f"unexpected HTTP status {resp.status_code}")
+
+        try:
+            body = resp.json()
+        except ValueError as exc:
+            raise SendOutcomeUnknown(f"malformed JSON response from mail backend: {exc}") from exc
         if not isinstance(body, dict):
-            raise RuntimeError("malformed JSON-RPC response from mail backend")
+            raise SendOutcomeUnknown("malformed JSON-RPC response from mail backend")
         if "error" in body and body["error"] is not None:
-            raise RuntimeError(f"mail backend JSON-RPC error: {body['error']}")
+            raise SendOutcomeUnknown(f"mail backend JSON-RPC error: {body['error']}")
         result = body.get("result")
-        if isinstance(result, dict):
-            tool_data = self._extract_tool_payload(result)
-            outcome = str(tool_data.get("outcome") or "").strip().lower()
-            code = str(tool_data.get("code") or "").strip().lower()
-            submission_state = str(tool_data.get("submission_state") or "").strip().lower()
-            if outcome == "unknown" or code == "send_outcome_unknown":
-                raise SendOutcomeUnknown(f"mail backend reported unknown outcome: {tool_data}")
-            if submission_state == "not_submitted" or code in {
-                "validation_error",
-                "invalid_argument",
-                "policy_denied",
-                "rate_limited",
-                "graph_unavailable",
-            }:
-                raise MailNotSent(f"mail backend reported not submitted: {tool_data}")
-            if result.get("isError"):
-                raise RuntimeError(f"mail backend tool error: {result.get('content', 'rejected')}")
-            if (
-                tool_data.get("ok") is False
-                or str(tool_data.get("status") or "").lower() == "error"
-            ):
-                raise RuntimeError(f"mail backend tool rejected send: {tool_data}")
-            return str(
-                tool_data.get("internet_message_id")
-                or result.get("internet_message_id")
-                or delivery_key
+        if not isinstance(result, dict):
+            raise SendOutcomeUnknown("missing JSON-RPC result from mail backend")
+
+        raw_payload = self._extract_tool_payload(result)
+        tool_data = raw_payload if isinstance(raw_payload, dict) else {}
+        outcome = str(tool_data.get("outcome") or "").strip().lower()
+        code = str(tool_data.get("code") or "").strip().lower()
+        status = str(tool_data.get("status") or "").strip().lower()
+        submission_state = str(tool_data.get("submission_state") or "").strip().lower()
+
+        if (
+            outcome == "unknown"
+            or code == "send_outcome_unknown"
+            or submission_state == "unknown"
+            or status == "unknown"
+        ):
+            raise SendOutcomeUnknown(f"mail backend reported unknown outcome: {tool_data}")
+
+        if submission_state == "not_submitted":
+            resp_key = str(tool_data.get("delivery_key") or "").strip()
+            if resp_key and resp_key != wire_key:
+                raise SendOutcomeUnknown(
+                    f"mismatched delivery_key on not_submitted response: {resp_key!r}"
+                )
+            permanent = code in {"validation_error", "invalid_argument", "policy_denied"}
+            raise MailNotSent(
+                f"mail backend reported not submitted: {tool_data}",
+                retryable=not permanent,
             )
-        return delivery_key
+
+        if result.get("isError") or tool_data.get("ok") is False or status == "error":
+            # Without explicit `submission_state == "not_submitted"`, submission may have occurred.
+            raise SendOutcomeUnknown(
+                f"mail backend tool error (unconfirmed outcome): {tool_data or result}"
+            )
+
+        msg_id = tool_data.get("internet_message_id") or result.get("internet_message_id")
+        if tool_data.get("ok") is True or status == "sent" or msg_id:
+            return str(msg_id or delivery_key)
+        raise SendOutcomeUnknown(f"mail backend did not confirm sent status: {tool_data}")
+
+    @staticmethod
+    def _extract_delivery_key_from_message(msg: dict[str, Any]) -> str:
+        hdrs = msg.get("headers") or msg.get("internet_message_headers") or {}
+        if isinstance(hdrs, dict):
+            val = str(
+                hdrs.get("X-Agent-Delivery-Key") or hdrs.get("x-agent-delivery-key") or ""
+            ).strip()
+            if val:
+                return val
+        elif isinstance(hdrs, list):
+            for h in hdrs:
+                if (
+                    isinstance(h, dict)
+                    and str(h.get("name") or "").lower() == "x-agent-delivery-key"
+                ):
+                    val = str(h.get("value") or "").strip()
+                    if val:
+                        return val
+        return str(msg.get("delivery_key") or "").strip()
 
     async def lookup_sent(self, *, delivery_key: str) -> str | None:
         """Best-effort SentItems reconciliation for `possibly_sent` deliveries.
 
-        Returns the internet_message_id when positive SentItems evidence exists,
-        or None if not found or if the configured bearer lacks search scope.
+        Returns the internet_message_id when positive SentItems evidence matches
+        `delivery_key`, or None if not found or if the bearer lacks search/get scope.
         """
         wire_key = self._wire_delivery_key(delivery_key)
         headers = {
@@ -305,59 +359,76 @@ class MCPMailSink:
         }
         if self._settings.mcp_bearer_token:
             headers["Authorization"] = f"Bearer {self._settings.mcp_bearer_token}"
-        payload = {
-            "jsonrpc": "2.0",
-            "id": f"reconcile-{wire_key}",
-            "method": "tools/call",
-            "params": {
-                "name": "mail_search",
-                "arguments": {
-                    "mailbox": "bot",
-                    "folder": "SentItems",
-                    "limit": 50,
-                    "include_body": False,
-                    "query": wire_key,
+
+        async def _rpc(
+            client: httpx.AsyncClient, tool_name: str, arguments: dict[str, Any], req_id: str
+        ) -> Any:
+            resp = await client.post(
+                self._settings.mcp_url,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {"name": tool_name, "arguments": arguments},
                 },
-            },
-        }
-        try:
-            async with httpx.AsyncClient(timeout=20.0, transport=self._transport) as client:
-                resp = await client.post(self._settings.mcp_url, json=payload, headers=headers)
+                headers=headers,
+            )
             if resp.status_code != 200:
                 return None
             body = resp.json()
+            if not isinstance(body, dict) or body.get("error") is not None:
+                return None
+            result = body.get("result")
+            if not isinstance(result, dict) or result.get("isError"):
+                return None
+            return self._extract_tool_payload(result)
+
+        try:
+            async with httpx.AsyncClient(timeout=20.0, transport=self._transport) as client:
+                raw = await _rpc(
+                    client,
+                    "mail_search",
+                    {
+                        "mailbox": "bot",
+                        "folder": "SentItems",
+                        "limit": 25,
+                        "include_body": False,
+                    },
+                    f"reconcile-search-{wire_key}",
+                )
+                if isinstance(raw, list):
+                    messages = raw
+                elif isinstance(raw, dict):
+                    messages = raw.get("messages") or raw.get("items") or raw.get("result") or []
+                else:
+                    return None
+                if not isinstance(messages, list):
+                    return None
+
+                to_fetch: list[str] = []
+                for msg in messages:
+                    if not isinstance(msg, dict):
+                        continue
+                    found_key = self._extract_delivery_key_from_message(msg)
+                    if found_key == wire_key:
+                        return str(msg.get("internet_message_id") or msg.get("id") or wire_key)
+                    if not found_key and msg.get("id"):
+                        to_fetch.append(str(msg["id"]))
+
+                for idx, mid in enumerate(to_fetch[:15]):
+                    detail = await _rpc(
+                        client,
+                        "mail_get",
+                        {"mailbox": "bot", "message_id": mid, "include_body": False},
+                        f"reconcile-get-{wire_key}-{idx}",
+                    )
+                    if isinstance(detail, dict):
+                        if self._extract_delivery_key_from_message(detail) == wire_key:
+                            return str(
+                                detail.get("internet_message_id") or detail.get("id") or wire_key
+                            )
         except (httpx.HTTPError, ValueError):
             return None
-        if not isinstance(body, dict) or body.get("error") is not None:
-            return None
-        result = body.get("result")
-        if not isinstance(result, dict) or result.get("isError"):
-            return None
-        tool_data = self._extract_tool_payload(result)
-        messages = tool_data.get("messages") or tool_data.get("items") or []
-        if not isinstance(messages, list):
-            return None
-        for msg in messages:
-            if not isinstance(msg, dict):
-                continue
-            hdrs = msg.get("headers") or msg.get("internet_message_headers") or {}
-            found_key = ""
-            if isinstance(hdrs, dict):
-                found_key = str(
-                    hdrs.get("X-Agent-Delivery-Key") or hdrs.get("x-agent-delivery-key") or ""
-                ).strip()
-            elif isinstance(hdrs, list):
-                for h in hdrs:
-                    if (
-                        isinstance(h, dict)
-                        and str(h.get("name") or "").lower() == "x-agent-delivery-key"
-                    ):
-                        found_key = str(h.get("value") or "").strip()
-                        break
-            if not found_key:
-                found_key = str(msg.get("delivery_key") or "").strip()
-            if found_key == wire_key:
-                return str(msg.get("internet_message_id") or msg.get("id") or wire_key)
         return None
 
 

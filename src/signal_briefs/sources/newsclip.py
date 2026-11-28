@@ -134,11 +134,11 @@ class NewsclipAdapter:
                     "newsclip source requires person_id on your profile; sign in again via Web UI"
                 )
             return clean_pid
+        if clean_sub:
+            return clean_sub
         if clean_pid:
             return clean_pid
-        if not clean_sub:
-            raise PermissionError("newsclip source requires an authenticated owner_sub")
-        return clean_sub
+        raise PermissionError("newsclip source requires an authenticated owner_sub")
 
     async def fetch(
         self,

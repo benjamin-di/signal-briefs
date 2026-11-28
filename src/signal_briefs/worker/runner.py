@@ -232,8 +232,8 @@ class BriefWorker:
                     delivery_key=delivery_key,
                     state="failed",
                     error=str(exc),
-                    retryable=True,
-                    next_retry_at=_next_retry_iso(0, now_utc),
+                    retryable=exc.retryable,
+                    next_retry_at=_next_retry_iso(0, now_utc) if exc.retryable else "",
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.exception("delivery.failed key=%s", delivery_key)
@@ -837,12 +837,17 @@ class BriefWorker:
                 unknown += 1
             except MailNotSent as exc:
                 logger.warning("delivery.resend_not_submitted key=%s err=%s", delivery_key, exc)
+                can_retry = exc.retryable and int(row.get("retry_count") or 0) < len(
+                    _RETRY_BACKOFF_SECONDS
+                )
                 self.store.finalize_delivery(
                     delivery_key=delivery_key,
                     state="failed",
                     error=str(exc),
-                    retryable=True,
-                    next_retry_at=_next_retry_iso(int(row.get("retry_count") or 0)),
+                    retryable=can_retry,
+                    next_retry_at=_next_retry_iso(int(row.get("retry_count") or 0))
+                    if can_retry
+                    else "",
                 )
                 still_failed += 1
             except Exception as exc:  # noqa: BLE001
@@ -897,8 +902,8 @@ class BriefWorker:
                 delivery_key=delivery_key,
                 state="failed",
                 error=str(exc),
-                retryable=True,
-                next_retry_at=_next_retry_iso(0),
+                retryable=exc.retryable,
+                next_retry_at=_next_retry_iso(0) if exc.retryable else "",
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception("external.delivery_failed key=%s", delivery_key)
@@ -943,12 +948,13 @@ class BriefWorker:
                 retry_count,
                 exc,
             )
+            can_retry = exc.retryable and retry_count < len(_RETRY_BACKOFF_SECONDS)
             self.store.finalize_delivery(
                 delivery_key=delivery_key,
                 state="failed",
                 error=str(exc),
-                retryable=True,
-                next_retry_at=_next_retry_iso(retry_count, now_utc),
+                retryable=can_retry,
+                next_retry_at=_next_retry_iso(retry_count, now_utc) if can_retry else "",
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception("delivery.retry_failed key=%s", delivery_key)

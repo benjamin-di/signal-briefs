@@ -1004,10 +1004,12 @@ class Store:
         brief_id: str,
         person_sub: str,
         *,
+        triggers_per_hour: int = 6,
         daily_source_call_budget: int = 60,
         viewer_groups: frozenset[str] | None = None,
     ) -> str:
-        """Queue an on-demand manual run for an owned personal or native curated brief."""
+        """Queue an on-demand manual run for an owned personal brief only."""
+        one_hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
         one_day_ago = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
         run_id = uuid.uuid4().hex[:12]
         now = _now_iso()
@@ -1015,12 +1017,24 @@ class Store:
             b = conn.execute("SELECT * FROM briefs WHERE id = ?", (brief_id,)).fetchone()
             if b is None:
                 raise StoreError("brief not found")
-            if b["visibility"] == "personal" and b["owner_sub"] != person_sub:
-                raise PermissionDeniedError("cannot trigger another user's personal brief")
+            if b["visibility"] != "personal" or b["owner_sub"] != person_sub:
+                raise PermissionDeniedError(
+                    "only your own personal briefs can be triggered manually"
+                )
             if not _group_allowed(b["required_group"], viewer_groups):
                 raise PermissionDeniedError("missing required group for this brief")
             if self._row_to_brief(b).is_external():
                 raise StoreError("external briefs are triggered by their producer")
+            cnt = conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM runs
+                WHERE requested_by = ? AND trigger = 'manual' AND created_at >= ?
+                """,
+                (person_sub, one_hour_ago),
+            ).fetchone()
+            assert cnt is not None
+            if int(cnt["n"]) >= triggers_per_hour:
+                raise QuotaExceededError(f"maximum {triggers_per_hour} manual triggers per hour")
             used_row = conn.execute(
                 """
                 SELECT COALESCE(SUM(r.source_calls), 0) AS total
@@ -1411,14 +1425,13 @@ class Store:
         cleaned = _SAFE_FILENAME_RE.sub("_", Path(filename).name).strip("._")
         return f"{index:02d}_{cleaned or 'attachment.bin'}"[:120]
 
-    def save_run_attachments(
-        self,
-        run_id: str,
-        attachments: list[MailAttachment],
+    @staticmethod
+    def _decode_attachments(
+        attachments: list[MailAttachment] | None,
         *,
         max_total_bytes: int = MAX_RUN_ATTACHMENTS_BYTES,
-    ) -> list[dict[str, Any]]:
-        """Validate and persist run attachments to `/data/attachments/<run_id>/`."""
+    ) -> list[tuple[MailAttachment, bytes, str]]:
+        """Validate base64 and total size before any DB or filesystem write."""
         if not attachments:
             return []
         decoded: list[tuple[MailAttachment, bytes, str]] = []
@@ -1434,16 +1447,30 @@ class Store:
                 )
             total += len(raw)
             decoded.append((att, raw, hashlib.sha256(raw).hexdigest()))
+        return decoded
 
-        run_dir = self._attachments_dir() / run_id
+    def _write_attachments_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        run_id: str,
+        decoded: list[tuple[MailAttachment, bytes, str]],
+        now: str,
+    ) -> list[dict[str, Any]]:
+        if not decoded:
+            return []
+        base_dir = self._attachments_dir().resolve()
+        run_dir = (base_dir / run_id).resolve()
+        if not run_dir.is_relative_to(base_dir):
+            raise StoreError("invalid attachment directory")
         run_dir.mkdir(parents=True, exist_ok=True)
-        now = _now_iso()
         saved: list[dict[str, Any]] = []
-        with self.connect(immediate=True) as conn:
+        try:
             for idx, (att, raw, digest) in enumerate(decoded):
                 safe_name = self._safe_attachment_name(att.filename, idx)
                 rel_path = f"{run_id}/{safe_name}"
-                file_path = self._attachments_dir() / rel_path
+                file_path = (base_dir / rel_path).resolve()
+                if not file_path.is_relative_to(run_dir):
+                    raise StoreError("invalid attachment path")
                 file_path.write_bytes(raw)
                 conn.execute(
                     """
@@ -1461,7 +1488,25 @@ class Store:
                         "size_bytes": len(raw),
                     }
                 )
+        except Exception:
+            shutil.rmtree(run_dir, ignore_errors=True)
+            raise
         return saved
+
+    def save_run_attachments(
+        self,
+        run_id: str,
+        attachments: list[MailAttachment],
+        *,
+        max_total_bytes: int = MAX_RUN_ATTACHMENTS_BYTES,
+    ) -> list[dict[str, Any]]:
+        """Validate and persist run attachments to `/data/attachments/<run_id>/`."""
+        decoded = self._decode_attachments(attachments, max_total_bytes=max_total_bytes)
+        if not decoded:
+            return []
+        now = _now_iso()
+        with self.connect(immediate=True) as conn:
+            return self._write_attachments_in_tx(conn, run_id, decoded, now)
 
     def load_run_attachments(self, run_id: str) -> list[MailAttachment]:
         """Load persisted attachments for `run_id`, failing closed if missing or corrupted."""
@@ -1496,20 +1541,35 @@ class Store:
         return out
 
     def prune_old_attachments(self, *, days: int = 14) -> int:
-        """Delete persisted attachment files and metadata older than `days`."""
+        """Delete persisted attachment files older than `days` for terminal sent/suppressed runs."""
         cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
         with self.connect(immediate=True) as conn:
             rows = conn.execute(
-                "SELECT DISTINCT run_id FROM run_attachments WHERE created_at < ?",
+                """
+                SELECT DISTINCT ra.run_id
+                FROM run_attachments ra
+                WHERE ra.created_at < ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM deliveries d
+                      WHERE d.run_id = ra.run_id
+                        AND d.state IN ('pending', 'failed', 'possibly_sent')
+                  )
+                """,
                 (cutoff,),
             ).fetchall()
             if not rows:
                 return 0
-            conn.execute("DELETE FROM run_attachments WHERE created_at < ?", (cutoff,))
+            run_ids = [str(r["run_id"]) for r in rows]
+            placeholders = ", ".join("?" for _ in run_ids)
+            conn.execute(
+                f"DELETE FROM run_attachments WHERE run_id IN ({placeholders})",
+                run_ids,
+            )
+        base_dir = self._attachments_dir().resolve()
         removed = 0
-        for r in rows:
-            run_dir = self._attachments_dir() / str(r["run_id"])
-            if run_dir.is_dir():
+        for rid in run_ids:
+            run_dir = (base_dir / rid).resolve()
+            if run_dir.is_relative_to(base_dir) and run_dir.is_dir():
                 shutil.rmtree(run_dir, ignore_errors=True)
                 removed += 1
         return removed
@@ -1593,6 +1653,8 @@ class Store:
         clean_key = item_key.strip()
         if not clean_sub or not clean_key:
             raise StoreError("person_sub and item_key are required")
+        # Validate and decode attachments BEFORE inserting runs/deliveries (never poison slot_key).
+        decoded_attachments = self._decode_attachments(attachments)
         sub_hash = hashlib.sha256(clean_sub.encode("utf-8")).hexdigest()[:16]
         slot_key = f"ext:{sub_hash}:{clean_key}"
         now_dt = now_utc or datetime.now(timezone.utc)
@@ -1694,6 +1756,9 @@ class Store:
                     suppress_reason = "no_email"
 
                 if should_send and effective_email:
+                    # Persist attachments BEFORE marking delivery pending inside the same tx.
+                    if decoded_attachments:
+                        self._write_attachments_in_tx(conn, run_id, decoded_attachments, now)
                     conn.execute(
                         """
                         INSERT INTO deliveries (
@@ -1721,18 +1786,6 @@ class Store:
                         ),
                     )
                     delivery_state = "suppressed"
-
-        if attachments and delivery_queued:
-            try:
-                self.save_run_attachments(run_id, attachments)
-            except StoreError as exc:
-                self.finalize_delivery(
-                    delivery_key=delivery_key,
-                    state="failed",
-                    error=str(exc),
-                    retryable=False,
-                )
-                raise
 
         return {
             "run_id": run_id,
@@ -2116,18 +2169,30 @@ class Store:
             out["retry_count"] = int(row["retry_count"] or 0) + 1
             return out
 
-    def list_possibly_sent_deliveries(self, *, limit: int = 20) -> list[dict[str, Any]]:
-        """Return recent `possibly_sent` deliveries for SentItems reconciliation."""
+    def list_possibly_sent_deliveries(
+        self,
+        *,
+        limit: int = 20,
+        min_age_seconds: int = 60,
+        max_age_hours: int = 48,
+        now_utc: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return bounded `possibly_sent` deliveries (1 min to 48 h old, newest first)."""
+        now = now_utc or datetime.now(timezone.utc)
+        upper = (now - timedelta(seconds=max(0, min_age_seconds))).isoformat()
+        lower = (now - timedelta(hours=max(1, max_age_hours))).isoformat()
         with self.connect() as conn:
             rows = conn.execute(
                 """
                 SELECT d.id, d.run_id, d.person_sub, d.recipient_email, d.delivery_key, d.created_at
                 FROM deliveries d
                 WHERE d.state = 'possibly_sent'
-                ORDER BY d.created_at ASC
+                  AND d.created_at <= ?
+                  AND d.created_at >= ?
+                ORDER BY d.created_at DESC
                 LIMIT ?
                 """,
-                (limit,),
+                (upper, lower, limit),
             ).fetchall()
             return [dict(r) for r in rows]
 

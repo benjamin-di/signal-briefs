@@ -248,7 +248,7 @@ async def test_immediate_worker_watermark_fanout_dedup_resend_and_preview(tmp_pa
         mail_calls.append(payload["params"]["arguments"])
         if fail_next_mail["flag"]:
             fail_next_mail["flag"] = False
-            return httpx.Response(500, text="temporary mail error")
+            return httpx.Response(429, text="temporary rate limit before send")
         return httpx.Response(
             200,
             json={

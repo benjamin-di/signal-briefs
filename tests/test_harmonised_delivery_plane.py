@@ -482,6 +482,20 @@ async def test_review_hardening_invariants(tmp_path: Path) -> None:
     def search_and_get(req: httpx.Request) -> httpx.Response:
         body = json.loads(req.content.decode())
         name = body["params"]["name"]
+        if name == "mail_sent_delivery_keys":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "isError": True,
+                        "content": [
+                            {"type": "text", "text": "Unknown tool: mail_sent_delivery_keys"}
+                        ],
+                    },
+                },
+            )
         if name == "mail_search":
             return httpx.Response(
                 200,
@@ -527,3 +541,113 @@ async def test_review_hardening_invariants(tmp_path: Path) -> None:
                 await mclient.call_tool("briefs_trigger", {"slug": "curated-x"})
     finally:
         person_context.reset(tok)
+
+
+@pytest.mark.asyncio
+async def test_audit_fixes_narrow_reconcile_post_send_invariant_and_pause_dates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typing import Any
+
+    from signal_briefs.store.database import StoreError
+
+    store = Store(tmp_path / "audit.db")
+    store.upsert_person(subject="alice", email="alice@example.test", default_timezone="UTC")
+    brief = BriefDefinition(
+        slug="ext-audit",
+        title="Audit",
+        visibility=Visibility.CURATED,
+        sources=[SourceSpec(kind="external", per_person=True)],
+        schedule=ScheduleConfig(mode="immediate"),
+    )
+    store.sync_curated_briefs([brief])
+    stored = store.get_brief_by_slug("ext-audit")
+    assert stored is not None
+    store.upsert_subscription(stored.id, "alice", enabled=True)
+
+    # 1. Narrow mail_sent_delivery_keys primary path
+    wk = MCPMailSink._wire_delivery_key("r10:alice")
+    seen_tools: list[str] = []
+
+    def narrow_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode())
+        seen_tools.append(body["params"]["name"])
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {"structuredContent": {"found": {wk: "<narrow@test>"}}},
+            },
+        )
+
+    sink = MCPMailSink(
+        MailSettings(sink="mcp_mail", mcp_url="http://mail.test/mcp", mcp_bearer_token="t"),
+        transport=httpx.MockTransport(narrow_handler),
+    )
+    assert await sink.lookup_sent_batch(delivery_keys=["r10:alice"]) == {
+        "r10:alice": "<narrow@test>"
+    }
+    assert seen_tools == ["mail_sent_delivery_keys"]
+
+    # 2. Post-send finalize_delivery error & unclassified send error preserve `possibly_sent`
+    pub1 = store.publish_external_run(
+        brief_id=stored.id,
+        person_sub="alice",
+        recipient_email="alice@example.test",
+        item_key="k-postsend",
+        subject="S1",
+        rendered_html="<p>1</p>",
+        deliver=True,
+    )
+    settings = Settings(data_dir=tmp_path, mail=MailSettings(sink="noop"))
+    worker = BriefWorker(settings, store, mail_sink=NoopSink())
+    real_finalize = store.finalize_delivery
+
+    def fail_on_sent(*, delivery_key: str, state: str, **kwargs: Any) -> None:
+        if state == "sent":
+            raise RuntimeError("sqlite database is locked")
+        real_finalize(delivery_key=delivery_key, state=state, **kwargs)
+
+    monkeypatch.setattr(store, "finalize_delivery", fail_on_sent)
+    assert await worker.drain_one_pending_external_delivery() is True
+    st1 = store.get_external_delivery_status(stored.id, pub1["delivery_key"])
+    assert st1 is not None and st1["state"] == "possibly_sent"
+
+    monkeypatch.setattr(store, "finalize_delivery", real_finalize)
+
+    class _ExplodingSink:
+        async def send(self, **_kwargs: Any) -> str:
+            raise RuntimeError("unexpected post-send boom")
+
+    pub2 = store.publish_external_run(
+        brief_id=stored.id,
+        person_sub="alice",
+        recipient_email="alice@example.test",
+        item_key="k-unclassified",
+        subject="S2",
+        rendered_html="<p>2</p>",
+        deliver=True,
+    )
+    worker2 = BriefWorker(settings, store, mail_sink=_ExplodingSink())  # type: ignore[arg-type]
+    assert await worker2.drain_one_pending_external_delivery() is True
+    st2 = store.get_external_delivery_status(stored.id, pub2["delivery_key"])
+    assert st2 is not None and st2["state"] == "possibly_sent"
+
+    # 3. Strict YYYY-MM-DD validation on pause_until / global_pause_until + defensive evaluation
+    from signal_briefs.models import subscriber_should_receive
+
+    with pytest.raises(StoreError, match="pause_until"):
+        store.upsert_subscription(stored.id, "alice", enabled=True, pause_until="tomorrow")
+    with pytest.raises(StoreError, match="pause_until"):
+        store.upsert_subscription(stored.id, "alice", enabled=True, pause_until="2026-02-30")
+    with pytest.raises(StoreError, match="global_pause_until"):
+        store.update_person_settings("alice", timezone_name="UTC", global_pause_until="next week")
+
+    ok, reason = subscriber_should_receive(
+        {"enabled": True, "email": "alice@example.test", "pause_until": "tomorrow"},
+        slot_key_name="all",
+        now_utc=datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc),
+        is_quiet=False,
+    )
+    assert ok is True and reason == ""

@@ -409,6 +409,21 @@ class Store:
             row = conn.execute("SELECT * FROM people WHERE subject = ?", (subject,)).fetchone()
             return dict(row) if row else None
 
+    @staticmethod
+    def _validate_pause_date(raw: str, field_name: str) -> str:
+        from datetime import date as _date
+
+        cleaned = (raw or "").strip()
+        if not cleaned:
+            return ""
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", cleaned):
+            raise StoreError(f"invalid {field_name}: expected YYYY-MM-DD")
+        try:
+            _date.fromisoformat(cleaned)
+        except ValueError as exc:
+            raise StoreError(f"invalid {field_name}: {exc}") from exc
+        return cleaned
+
     def update_person_settings(
         self,
         subject: str,
@@ -418,6 +433,7 @@ class Store:
         email: str | None = None,
         expected_revision: int | None = None,
     ) -> dict[str, Any]:
+        clean_pause = self._validate_pause_date(global_pause_until, "global_pause_until")
         now = _now_iso()
         with self.connect(immediate=True) as conn:
             row = conn.execute("SELECT * FROM people WHERE subject = ?", (subject,)).fetchone()
@@ -432,7 +448,7 @@ class Store:
                 SET email = ?, timezone = ?, global_pause_until = ?, revision = revision + 1, updated_at = ?
                 WHERE subject = ?
                 """,
-                (new_email, timezone_name, global_pause_until, now, subject),
+                (new_email, timezone_name, clean_pause, now, subject),
             )
             out = conn.execute("SELECT * FROM people WHERE subject = ?", (subject,)).fetchone()
             assert out is not None
@@ -752,6 +768,7 @@ class Store:
         skip_quiet: bool = True,
         viewer_groups: frozenset[str] | None = None,
     ) -> None:
+        clean_pause = self._validate_pause_date(pause_until, "pause_until")
         now = _now_iso()
         with self.connect(immediate=True) as conn:
             row = conn.execute("SELECT * FROM briefs WHERE id = ?", (brief_id,)).fetchone()
@@ -780,7 +797,7 @@ class Store:
                     int(enabled),
                     slot_mode.value,
                     int(weekdays_only),
-                    pause_until,
+                    clean_pause,
                     int(skip_quiet),
                     now,
                 ),

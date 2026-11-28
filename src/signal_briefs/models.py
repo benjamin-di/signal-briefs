@@ -673,14 +673,25 @@ def subscriber_should_receive(
 
     tz = _safe_zoneinfo(str(sub.get("timezone") or "UTC"))
     local_now = now_utc.astimezone(tz)
-    local_today = local_now.date().isoformat()
+    local_date = local_now.date()
 
-    global_pause = str(sub.get("global_pause_until") or "").strip()
-    if global_pause and global_pause >= local_today:
+    def _parse_pause(raw: Any) -> Any:
+        from datetime import date as _date
+
+        text = str(raw or "").strip()
+        if not text or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            return None
+        try:
+            return _date.fromisoformat(text)
+        except ValueError:
+            return None
+
+    global_pause_date = _parse_pause(sub.get("global_pause_until"))
+    if global_pause_date is not None and global_pause_date >= local_date:
         return False, "global_paused"
 
-    sub_pause = str(sub.get("pause_until") or "").strip()
-    if sub_pause and sub_pause >= local_today:
+    sub_pause_date = _parse_pause(sub.get("pause_until"))
+    if sub_pause_date is not None and sub_pause_date >= local_date:
         return False, "paused"
 
     if sub.get("weekdays_only") and local_now.weekday() >= 5:

@@ -208,24 +208,16 @@ class BriefWorker:
             ):
                 continue
 
+            send_kwargs: dict[str, Any] = {
+                "to": recipient,
+                "subject": subject,
+                "html_body": html_body,
+                "delivery_key": delivery_key,
+            }
+            if attachments:
+                send_kwargs["attachments"] = attachments
             try:
-                send_kwargs: dict[str, Any] = {
-                    "to": recipient,
-                    "subject": subject,
-                    "html_body": html_body,
-                    "delivery_key": delivery_key,
-                }
-                if attachments:
-                    send_kwargs["attachments"] = attachments
                 mail_id = await self.mail_sink.send(**send_kwargs)
-                self.store.finalize_delivery(
-                    delivery_key=delivery_key,
-                    state="sent",
-                    mail_id=mail_id,
-                )
-            except SendOutcomeUnknown as exc:
-                logger.error("delivery.unknown key=%s err=%s", delivery_key, exc)
-                # Keep `possibly_sent` intact — never blindly replay.
             except MailNotSent as exc:
                 logger.warning("delivery.not_submitted key=%s err=%s", delivery_key, exc)
                 self.store.finalize_delivery(
@@ -235,13 +227,30 @@ class BriefWorker:
                     retryable=exc.retryable,
                     next_retry_at=_next_retry_iso(0, now_utc) if exc.retryable else "",
                 )
+                continue
+            except SendOutcomeUnknown as exc:
+                logger.error("delivery.unknown key=%s err=%s", delivery_key, exc)
+                # Keep `possibly_sent` intact — never blindly replay.
+                continue
             except Exception as exc:  # noqa: BLE001
-                logger.exception("delivery.failed key=%s", delivery_key)
+                logger.exception(
+                    "delivery.unexpected_error key=%s err=%s; preserving possibly_sent",
+                    delivery_key,
+                    exc,
+                )
+                continue
+            try:
                 self.store.finalize_delivery(
                     delivery_key=delivery_key,
-                    state="failed",
-                    error=str(exc),
-                    retryable=False,
+                    state="sent",
+                    mail_id=mail_id,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception(
+                    "delivery.finalize_sent_failed key=%s mail_id=%s err=%s; preserving possibly_sent",
+                    delivery_key,
+                    mail_id,
+                    exc,
                 )
 
     async def _execute_immediate_preview(
@@ -815,26 +824,16 @@ class BriefWorker:
             delivery_key = str(row["delivery_key"])
             if not self.store.claim_failed_delivery_for_retry(delivery_key):
                 continue
+            send_kwargs: dict[str, Any] = {
+                "to": str(row["recipient_email"]),
+                "subject": str(run["subject"]),
+                "html_body": str(run["rendered_html"]),
+                "delivery_key": delivery_key,
+            }
+            if attachments:
+                send_kwargs["attachments"] = attachments
             try:
-                send_kwargs: dict[str, Any] = {
-                    "to": str(row["recipient_email"]),
-                    "subject": str(run["subject"]),
-                    "html_body": str(run["rendered_html"]),
-                    "delivery_key": delivery_key,
-                }
-                if attachments:
-                    send_kwargs["attachments"] = attachments
                 mail_id = await self.mail_sink.send(**send_kwargs)
-                self.store.finalize_delivery(
-                    delivery_key=delivery_key,
-                    state="sent",
-                    mail_id=mail_id,
-                )
-                logger.info("delivery.resent key=%s", delivery_key)
-                sent += 1
-            except SendOutcomeUnknown as exc:
-                logger.error("delivery.resend_unknown key=%s err=%s", delivery_key, exc)
-                unknown += 1
             except MailNotSent as exc:
                 logger.warning("delivery.resend_not_submitted key=%s err=%s", delivery_key, exc)
                 can_retry = exc.retryable and int(row.get("retry_count") or 0) < len(
@@ -850,15 +849,35 @@ class BriefWorker:
                     else "",
                 )
                 still_failed += 1
+                continue
+            except SendOutcomeUnknown as exc:
+                logger.error("delivery.resend_unknown key=%s err=%s", delivery_key, exc)
+                unknown += 1
+                continue
             except Exception as exc:  # noqa: BLE001
-                logger.exception("delivery.resend_failed key=%s", delivery_key)
+                logger.exception(
+                    "delivery.resend_unexpected_error key=%s err=%s; preserving possibly_sent",
+                    delivery_key,
+                    exc,
+                )
+                unknown += 1
+                continue
+            try:
                 self.store.finalize_delivery(
                     delivery_key=delivery_key,
-                    state="failed",
-                    error=str(exc),
-                    retryable=False,
+                    state="sent",
+                    mail_id=mail_id,
                 )
-                still_failed += 1
+                logger.info("delivery.resent key=%s", delivery_key)
+                sent += 1
+            except Exception as exc:  # noqa: BLE001
+                logger.exception(
+                    "delivery.resend_finalize_sent_failed key=%s mail_id=%s err=%s; preserving possibly_sent",
+                    delivery_key,
+                    mail_id,
+                    exc,
+                )
+                unknown += 1
         return {"attempted": len(failed), "sent": sent, "unknown": unknown, "failed": still_failed}
 
     async def _ping_healthchecks(self, suffix: str = "") -> None:
@@ -878,24 +897,26 @@ class BriefWorker:
         delivery_key = str(row["delivery_key"])
         try:
             attachments = self.store.load_run_attachments(str(row["run_id"]))
-            send_kwargs: dict[str, Any] = {
-                "to": str(row["recipient_email"]),
-                "subject": str(row["subject"]),
-                "html_body": str(row["rendered_html"] or ""),
-                "delivery_key": delivery_key,
-            }
-            if attachments:
-                send_kwargs["attachments"] = attachments
-            mail_id = await self.mail_sink.send(**send_kwargs)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("external.delivery_prepare_failed key=%s", delivery_key)
             self.store.finalize_delivery(
                 delivery_key=delivery_key,
-                state="sent",
-                mail_id=mail_id,
+                state="failed",
+                error=str(exc),
+                retryable=False,
             )
-            logger.info("external.delivery_sent key=%s", delivery_key)
-        except SendOutcomeUnknown as exc:
-            logger.error("external.delivery_unknown key=%s err=%s", delivery_key, exc)
-            # Keep `possibly_sent` intact — never blindly replay.
+            return True
+
+        send_kwargs: dict[str, Any] = {
+            "to": str(row["recipient_email"]),
+            "subject": str(row["subject"]),
+            "html_body": str(row["rendered_html"] or ""),
+            "delivery_key": delivery_key,
+        }
+        if attachments:
+            send_kwargs["attachments"] = attachments
+        try:
+            mail_id = await self.mail_sink.send(**send_kwargs)
         except MailNotSent as exc:
             logger.warning("external.delivery_not_submitted key=%s err=%s", delivery_key, exc)
             self.store.finalize_delivery(
@@ -905,13 +926,32 @@ class BriefWorker:
                 retryable=exc.retryable,
                 next_retry_at=_next_retry_iso(0) if exc.retryable else "",
             )
+            return True
+        except SendOutcomeUnknown as exc:
+            logger.error("external.delivery_unknown key=%s err=%s", delivery_key, exc)
+            # Keep `possibly_sent` intact — never blindly replay.
+            return True
         except Exception as exc:  # noqa: BLE001
-            logger.exception("external.delivery_failed key=%s", delivery_key)
+            logger.exception(
+                "external.delivery_unexpected_error key=%s err=%s; preserving possibly_sent",
+                delivery_key,
+                exc,
+            )
+            return True
+
+        try:
             self.store.finalize_delivery(
                 delivery_key=delivery_key,
-                state="failed",
-                error=str(exc),
-                retryable=False,
+                state="sent",
+                mail_id=mail_id,
+            )
+            logger.info("external.delivery_sent key=%s", delivery_key)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception(
+                "external.delivery_finalize_sent_failed key=%s mail_id=%s err=%s; preserving possibly_sent",
+                delivery_key,
+                mail_id,
+                exc,
             )
         return True
 
@@ -924,23 +964,37 @@ class BriefWorker:
         retry_count = int(row.get("retry_count") or 1)
         try:
             attachments = await self._load_attachments_for_run(row)
-            send_kwargs: dict[str, Any] = {
-                "to": str(row["recipient_email"]),
-                "subject": str(row["subject"]),
-                "html_body": str(row["rendered_html"] or ""),
-                "delivery_key": delivery_key,
-            }
-            if attachments:
-                send_kwargs["attachments"] = attachments
-            mail_id = await self.mail_sink.send(**send_kwargs)
+        except httpx.HTTPError as exc:
+            logger.warning("delivery.retry_prepare_transient key=%s err=%s", delivery_key, exc)
+            can_retry = retry_count < len(_RETRY_BACKOFF_SECONDS)
             self.store.finalize_delivery(
                 delivery_key=delivery_key,
-                state="sent",
-                mail_id=mail_id,
+                state="failed",
+                error=str(exc),
+                retryable=can_retry,
+                next_retry_at=_next_retry_iso(retry_count, now_utc) if can_retry else "",
             )
-            logger.info("delivery.retry_sent key=%s attempt=%d", delivery_key, retry_count)
-        except SendOutcomeUnknown as exc:
-            logger.error("delivery.retry_unknown key=%s err=%s", delivery_key, exc)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("delivery.retry_prepare_failed key=%s", delivery_key)
+            self.store.finalize_delivery(
+                delivery_key=delivery_key,
+                state="failed",
+                error=str(exc),
+                retryable=False,
+            )
+            return True
+
+        send_kwargs: dict[str, Any] = {
+            "to": str(row["recipient_email"]),
+            "subject": str(row["subject"]),
+            "html_body": str(row["rendered_html"] or ""),
+            "delivery_key": delivery_key,
+        }
+        if attachments:
+            send_kwargs["attachments"] = attachments
+        try:
+            mail_id = await self.mail_sink.send(**send_kwargs)
         except MailNotSent as exc:
             logger.warning(
                 "delivery.retry_not_submitted key=%s attempt=%d err=%s",
@@ -956,13 +1010,31 @@ class BriefWorker:
                 retryable=can_retry,
                 next_retry_at=_next_retry_iso(retry_count, now_utc) if can_retry else "",
             )
+            return True
+        except SendOutcomeUnknown as exc:
+            logger.error("delivery.retry_unknown key=%s err=%s", delivery_key, exc)
+            return True
         except Exception as exc:  # noqa: BLE001
-            logger.exception("delivery.retry_failed key=%s", delivery_key)
+            logger.exception(
+                "delivery.retry_unexpected_error key=%s err=%s; preserving possibly_sent",
+                delivery_key,
+                exc,
+            )
+            return True
+
+        try:
             self.store.finalize_delivery(
                 delivery_key=delivery_key,
-                state="failed",
-                error=str(exc),
-                retryable=False,
+                state="sent",
+                mail_id=mail_id,
+            )
+            logger.info("delivery.retry_sent key=%s attempt=%d", delivery_key, retry_count)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception(
+                "delivery.retry_finalize_sent_failed key=%s mail_id=%s err=%s; preserving possibly_sent",
+                delivery_key,
+                mail_id,
+                exc,
             )
         return True
 

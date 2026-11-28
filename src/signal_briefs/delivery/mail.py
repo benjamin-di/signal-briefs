@@ -150,8 +150,8 @@ class SMTPSink:
                 srv.login(self._settings.smtp_username, self._settings.smtp_password)
             try:
                 srv.send_message(msg)
-            except (TimeoutError, smtplib.SMTPServerDisconnected, ConnectionResetError) as exc:
-                raise SendOutcomeUnknown(f"smtp disconnect during send: {exc}") from exc
+            except (OSError, smtplib.SMTPException) as exc:
+                raise SendOutcomeUnknown(f"smtp error during send: {exc}") from exc
         return msg_id
 
     async def send(
@@ -367,7 +367,7 @@ class MCPMailSink:
 
         async def _rpc(
             client: httpx.AsyncClient, tool_name: str, arguments: dict[str, Any], req_id: str
-        ) -> Any:
+        ) -> tuple[Any, str | None]:
             resp = await client.post(
                 self._settings.mcp_url,
                 json={
@@ -379,14 +379,30 @@ class MCPMailSink:
                 headers=headers,
             )
             if resp.status_code != 200:
-                return None
+                logger.warning(
+                    "reconcile.rpc_http_error tool=%s status=%d", tool_name, resp.status_code
+                )
+                return None, f"http_{resp.status_code}"
             body = resp.json()
             if not isinstance(body, dict) or body.get("error") is not None:
-                return None
+                err_msg = (
+                    str((body or {}).get("error"))[:200] if isinstance(body, dict) else "bad_json"
+                )
+                logger.warning("reconcile.rpc_error tool=%s err=%s", tool_name, err_msg)
+                return None, err_msg
             result = body.get("result")
-            if not isinstance(result, dict) or result.get("isError"):
-                return None
-            return self._extract_tool_payload(result)
+            if not isinstance(result, dict):
+                logger.warning("reconcile.rpc_invalid_result tool=%s", tool_name)
+                return None, "invalid_result"
+            if result.get("isError"):
+                err_text = ""
+                for item in result.get("content") or ():
+                    if isinstance(item, dict) and item.get("text"):
+                        err_text = str(item["text"])[:200]
+                        break
+                logger.warning("reconcile.tool_error tool=%s err=%s", tool_name, err_text)
+                return None, err_text or "tool_error"
+            return self._extract_tool_payload(result), None
 
         def _msg_id(msg: dict[str, Any], fallback: str) -> str:
             return str(
@@ -398,7 +414,30 @@ class MCPMailSink:
 
         try:
             async with httpx.AsyncClient(timeout=20.0, transport=self._transport) as client:
-                raw = await _rpc(
+                narrow, narrow_err = await _rpc(
+                    client,
+                    "mail_sent_delivery_keys",
+                    {"delivery_keys": sorted(remaining)[:25], "limit": 50},
+                    "reconcile-keys-batch",
+                )
+                if isinstance(narrow, dict) and isinstance(narrow.get("found"), dict):
+                    for wire_k, msg_id in narrow["found"].items():
+                        k_str = str(wire_k).strip()
+                        if k_str in remaining and msg_id:
+                            found[wire_to_orig[k_str]] = str(msg_id)
+                            remaining.discard(k_str)
+                    return found
+
+                # Fall back to legacy mail_search + mail_get only when the server
+                # has not yet rolled out `mail_sent_delivery_keys`.
+                if (
+                    narrow_err
+                    and "unknown tool" not in narrow_err.lower()
+                    and "not found" not in narrow_err.lower()
+                ):
+                    return found
+
+                raw, _ = await _rpc(
                     client,
                     "mail_search",
                     {
@@ -414,9 +453,9 @@ class MCPMailSink:
                 elif isinstance(raw, dict):
                     messages = raw.get("messages") or raw.get("items") or raw.get("result") or []
                 else:
-                    return {}
+                    return found
                 if not isinstance(messages, list):
-                    return {}
+                    return found
 
                 to_fetch: list[str] = []
                 for msg in messages:
@@ -432,7 +471,7 @@ class MCPMailSink:
                 for idx, mid in enumerate(to_fetch[:15]):
                     if not remaining:
                         break
-                    detail = await _rpc(
+                    detail, _ = await _rpc(
                         client,
                         "mail_get",
                         {"mailbox": "bot", "message_id": mid},
@@ -443,7 +482,8 @@ class MCPMailSink:
                         if found_key in remaining:
                             found[wire_to_orig[found_key]] = _msg_id(detail, found_key)
                             remaining.discard(found_key)
-        except (httpx.HTTPError, ValueError):
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("reconcile.transport_error err=%s", exc)
             return found
         return found
 

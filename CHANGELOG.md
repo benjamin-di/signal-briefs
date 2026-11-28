@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.18.0] - 2026-11-29
+
+### Changed
+
+- Make Pocket ID's OIDC `zoneinfo` claim authoritative for `people.timezone` on every login (preserving existing timezone or `UTC` when absent or invalid), removing the local default-timezone selector and browser-timezone mismatch hint.
+- Remove the Settings tab and redirect `/?view=settings` to `/?view=briefs`; fold daily source-call quota and a collapsible global vacation pause control (with active warning badge and one-click clear) into the Briefs overview card.
+- Restrict `POST /connections/settings` and `briefs_settings` MCP to `global_pause_until` updates (ignoring posted `timezone`/`email` and removing the `timezone_name` write parameter while keeping read-only `timezone` in MCP output).
+
+### Upgrade
+
+- Action required: None. Users who want a non-default timezone set the `zoneinfo` custom claim on their Pocket ID user; existing stored timezones are preserved until a valid `zoneinfo` claim arrives.
+- Rollback: Compatible with `0.17.1`; no SQLite schema or configuration changes.
+
 ## [0.17.1] - 2026-11-28
 
 ### Fixed

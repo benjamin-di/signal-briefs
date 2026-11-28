@@ -648,6 +648,8 @@ class BriefWorker:
         now = now_utc or datetime.now(timezone.utc)
         ran = 0
         for brief in self.store.list_all_enabled_briefs():
+            if brief.is_external():
+                continue
             if brief.schedule.mode == "immediate":
                 if now.minute % brief.schedule.poll_interval_minutes != 0:
                     continue
@@ -759,6 +761,37 @@ class BriefWorker:
         except httpx.HTTPError:
             pass
 
+    async def drain_one_pending_external_delivery(self) -> bool:
+        """Send one queued external delivery after atomically marking it `possibly_sent`."""
+        row = self.store.claim_next_pending_external_delivery()
+        if row is None:
+            return False
+        delivery_key = str(row["delivery_key"])
+        try:
+            mail_id = await self.mail_sink.send(
+                to=str(row["recipient_email"]),
+                subject=str(row["subject"]),
+                html_body=str(row["rendered_html"] or ""),
+                delivery_key=delivery_key,
+            )
+            self.store.finalize_delivery(
+                delivery_key=delivery_key,
+                state="sent",
+                mail_id=mail_id,
+            )
+            logger.info("external.delivery_sent key=%s", delivery_key)
+        except SendOutcomeUnknown as exc:
+            logger.error("external.delivery_unknown key=%s err=%s", delivery_key, exc)
+            # Keep `possibly_sent` intact — never blindly replay.
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("external.delivery_failed key=%s", delivery_key)
+            self.store.finalize_delivery(
+                delivery_key=delivery_key,
+                state="failed",
+                error=str(exc),
+            )
+        return True
+
     async def serve_forever(self, *, poll_seconds: float = 2.0) -> None:
         reaped_runs, reaped_jobs = self.store.reap_stale_running(max_age_minutes=0)
         logger.info(
@@ -775,7 +808,8 @@ class BriefWorker:
                 pass
         last_minute_key = ""
         while not stop.is_set():
-            did_work = await self.process_one_builder_job()
+            did_work = await self.drain_one_pending_external_delivery()
+            did_work = (await self.process_one_builder_job()) or did_work
             did_work = (await self.process_one_preview()) or did_work
             now = datetime.now(timezone.utc)
             minute_key = now.strftime("%Y-%m-%dT%H:%M")

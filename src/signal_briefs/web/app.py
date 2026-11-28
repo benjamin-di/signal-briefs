@@ -307,7 +307,7 @@ def create_app(
 
         for item in entries:
             b: BriefDefinition = item["brief"]
-            latest = store.latest_run_for_brief(b.id)
+            latest = store.latest_run_for_brief(b.id, viewer_sub=sub)
             if not item["subscribed"] or not item["sub_enabled"]:
                 pill = badge("Off", "neutral")
             elif item["pause_until"]:
@@ -315,8 +315,11 @@ def create_app(
             else:
                 pill = badge("Active", "ok")
 
+            is_external = b.is_external()
             is_immediate = b.schedule.mode == "immediate"
-            if is_immediate:
+            if is_external and is_immediate:
+                schedule_line = "Schedule: Event-driven alerts"
+            elif is_immediate:
                 schedule_line = (
                     f"Schedule: As episodes finish (every {b.schedule.poll_interval_minutes} min)"
                 )
@@ -381,6 +384,15 @@ def create_app(
                 if is_immediate
                 else f'<span class="meta-tag">{html.escape(b.archetype.value)}</span>'
             )
+            preview_action = (
+                (
+                    f'<a class="button secondary btn-sm" href="/connections/runs/{html.escape(str(latest["run_id"]), quote=True)}">Read latest →</a>'
+                    if latest
+                    else ""
+                )
+                if is_external
+                else f'<button type="button" class="button secondary btn-sm" data-preview-brief="{html.escape(b.id, quote=True)}">Live preview</button>'
+            )
             card = (
                 '<article class="panel">'
                 f'<div class="card-head"><div><h2>{html.escape(b.title)}</h2>'
@@ -407,7 +419,7 @@ def create_app(
                 + '<div class="actions">'
                 + '<button type="submit" class="button btn-sm">Save</button>'
                 + edit_link
-                + f'<button type="button" class="button secondary btn-sm" data-preview-brief="{html.escape(b.id, quote=True)}">Live preview</button>'
+                + preview_action
                 + "</div>"
                 + '<div class="preview-slot" aria-live="polite" hidden></div>'
                 + "</div></form></article>"
@@ -1252,9 +1264,100 @@ def create_app(
     async def health(_request: Request) -> Response:
         return JSONResponse({"status": "ok", "build": BUILD.as_dict()})
 
+    _MAX_PUBLISH_BODY_BYTES = 2 * 1024 * 1024
+
+    def _authorize_publisher(request: Request, slug: str) -> Response | None:
+        auth_hdr = request.headers.get("authorization", "")
+        token = auth_hdr[7:].strip() if auth_hdr.startswith("Bearer ") else ""
+        if len(token) < 32 or not settings.publishers:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        matched = None
+        for pub in settings.publishers:
+            if len(pub.bearer_token) >= 32 and hmac.compare_digest(
+                token.encode(), pub.bearer_token.encode()
+            ):
+                matched = pub
+                break
+        if matched is None:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        if slug.strip().lower() not in matched.allowed_slugs:
+            return JSONResponse({"error": "forbidden for slug"}, status_code=403)
+        return None
+
+    async def internal_external_subscribers(request: Request) -> Response:
+        slug = str(request.path_params["slug"]).strip().lower()
+        if err := _authorize_publisher(request, slug):
+            return err
+        brief = store.get_brief_by_slug(slug)
+        if brief is None or not brief.is_external():
+            return JSONResponse({"error": "external brief not found"}, status_code=404)
+        return JSONResponse(
+            {
+                "slug": brief.slug,
+                "subscribers": store.list_external_subscribers(brief.slug),
+            }
+        )
+
+    async def internal_external_publish(request: Request) -> Response:
+        slug = str(request.path_params["slug"]).strip().lower()
+        if err := _authorize_publisher(request, slug):
+            return err
+        brief = store.get_brief_by_slug(slug)
+        if brief is None or not brief.is_external():
+            return JSONResponse({"error": "external brief not found"}, status_code=404)
+        body = await request.body()
+        if len(body) > _MAX_PUBLISH_BODY_BYTES:
+            return JSONResponse({"error": "payload too large"}, status_code=413)
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return JSONResponse({"error": "invalid JSON"}, status_code=400)
+        if not isinstance(payload, dict):
+            return JSONResponse({"error": "payload must be a JSON object"}, status_code=400)
+        person_sub = str(payload.get("person_sub") or "").strip()
+        item_key = str(payload.get("item_key") or "").strip()
+        subject = str(payload.get("subject") or "").strip()
+        rendered_html = str(payload.get("rendered_html") or "")
+        rendered_md = str(payload.get("rendered_md") or "")
+        recipient_email = str(payload.get("recipient_email") or "").strip()
+        deliver = bool(payload.get("deliver", True))
+        try:
+            n_new = int(payload.get("n_new", 1))
+        except (TypeError, ValueError):
+            return JSONResponse({"error": "n_new must be an integer"}, status_code=400)
+        if not person_sub or not item_key or not subject or not rendered_html:
+            return JSONResponse(
+                {"error": "person_sub, item_key, subject, and rendered_html are required"},
+                status_code=400,
+            )
+        if len(item_key) > 160 or len(person_sub) > 200:
+            return JSONResponse({"error": "person_sub or item_key too long"}, status_code=400)
+        result = store.publish_external_run(
+            brief_id=brief.id,
+            person_sub=person_sub,
+            recipient_email=recipient_email,
+            item_key=item_key,
+            subject=subject,
+            rendered_html=rendered_html,
+            rendered_md=rendered_md,
+            n_new=n_new,
+            deliver=deliver,
+        )
+        return JSONResponse({"ok": True, **result})
+
     routes: list[Any] = [
         Route("/", connections_home, methods=["GET"]),
         Route("/health", health, methods=["GET"]),
+        Route(
+            "/internal/external/{slug}/subscribers",
+            internal_external_subscribers,
+            methods=["GET"],
+        ),
+        Route(
+            "/internal/external/{slug}/publish",
+            internal_external_publish,
+            methods=["POST"],
+        ),
         Route("/connections", legacy_connections_redirect, methods=["GET"]),
         Route("/connections/", legacy_connections_redirect, methods=["GET"]),
         Route("/connections/assets/{name}", serve_asset, methods=["GET"]),

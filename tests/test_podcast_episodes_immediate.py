@@ -56,8 +56,8 @@ def test_schedule_config_backward_compat_and_immediate_validation() -> None:
     assert legacy.poll_interval_minutes == 5
     assert legacy.attach_transcript is True
 
-    # Immediate mode requires a single podcast source.
-    with pytest.raises(ValueError, match="single podcast source"):
+    # Immediate mode requires a single podcast or external source.
+    with pytest.raises(ValueError, match="single podcast or external source"):
         BriefDefinition(
             slug="bad-immediate",
             title="Bad Immediate",

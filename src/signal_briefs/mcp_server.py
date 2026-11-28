@@ -150,7 +150,7 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         items = []
         for entry in store.list_briefs_for_person(sub):
             b: BriefDefinition = entry["brief"]
-            latest = store.latest_run_for_brief(b.id)
+            latest = store.latest_run_for_brief(b.id, viewer_sub=sub)
             health = store.get_source_health(b.id)
             items.append(
                 {
@@ -239,7 +239,7 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                 run = store.get_run(run_id, viewer_sub=sub)
             elif slug:
                 b = _resolve_brief_for_caller(store, sub, slug=slug)
-                latest = store.latest_run_for_brief(b.id)
+                latest = store.latest_run_for_brief(b.id, viewer_sub=sub)
                 run = store.get_run(latest["run_id"], viewer_sub=sub) if latest else None
             else:
                 raise ToolError("Provide either run_id or slug.")

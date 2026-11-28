@@ -1,0 +1,407 @@
+"""End-to-end tests for per-person external passthrough briefs and fail-closed isolation."""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+from pathlib import Path
+
+from starlette.testclient import TestClient
+
+from signal_briefs.config import PublisherSettings, ServeSettings, Settings, load_settings
+from signal_briefs.delivery import NoopSink, SendOutcomeUnknown
+from signal_briefs.mcp_server import create_mcp, person_context
+from signal_briefs.models import (
+    Archetype,
+    BriefDefinition,
+    ScheduleConfig,
+    ScheduleSlot,
+    SlotMode,
+    SourceSpec,
+    Visibility,
+)
+from signal_briefs.store import PermissionDeniedError, Store
+from signal_briefs.web.app import create_app
+from signal_briefs.worker.runner import BriefWorker
+
+_TOKEN_PN = "p" * 40
+_TOKEN_EARN = "e" * 40
+_TOKEN_MCP = "m" * 40
+
+
+def _make_settings(tmp_path: Path) -> Settings:
+    return Settings(
+        data_dir=tmp_path,
+        serve=ServeSettings(
+            public_url="https://briefs.example.test",
+            allowed_hosts=("briefs.example.test", "testserver", "localhost"),
+            mcp_bearer_token=_TOKEN_MCP,
+        ),
+        publishers=(
+            PublisherSettings(
+                name="portfolio-news",
+                bearer_token=_TOKEN_PN,
+                allowed_slugs=("portfolio-news",),
+            ),
+            PublisherSettings(
+                name="earnings",
+                bearer_token=_TOKEN_EARN,
+                allowed_slugs=("earnings-brief", "earnings-alerts"),
+            ),
+        ),
+    )
+
+
+def _seed_external_briefs(store: Store) -> tuple[BriefDefinition, BriefDefinition]:
+    pn = BriefDefinition(
+        slug="portfolio-news",
+        title="Portfolio News",
+        description="Twice-daily news digest for your tracked companies.",
+        visibility=Visibility.CURATED,
+        archetype=Archetype.TOPIC,
+        sources=[SourceSpec(kind="external", per_person=True)],
+        schedule=ScheduleConfig(
+            timezone="UTC",
+            mode="slots",
+            slots=[
+                ScheduleSlot(key="slot_a", hour=23, minute=30, label="AM"),
+                ScheduleSlot(key="slot_b", hour=11, minute=30, label="PM"),
+            ],
+        ),
+    )
+    alerts = BriefDefinition(
+        slug="earnings-alerts",
+        title="Earnings Alerts",
+        description="Immediate results and urgent date changes.",
+        visibility=Visibility.CURATED,
+        archetype=Archetype.TOPIC,
+        sources=[SourceSpec(kind="external", per_person=True)],
+        schedule=ScheduleConfig(timezone="UTC", mode="immediate"),
+    )
+    store.sync_curated_briefs([pn, alerts])
+    saved_pn = store.get_brief_by_slug("portfolio-news")
+    saved_alerts = store.get_brief_by_slug("earnings-alerts")
+    assert saved_pn is not None and saved_alerts is not None
+    return saved_pn, saved_alerts
+
+
+def test_publisher_config_loading_and_slug_scoping(tmp_path: Path, monkeypatch) -> None:
+    cfg_file = tmp_path / "signal-briefs.toml"
+    cfg_file.write_text(
+        """
+[paths]
+data_dir = "/tmp/data"
+
+[publishers.portfolio-news]
+token_env = "TEST_PUB_PN"
+allowed_slugs = ["portfolio-news"]
+
+[publishers.earnings]
+token_env = "TEST_PUB_EARN"
+allowed_slugs = ["earnings-brief", "earnings-alerts"]
+""".strip(),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TEST_PUB_PN", _TOKEN_PN)
+    monkeypatch.setenv("TEST_PUB_EARN", _TOKEN_EARN)
+    loaded = load_settings(cfg_file)
+    by_name = {p.name: p for p in loaded.publishers}
+    assert by_name["portfolio-news"].bearer_token == _TOKEN_PN
+    assert by_name["portfolio-news"].allowed_slugs == ("portfolio-news",)
+    assert by_name["earnings"].allowed_slugs == ("earnings-brief", "earnings-alerts")
+
+
+def test_publisher_auth_subscribers_and_idempotent_publish(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    store = Store(settings.db_path)
+    pn, _alerts = _seed_external_briefs(store)
+
+    store.upsert_person("alice", email="alice@example.test", display_name="Alice")
+    store.update_person_settings(
+        "alice",
+        timezone_name="Asia/Hong_Kong",
+        global_pause_until="",
+    )
+    store.upsert_subscription(
+        pn.id,
+        "alice",
+        enabled=True,
+        slot_mode=SlotMode.SLOT_A,
+        weekdays_only=True,
+        pause_until="2026-12-01",
+        skip_quiet=True,
+    )
+    store.upsert_person("bob", email="bob@example.test", display_name="Bob")
+    store.upsert_subscription(pn.id, "bob", enabled=False)
+
+    app = create_app(settings, store, identity_override=lambda _req: None)
+    client = TestClient(app, base_url="https://briefs.example.test")
+
+    # Missing / invalid bearer -> 401
+    assert client.get("/internal/external/portfolio-news/subscribers").status_code == 401
+    assert (
+        client.get(
+            "/internal/external/portfolio-news/subscribers",
+            headers={"Authorization": "Bearer short"},
+        ).status_code
+        == 401
+    )
+
+    # Wrong publisher for slug -> 403
+    assert (
+        client.get(
+            "/internal/external/earnings-alerts/subscribers",
+            headers={"Authorization": f"Bearer {_TOKEN_PN}"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/internal/external/earnings-alerts/publish",
+            headers={"Authorization": f"Bearer {_TOKEN_PN}"},
+            json={
+                "person_sub": "alice",
+                "item_key": "k1",
+                "subject": "S",
+                "rendered_html": "<p>x</p>",
+            },
+        ).status_code
+        == 403
+    )
+
+    # Authorized subscribers read
+    resp = client.get(
+        "/internal/external/portfolio-news/subscribers",
+        headers={"Authorization": f"Bearer {_TOKEN_PN}"},
+    )
+    assert resp.status_code == 200
+    subs = resp.json()["subscribers"]
+    assert len(subs) == 1
+    assert subs[0]["person_sub"] == "alice"
+    assert subs[0]["timezone"] == "Asia/Hong_Kong"
+    assert subs[0]["slot_mode"] == "slot_a"
+    assert subs[0]["weekdays_only"] is True
+    assert subs[0]["pause_until"] == "2026-12-01"
+
+    # Idempotent publish
+    payload = {
+        "person_sub": "alice",
+        "item_key": "2026-11-28:slot_a",
+        "subject": "Portfolio news AM — Alice holdings",
+        "rendered_html": "<html><body><h1>Alice Secret Holdings</h1></body></html>",
+        "rendered_md": "# Alice Secret Holdings",
+        "n_new": 4,
+        "deliver": True,
+    }
+    first = client.post(
+        "/internal/external/portfolio-news/publish",
+        headers={"Authorization": f"Bearer {_TOKEN_PN}"},
+        json=payload,
+    )
+    assert first.status_code == 200
+    body1 = first.json()
+    assert body1["created"] is True
+    assert body1["delivery_queued"] is True
+
+    second = client.post(
+        "/internal/external/portfolio-news/publish",
+        headers={"Authorization": f"Bearer {_TOKEN_PN}"},
+        json=payload,
+    )
+    assert second.status_code == 200
+    body2 = second.json()
+    assert body2["run_id"] == body1["run_id"]
+    assert body2["created"] is False
+    assert body2["delivery_queued"] is False
+
+    # Exactly one delivery row exists
+    deliveries = store.recent_deliveries_for_person("alice")
+    assert len(deliveries) == 1
+    assert deliveries[0]["state"] == "pending"
+
+
+def test_recipient_sub_fail_closed_isolation_web_and_mcp(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    store = Store(settings.db_path)
+    pn, _alerts = _seed_external_briefs(store)
+    store.upsert_person("alice", email="alice@example.test", display_name="Alice")
+    store.upsert_person("bob", email="bob@example.test", display_name="Bob")
+
+    res = store.publish_external_run(
+        brief_id=pn.id,
+        person_sub="alice",
+        recipient_email="alice@example.test",
+        item_key="2026-11-28:slot_a",
+        subject="Alice Private Portfolio Digest",
+        rendered_html="<html><body>Alice Confidential Holding XYZ</body></html>",
+        rendered_md="Alice Confidential Holding XYZ",
+        n_new=2,
+        deliver=False,
+    )
+    alice_run_id = res["run_id"]
+
+    # Store-level isolation
+    assert store.get_run(alice_run_id, viewer_sub="alice") is not None
+    try:
+        store.get_run(alice_run_id, viewer_sub="bob")
+        raise AssertionError("expected PermissionDeniedError for bob")
+    except PermissionDeniedError:
+        pass
+    assert store.latest_run_for_brief(pn.id, viewer_sub="alice") is not None
+    assert store.latest_run_for_brief(pn.id, viewer_sub="bob") is None
+    assert store.latest_run_for_brief(pn.id, viewer_sub=None) is None
+    assert len(store.list_runs_for_person("alice", brief_slug="portfolio-news")) == 1
+    assert store.list_runs_for_person("bob", brief_slug="portfolio-news") == []
+    assert len(store.search_runs_for_person("alice", "Confidential")) == 1
+    assert store.search_runs_for_person("bob", "Confidential") == []
+
+    # Web UI isolation (Bob cannot open Alice's run or iframe content)
+    bob_app = create_app(
+        settings,
+        store,
+        identity_override=lambda _req: {"sub": "bob", "email": "bob@example.test", "name": "Bob"},
+    )
+    bob_client = TestClient(bob_app, base_url="https://briefs.example.test")
+    assert bob_client.get(f"/connections/runs/{alice_run_id}").status_code == 403
+    assert bob_client.get(f"/connections/runs/{alice_run_id}/content").status_code == 403
+    bob_home = bob_client.get("/")
+    assert bob_home.status_code == 200
+    assert "Alice Private Portfolio Digest" not in bob_home.text
+    assert "Alice Confidential Holding XYZ" not in bob_home.text
+
+    # Alice can open her own run and iframe content
+    alice_app = create_app(
+        settings,
+        store,
+        identity_override=lambda _req: {
+            "sub": "alice",
+            "email": "alice@example.test",
+            "name": "Alice",
+        },
+    )
+    alice_client = TestClient(alice_app, base_url="https://briefs.example.test")
+    assert alice_client.get(f"/connections/runs/{alice_run_id}").status_code == 200
+    content_resp = alice_client.get(f"/connections/runs/{alice_run_id}/content")
+    assert content_resp.status_code == 200
+    assert "Alice Confidential Holding XYZ" in content_resp.text
+
+    # MCP isolation
+    mcp = create_mcp(settings, store)
+    tools = {t.name: t for t in asyncio.run(mcp.list_tools())}
+    assert "briefs_list" in tools
+
+    tok_bob = person_context.set("bob")
+    try:
+        bob_list = asyncio.run(mcp.call_tool("briefs_list", {}))
+        assert "Alice Private Portfolio Digest" not in str(bob_list)
+        bob_recent = asyncio.run(mcp.call_tool("briefs_recent_reports", {"slug": "portfolio-news"}))
+        assert "Alice Private Portfolio Digest" not in str(bob_recent)
+        bob_search = asyncio.run(mcp.call_tool("briefs_search_reports", {"query": "Confidential"}))
+        assert "Alice Confidential" not in str(bob_search)
+    finally:
+        person_context.reset(tok_bob)
+
+    tok_alice = person_context.set("alice")
+    try:
+        alice_read = asyncio.run(mcp.call_tool("briefs_read_report", {"slug": "portfolio-news"}))
+        assert "Alice Confidential Holding XYZ" in str(alice_read)
+    finally:
+        person_context.reset(tok_alice)
+
+
+def test_worker_atomic_pending_to_possibly_sent_and_no_replay(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    store = Store(settings.db_path)
+    pn, _alerts = _seed_external_briefs(store)
+    store.upsert_person("alice", email="alice@example.test", display_name="Alice")
+
+    # 1. Verify state is ALREADY `possibly_sent` inside sink.send()
+    observed_states: list[str] = []
+
+    class _SpySink(NoopSink):
+        async def send(self, *, to, subject, html_body, delivery_key, attachments=None):
+            rows = store.recent_deliveries_for_person("alice")
+            observed_states.append(rows[0]["state"])
+            return await super().send(
+                to=to,
+                subject=subject,
+                html_body=html_body,
+                delivery_key=delivery_key,
+            )
+
+    store.publish_external_run(
+        brief_id=pn.id,
+        person_sub="alice",
+        recipient_email="alice@example.test",
+        item_key="k-ok",
+        subject="Digest OK",
+        rendered_html="<p>OK</p>",
+        deliver=True,
+    )
+    spy = _SpySink()
+    worker = BriefWorker(settings, store, mail_sink=spy)
+    assert asyncio.run(worker.drain_one_pending_external_delivery()) is True
+    assert observed_states == ["possibly_sent"]
+    assert len(spy.sent) == 1
+    assert store.recent_deliveries_for_person("alice")[0]["state"] == "sent"
+    # Second drain finds nothing
+    assert asyncio.run(worker.drain_one_pending_external_delivery()) is False
+
+    # 2. Verify SendOutcomeUnknown leaves `possibly_sent` and never replays
+    class _UnknownSink(NoopSink):
+        async def send(self, *, to, subject, html_body, delivery_key, attachments=None):
+            raise SendOutcomeUnknown("gateway 504")
+
+    store.publish_external_run(
+        brief_id=pn.id,
+        person_sub="alice",
+        recipient_email="alice@example.test",
+        item_key="k-unknown",
+        subject="Digest Unknown",
+        rendered_html="<p>Unknown</p>",
+        deliver=True,
+    )
+    unknown_worker = BriefWorker(settings, store, mail_sink=_UnknownSink())
+    assert asyncio.run(unknown_worker.drain_one_pending_external_delivery()) is True
+    latest_del = store.recent_deliveries_for_person("alice")[0]
+    assert latest_del["state"] == "possibly_sent"
+    # Never re-claimed
+    assert asyncio.run(unknown_worker.drain_one_pending_external_delivery()) is False
+
+
+def test_legacy_db_migrates_recipient_sub_cleanly(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy.db"
+    # Create a minimal pre-0.11.0 runs table without recipient_sub
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE runs (
+            run_id TEXT PRIMARY KEY,
+            brief_id TEXT NOT NULL,
+            slot_key TEXT NOT NULL,
+            trigger TEXT NOT NULL,
+            requested_by TEXT,
+            state TEXT NOT NULL,
+            subject TEXT NOT NULL DEFAULT '',
+            brief_json TEXT,
+            rendered_html TEXT,
+            rendered_md TEXT,
+            gauge_state TEXT,
+            gauge_direction TEXT,
+            n_new INTEGER NOT NULL DEFAULT 0,
+            n_dropped INTEGER NOT NULL DEFAULT 0,
+            source_calls INTEGER NOT NULL DEFAULT 0,
+            synth_provider TEXT NOT NULL DEFAULT '',
+            error TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            finished_at TEXT
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = Store(db_path)
+    with store.connect() as c:
+        cols = {row[1] for row in c.execute("PRAGMA table_info(runs)").fetchall()}
+    assert "recipient_sub" in cols

@@ -217,6 +217,13 @@ class Store:
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
         try:
             conn.executescript(_DDL)
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(runs)").fetchall()}
+            if "recipient_sub" not in cols:
+                conn.execute("ALTER TABLE runs ADD COLUMN recipient_sub TEXT")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_runs_recipient_created "
+                "ON runs (recipient_sub, created_at DESC)"
+            )
             conn.execute(
                 "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
@@ -771,6 +778,10 @@ class Store:
             b = conn.execute("SELECT * FROM briefs WHERE id = ?", (brief_id,)).fetchone()
             if b is None:
                 raise StoreError("brief not found")
+            if self._row_to_brief(b).is_external():
+                raise StoreError(
+                    "external briefs are published by their producer; view History instead"
+                )
             if b["visibility"] == "personal" and b["owner_sub"] != person_sub:
                 raise PermissionDeniedError("cannot preview another user's personal brief")
             cnt = conn.execute(
@@ -883,20 +894,36 @@ class Store:
             if viewer_sub is not None:
                 if row["visibility"] == "personal" and row["owner_sub"] != viewer_sub:
                     raise PermissionDeniedError("cannot view another user's run")
+                if row["recipient_sub"] is not None and row["recipient_sub"] != viewer_sub:
+                    raise PermissionDeniedError("cannot view another user's run")
                 if row["trigger"] == "preview" and row["requested_by"] not in (None, viewer_sub):
                     raise PermissionDeniedError("cannot view another user's preview")
             return dict(row)
 
-    def latest_run_for_brief(self, brief_id: str) -> dict[str, Any] | None:
+    def latest_run_for_brief(
+        self, brief_id: str, *, viewer_sub: str | None = None
+    ) -> dict[str, Any] | None:
         with self.connect() as conn:
-            row = conn.execute(
-                """
-                SELECT * FROM runs
-                WHERE brief_id = ? AND trigger != 'preview'
-                ORDER BY created_at DESC LIMIT 1
-                """,
-                (brief_id,),
-            ).fetchone()
+            if viewer_sub is not None:
+                row = conn.execute(
+                    """
+                    SELECT * FROM runs
+                    WHERE brief_id = ? AND trigger != 'preview'
+                      AND (recipient_sub IS NULL OR recipient_sub = ?)
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (brief_id, viewer_sub),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT * FROM runs
+                    WHERE brief_id = ? AND trigger != 'preview'
+                      AND recipient_sub IS NULL
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (brief_id,),
+                ).fetchone()
             return dict(row) if row else None
 
     def gauge_history(self, brief_id: str, *, limit: int = 30) -> list[dict[str, Any]]:
@@ -921,8 +948,11 @@ class Store:
         limit: int = 20,
     ) -> list[dict[str, Any]]:
         """List recent runs visible to `person_sub` (curated + own personal briefs)."""
-        clauses = ["(b.visibility = 'curated' OR b.owner_sub = ?)"]
-        params: list[Any] = [person_sub]
+        clauses = [
+            "(b.visibility = 'curated' OR b.owner_sub = ?)",
+            "(r.recipient_sub IS NULL OR r.recipient_sub = ?)",
+        ]
+        params: list[Any] = [person_sub, person_sub]
         if not include_previews:
             clauses.append("r.trigger != 'preview'")
         else:
@@ -957,11 +987,12 @@ class Store:
         needle = f"%{query.strip().lower()}%"
         clauses = [
             "(b.visibility = 'curated' OR b.owner_sub = ?)",
+            "(r.recipient_sub IS NULL OR r.recipient_sub = ?)",
             "r.trigger != 'preview'",
             "r.state IN ('completed', 'quiet')",
             "(LOWER(r.subject) LIKE ? OR LOWER(COALESCE(r.rendered_md, '')) LIKE ? OR LOWER(COALESCE(r.brief_json, '')) LIKE ?)",
         ]
-        params: list[Any] = [person_sub, needle, needle, needle]
+        params: list[Any] = [person_sub, person_sub, needle, needle, needle]
         if brief_slug:
             clauses.append("b.slug = ?")
             params.append(brief_slug.strip().lower())
@@ -1025,6 +1056,154 @@ class Store:
                 """,
                 (state, mail_id, error[:400], now, delivery_key),
             )
+
+    def list_external_subscribers(self, slug: str) -> list[dict[str, Any]]:
+        """Return active subscribers for a curated external brief with their delivery prefs."""
+        brief = self.get_brief_by_slug(slug.strip().lower())
+        if brief is None or not brief.is_external():
+            return []
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.person_sub, p.email, p.timezone, p.global_pause_until,
+                       s.slot_mode, s.weekdays_only, s.pause_until, s.skip_quiet
+                FROM subscriptions s
+                JOIN people p ON p.subject = s.person_sub
+                WHERE s.brief_id = ? AND s.enabled = 1 AND p.active = 1
+                ORDER BY s.person_sub
+                """,
+                (brief.id,),
+            ).fetchall()
+            return [
+                {
+                    "person_sub": str(r["person_sub"]),
+                    "email": str(r["email"] or ""),
+                    "timezone": str(r["timezone"] or "UTC"),
+                    "slot_mode": str(r["slot_mode"] or "all"),
+                    "weekdays_only": bool(r["weekdays_only"]),
+                    "pause_until": str(r["pause_until"] or ""),
+                    "global_pause_until": str(r["global_pause_until"] or ""),
+                    "skip_quiet": bool(r["skip_quiet"]),
+                }
+                for r in rows
+            ]
+
+    def publish_external_run(
+        self,
+        *,
+        brief_id: str,
+        person_sub: str,
+        recipient_email: str,
+        item_key: str,
+        subject: str,
+        rendered_html: str,
+        rendered_md: str = "",
+        n_new: int = 1,
+        deliver: bool = True,
+        synth_provider: str = "external",
+    ) -> dict[str, Any]:
+        """Idempotently store a per-person external brief run and optionally enqueue mail."""
+        clean_sub = person_sub.strip()
+        clean_key = item_key.strip()
+        if not clean_sub or not clean_key:
+            raise StoreError("person_sub and item_key are required")
+        slot_key = f"ext:{clean_sub}:{clean_key}"
+        now = _now_iso()
+        with self.connect(immediate=True) as conn:
+            person_row = conn.execute(
+                "SELECT email FROM people WHERE subject = ?",
+                (clean_sub,),
+            ).fetchone()
+            effective_email = recipient_email.strip()
+            if person_row is None:
+                conn.execute(
+                    """
+                    INSERT INTO people (subject, email, display_name, active, created_at, updated_at)
+                    VALUES (?, ?, '', 1, ?, ?)
+                    """,
+                    (clean_sub, effective_email, now, now),
+                )
+            elif not effective_email:
+                effective_email = str(person_row["email"] or "").strip()
+
+            existing = conn.execute(
+                """
+                SELECT run_id FROM runs
+                WHERE brief_id = ? AND slot_key = ? AND trigger = 'scheduled'
+                """,
+                (brief_id, slot_key),
+            ).fetchone()
+            if existing is not None:
+                return {
+                    "run_id": str(existing["run_id"]),
+                    "created": False,
+                    "delivery_queued": False,
+                }
+
+            run_id = uuid.uuid4().hex[:12]
+            conn.execute(
+                """
+                INSERT INTO runs (
+                    run_id, brief_id, slot_key, trigger, requested_by, recipient_sub,
+                    state, subject, rendered_html, rendered_md,
+                    n_new, n_dropped, source_calls, synth_provider, created_at, finished_at
+                ) VALUES (?, ?, ?, 'scheduled', NULL, ?, 'completed', ?, ?, ?, ?, 0, 0, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    brief_id,
+                    slot_key,
+                    clean_sub,
+                    subject[:200],
+                    rendered_html,
+                    rendered_md,
+                    max(0, int(n_new)),
+                    synth_provider,
+                    now,
+                    now,
+                ),
+            )
+            delivery_queued = False
+            if deliver and effective_email:
+                delivery_key = f"{run_id}:{clean_sub}"
+                conn.execute(
+                    """
+                    INSERT INTO deliveries (
+                        run_id, person_sub, recipient_email, delivery_key, state, created_at
+                    ) VALUES (?, ?, ?, ?, 'pending', ?)
+                    """,
+                    (run_id, clean_sub, effective_email, delivery_key, now),
+                )
+                delivery_queued = True
+            return {
+                "run_id": run_id,
+                "created": True,
+                "delivery_queued": delivery_queued,
+            }
+
+    def claim_next_pending_external_delivery(self) -> dict[str, Any] | None:
+        """Atomically transition one pending external delivery to `possibly_sent` before send."""
+        with self.connect(immediate=True) as conn:
+            row = conn.execute(
+                """
+                SELECT d.id, d.run_id, d.person_sub, d.recipient_email, d.delivery_key,
+                       r.subject, r.rendered_html
+                FROM deliveries d
+                JOIN runs r ON r.run_id = d.run_id
+                WHERE d.state = 'pending' AND r.synth_provider = 'external'
+                ORDER BY d.created_at ASC
+                LIMIT 1
+                """
+            ).fetchone()
+            if row is None:
+                return None
+            cur = conn.execute(
+                "UPDATE deliveries SET state = 'possibly_sent' WHERE id = ? AND state = 'pending'",
+                (row["id"],),
+            )
+            if cur.rowcount != 1:
+                return None
+            return dict(row)
 
     def recent_deliveries_for_person(
         self, person_sub: str, *, limit: int = 30

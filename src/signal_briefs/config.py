@@ -72,6 +72,13 @@ class MailSettings:
 
 
 @dataclass(frozen=True)
+class PublisherSettings:
+    name: str
+    bearer_token: str = ""
+    allowed_slugs: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class QuotaSettings:
     max_personal_briefs: int = 5
     max_handles_per_brief: int = 20
@@ -95,6 +102,7 @@ class Settings:
     llm: LLMSettings = field(default_factory=LLMSettings)
     mail: MailSettings = field(default_factory=MailSettings)
     quotas: QuotaSettings = field(default_factory=QuotaSettings)
+    publishers: tuple[PublisherSettings, ...] = ()
 
     @property
     def db_path(self) -> Path:
@@ -219,6 +227,25 @@ def load_settings(config_path: Path | None = None) -> Settings:
         builder_drafts_per_hour=int(q_raw.get("builder_drafts_per_hour", 12)),
     )
 
+    pubs_raw = raw.get("publishers", {})
+    publishers: list[PublisherSettings] = []
+    if isinstance(pubs_raw, dict):
+        for pub_name, pub_cfg in pubs_raw.items():
+            if not isinstance(pub_cfg, dict):
+                continue
+            token_env = str(pub_cfg.get("token_env") or "").strip()
+            token = os.environ.get(token_env, "").strip() if token_env else ""
+            raw_slugs = pub_cfg.get("allowed_slugs") or ()
+            slugs = tuple(str(s).strip().lower() for s in raw_slugs if str(s).strip())
+            if slugs:
+                publishers.append(
+                    PublisherSettings(
+                        name=str(pub_name).strip(),
+                        bearer_token=token,
+                        allowed_slugs=slugs,
+                    )
+                )
+
     return Settings(
         data_dir=data_dir,
         curated_config=Path(curated_raw) if curated_raw else None,
@@ -232,6 +259,7 @@ def load_settings(config_path: Path | None = None) -> Settings:
         llm=llm,
         mail=mail,
         quotas=quotas,
+        publishers=tuple(publishers),
     )
 
 

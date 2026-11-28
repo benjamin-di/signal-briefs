@@ -87,7 +87,9 @@ class TopicQuerySpec(BaseModel):
 class SourceSpec(BaseModel):
     """Pluggable source specification for a brief."""
 
-    kind: Literal["x_handles", "x_topics", "xai_web", "newsclip", "podcast"] = "x_handles"
+    kind: Literal["x_handles", "x_topics", "xai_web", "newsclip", "podcast", "external"] = (
+        "x_handles"
+    )
     handles: list[str] = Field(default_factory=list)
     query_template: str = "latest substantive posts from @{handle}"
     queries: list[TopicQuerySpec] = Field(default_factory=list)
@@ -95,6 +97,7 @@ class SourceSpec(BaseModel):
     providers: list[str] = Field(default_factory=list)
     shows: list[str] = Field(default_factory=list)
     enable_image_understanding: bool = True
+    per_person: bool = True
 
     @field_validator("handles", "excluded_handles")
     @classmethod
@@ -132,6 +135,8 @@ class SourceSpec(BaseModel):
         return self
 
     def estimated_calls(self) -> int:
+        if self.kind == "external":
+            return 0
         if self.kind == "x_handles":
             return len(self.handles)
         if self.kind == "podcast":
@@ -233,11 +238,17 @@ class BriefDefinition(BaseModel):
             s.kind == "newsclip" for s in self.sources
         ):
             raise ValueError("newsclip briefs must be personal (owner-scoped paywall sessions)")
+        if any(s.kind == "external" for s in self.sources):
+            if self.visibility != Visibility.CURATED or len(self.sources) != 1:
+                raise ValueError("external briefs must be curated single-source briefs")
         if self.schedule.mode == "immediate" and (
-            len(self.sources) != 1 or self.sources[0].kind != "podcast"
+            len(self.sources) != 1 or self.sources[0].kind not in {"podcast", "external"}
         ):
-            raise ValueError("immediate delivery mode requires a single podcast source")
+            raise ValueError("immediate delivery mode requires a single podcast or external source")
         return self
+
+    def is_external(self) -> bool:
+        return len(self.sources) == 1 and self.sources[0].kind == "external"
 
     @property
     def primary_source(self) -> SourceSpec:

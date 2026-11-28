@@ -19,6 +19,7 @@ class SourceAdapter(Protocol):
         window: DateWindow,
         *,
         owner_sub: str | None = None,
+        owner_person_id: str | None = None,
     ) -> list[SourceResult]: ...
 
 
@@ -42,8 +43,14 @@ class SourceRegistry:
         window: DateWindow,
         *,
         owner_sub: str | None = None,
+        owner_person_id: str | None = None,
     ) -> list[SourceResult]:
-        return await self.get(spec.kind).fetch(spec, window, owner_sub=owner_sub)
+        return await self.get(spec.kind).fetch(
+            spec,
+            window,
+            owner_sub=owner_sub,
+            owner_person_id=owner_person_id,
+        )
 
     async def fetch_all(
         self,
@@ -51,12 +58,26 @@ class SourceRegistry:
         window_for_spec: Callable[[SourceSpec], DateWindow],
         *,
         owner_sub: str | None = None,
+        owner_person_id: str | None = None,
     ) -> list[SourceResult]:
         """Fetch one or more SourceSpecs concurrently and flatten results in order."""
         if len(specs) == 1:
-            return await self.fetch(specs[0], window_for_spec(specs[0]), owner_sub=owner_sub)
+            return await self.fetch(
+                specs[0],
+                window_for_spec(specs[0]),
+                owner_sub=owner_sub,
+                owner_person_id=owner_person_id,
+            )
         batches = await asyncio.gather(
-            *(self.fetch(sp, window_for_spec(sp), owner_sub=owner_sub) for sp in specs)
+            *(
+                self.fetch(
+                    sp,
+                    window_for_spec(sp),
+                    owner_sub=owner_sub,
+                    owner_person_id=owner_person_id,
+                )
+                for sp in specs
+            )
         )
         out: list[SourceResult] = []
         for batch in batches:

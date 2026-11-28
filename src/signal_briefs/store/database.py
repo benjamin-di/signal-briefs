@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
+import re
+import shutil
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -16,11 +20,16 @@ from ..models import (
     Archetype,
     BriefDefinition,
     EditorialConfig,
+    MailAttachment,
     ScheduleConfig,
     SlotMode,
     SourceSpec,
     Visibility,
+    subscriber_should_receive,
 )
+
+MAX_RUN_ATTACHMENTS_BYTES = 2_500_000
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 SCHEMA_VERSION = 1
 
@@ -178,6 +187,21 @@ CREATE TABLE IF NOT EXISTS brief_samples (
     updated_at TEXT NOT NULL,
     FOREIGN KEY (brief_id) REFERENCES briefs(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS run_attachments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_run_attachments_run
+    ON run_attachments (run_id);
 """
 
 
@@ -279,6 +303,20 @@ class Store:
                     except sqlite3.OperationalError as exc:
                         if "duplicate column name" not in str(exc).lower():
                             raise
+                deliv_cols = {
+                    row[1] for row in conn.execute("PRAGMA table_info(deliveries)").fetchall()
+                }
+                for col_name, col_ddl in (
+                    ("retryable", "INTEGER NOT NULL DEFAULT 0"),
+                    ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+                    ("next_retry_at", "TEXT NOT NULL DEFAULT ''"),
+                ):
+                    if col_name not in deliv_cols:
+                        try:
+                            conn.execute(f"ALTER TABLE deliveries ADD COLUMN {col_name} {col_ddl}")
+                        except sqlite3.OperationalError as exc:
+                            if "duplicate column name" not in str(exc).lower():
+                                raise
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_runs_recipient_created "
                     "ON runs (recipient_sub, created_at DESC)"
@@ -961,6 +999,66 @@ class Store:
             conn.execute("UPDATE runs SET state = 'running' WHERE run_id = ?", (row["run_id"],))
             return dict(row)
 
+    def enqueue_manual_run(
+        self,
+        brief_id: str,
+        person_sub: str,
+        *,
+        daily_source_call_budget: int = 60,
+        viewer_groups: frozenset[str] | None = None,
+    ) -> str:
+        """Queue an on-demand manual run for an owned personal or native curated brief."""
+        one_day_ago = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+        run_id = uuid.uuid4().hex[:12]
+        now = _now_iso()
+        with self.connect(immediate=True) as conn:
+            b = conn.execute("SELECT * FROM briefs WHERE id = ?", (brief_id,)).fetchone()
+            if b is None:
+                raise StoreError("brief not found")
+            if b["visibility"] == "personal" and b["owner_sub"] != person_sub:
+                raise PermissionDeniedError("cannot trigger another user's personal brief")
+            if not _group_allowed(b["required_group"], viewer_groups):
+                raise PermissionDeniedError("missing required group for this brief")
+            if self._row_to_brief(b).is_external():
+                raise StoreError("external briefs are triggered by their producer")
+            used_row = conn.execute(
+                """
+                SELECT COALESCE(SUM(r.source_calls), 0) AS total
+                FROM runs r
+                JOIN briefs br ON br.id = r.brief_id
+                WHERE (br.owner_sub = ? OR r.requested_by = ?)
+                  AND r.created_at >= ?
+                """,
+                (person_sub, person_sub, one_day_ago),
+            ).fetchone()
+            estimated = sum(s.estimated_calls() for s in self._load_sources(b["sources_json"]))
+            used = int(used_row["total"]) if used_row else 0
+            if used + estimated > daily_source_call_budget:
+                raise QuotaExceededError("daily source call budget exceeded")
+            conn.execute(
+                """
+                INSERT INTO runs (
+                    run_id, brief_id, slot_key, trigger, requested_by, state, created_at
+                ) VALUES (?, ?, ?, 'manual', ?, 'queued', ?)
+                """,
+                (run_id, brief_id, f"manual:{run_id}", person_sub, now),
+            )
+            return run_id
+
+    def claim_next_queued_manual(self) -> dict[str, Any] | None:
+        with self.connect(immediate=True) as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM runs
+                WHERE trigger = 'manual' AND state = 'queued'
+                ORDER BY created_at ASC LIMIT 1
+                """
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute("UPDATE runs SET state = 'running' WHERE run_id = ?", (row["run_id"],))
+            return dict(row)
+
     def finish_run(
         self,
         run_id: str,
@@ -1278,26 +1376,160 @@ class Store:
         state: str,
         mail_id: str | None = None,
         error: str = "",
+        retryable: bool = False,
+        next_retry_at: str = "",
     ) -> None:
         now = _now_iso() if state == "sent" else None
         with self.connect(immediate=True) as conn:
             conn.execute(
                 """
                 UPDATE deliveries
-                SET state = ?, mail_id = COALESCE(?, mail_id), error = ?, sent_at = COALESCE(?, sent_at)
+                SET state = ?,
+                    mail_id = COALESCE(?, mail_id),
+                    error = ?,
+                    sent_at = COALESCE(?, sent_at),
+                    retryable = ?,
+                    next_retry_at = ?
                 WHERE delivery_key = ?
                 """,
-                (state, mail_id, error[:400], now, delivery_key),
+                (
+                    state,
+                    mail_id,
+                    error[:400],
+                    now,
+                    int(retryable) if state == "failed" else 0,
+                    next_retry_at if (state == "failed" and retryable) else "",
+                    delivery_key,
+                ),
             )
 
-    def list_external_subscribers(
-        self, slug: str, *, include_disabled: bool = False
+    def _attachments_dir(self) -> Path:
+        return self.db_path.parent / "attachments"
+
+    @staticmethod
+    def _safe_attachment_name(filename: str, index: int) -> str:
+        cleaned = _SAFE_FILENAME_RE.sub("_", Path(filename).name).strip("._")
+        return f"{index:02d}_{cleaned or 'attachment.bin'}"[:120]
+
+    def save_run_attachments(
+        self,
+        run_id: str,
+        attachments: list[MailAttachment],
+        *,
+        max_total_bytes: int = MAX_RUN_ATTACHMENTS_BYTES,
     ) -> list[dict[str, Any]]:
-        """Return subscribers for a curated external brief with their delivery prefs."""
+        """Validate and persist run attachments to `/data/attachments/<run_id>/`."""
+        if not attachments:
+            return []
+        decoded: list[tuple[MailAttachment, bytes, str]] = []
+        total = 0
+        for att in attachments:
+            try:
+                raw = base64.b64decode(att.content_base64, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise StoreError(f"invalid base64 attachment {att.filename!r}: {exc}") from exc
+            if total + len(raw) > max_total_bytes:
+                raise StoreError(
+                    f"attachments exceed limit ({total + len(raw)} > {max_total_bytes} bytes)"
+                )
+            total += len(raw)
+            decoded.append((att, raw, hashlib.sha256(raw).hexdigest()))
+
+        run_dir = self._attachments_dir() / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        now = _now_iso()
+        saved: list[dict[str, Any]] = []
+        with self.connect(immediate=True) as conn:
+            for idx, (att, raw, digest) in enumerate(decoded):
+                safe_name = self._safe_attachment_name(att.filename, idx)
+                rel_path = f"{run_id}/{safe_name}"
+                file_path = self._attachments_dir() / rel_path
+                file_path.write_bytes(raw)
+                conn.execute(
+                    """
+                    INSERT INTO run_attachments (
+                        run_id, filename, content_type, rel_path, sha256, size_bytes, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (run_id, att.filename, att.content_type, rel_path, digest, len(raw), now),
+                )
+                saved.append(
+                    {
+                        "filename": att.filename,
+                        "content_type": att.content_type,
+                        "sha256": digest,
+                        "size_bytes": len(raw),
+                    }
+                )
+        return saved
+
+    def load_run_attachments(self, run_id: str) -> list[MailAttachment]:
+        """Load persisted attachments for `run_id`, failing closed if missing or corrupted."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT filename, content_type, rel_path, sha256
+                FROM run_attachments
+                WHERE run_id = ?
+                ORDER BY id ASC
+                """,
+                (run_id,),
+            ).fetchall()
+        out: list[MailAttachment] = []
+        base_dir = self._attachments_dir().resolve()
+        for r in rows:
+            target = (self._attachments_dir() / str(r["rel_path"])).resolve()
+            if not target.is_relative_to(base_dir) or not target.is_file():
+                raise StoreError(f"missing persisted attachment {r['filename']!r} for run {run_id}")
+            raw = target.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != str(r["sha256"]):
+                raise StoreError(
+                    f"corrupted persisted attachment {r['filename']!r} for run {run_id}"
+                )
+            out.append(
+                MailAttachment(
+                    filename=str(r["filename"]),
+                    content_type=str(r["content_type"]),
+                    content_base64=base64.b64encode(raw).decode("ascii"),
+                )
+            )
+        return out
+
+    def prune_old_attachments(self, *, days: int = 14) -> int:
+        """Delete persisted attachment files and metadata older than `days`."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        with self.connect(immediate=True) as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT run_id FROM run_attachments WHERE created_at < ?",
+                (cutoff,),
+            ).fetchall()
+            if not rows:
+                return 0
+            conn.execute("DELETE FROM run_attachments WHERE created_at < ?", (cutoff,))
+        removed = 0
+        for r in rows:
+            run_dir = self._attachments_dir() / str(r["run_id"])
+            if run_dir.is_dir():
+                shutil.rmtree(run_dir, ignore_errors=True)
+                removed += 1
+        return removed
+
+    def list_external_subscribers(
+        self,
+        slug: str,
+        *,
+        include_disabled: bool = False,
+        slot: str = "all",
+        at: datetime | None = None,
+        is_quiet: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Return subscribers for a curated external brief with pre-evaluated eligibility."""
         brief = self.get_brief_by_slug(slug.strip().lower())
         if brief is None or not brief.is_external():
             return []
+        now_utc = at or datetime.now(timezone.utc)
         enabled_clause = "" if include_disabled else "AND s.enabled = 1 "
+        schedule_hour = brief.schedule.slots[0].hour if brief.schedule.slots else None
         with self.connect() as conn:
             rows = conn.execute(
                 f"""
@@ -1310,8 +1542,9 @@ class Store:
                 """,
                 (brief.id,),
             ).fetchall()
-            return [
-                {
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                sub_dict: dict[str, Any] = {
                     "person_sub": str(r["person_sub"]),
                     "person_id": str(r["person_id"] or ""),
                     "email": str(r["email"] or ""),
@@ -1323,8 +1556,18 @@ class Store:
                     "global_pause_until": str(r["global_pause_until"] or ""),
                     "skip_quiet": bool(r["skip_quiet"]),
                 }
-                for r in rows
-            ]
+                eligible, reason = subscriber_should_receive(
+                    sub_dict,
+                    slot_key_name=slot,
+                    now_utc=now_utc,
+                    is_quiet=is_quiet,
+                )
+                sub_dict["eligible"] = eligible
+                sub_dict["reason"] = reason
+                if schedule_hour is not None:
+                    sub_dict["schedule_hour"] = schedule_hour
+                out.append(sub_dict)
+            return out
 
     def publish_external_run(
         self,
@@ -1339,18 +1582,24 @@ class Store:
         n_new: int = 1,
         deliver: bool = True,
         synth_provider: str = "external",
+        slot: str = "all",
+        is_quiet: bool = False,
+        enforce_gating: bool = True,
+        now_utc: datetime | None = None,
+        attachments: list[MailAttachment] | None = None,
     ) -> dict[str, Any]:
-        """Idempotently store a per-person external brief run and optionally enqueue mail."""
+        """Idempotently store a per-person external brief run and gate/enqueue mail."""
         clean_sub = person_sub.strip()
         clean_key = item_key.strip()
         if not clean_sub or not clean_key:
             raise StoreError("person_sub and item_key are required")
         sub_hash = hashlib.sha256(clean_sub.encode("utf-8")).hexdigest()[:16]
         slot_key = f"ext:{sub_hash}:{clean_key}"
-        now = _now_iso()
+        now_dt = now_utc or datetime.now(timezone.utc)
+        now = now_dt.isoformat()
         with self.connect(immediate=True) as conn:
             person_row = conn.execute(
-                "SELECT email, active FROM people WHERE subject = ?",
+                "SELECT email, timezone, global_pause_until, active FROM people WHERE subject = ?",
                 (clean_sub,),
             ).fetchone()
             if person_row is None:
@@ -1369,11 +1618,24 @@ class Store:
                 (brief_id, slot_key, clean_sub),
             ).fetchone()
             if existing is not None:
+                existing_run_id = str(existing["run_id"])
+                drow = conn.execute(
+                    "SELECT delivery_key, state, error FROM deliveries WHERE run_id = ? AND person_sub = ?",
+                    (existing_run_id, clean_sub),
+                ).fetchone()
                 return {
-                    "run_id": str(existing["run_id"]),
+                    "run_id": existing_run_id,
                     "created": False,
                     "delivery_queued": False,
+                    "delivery_key": str(drow["delivery_key"]) if drow else "",
+                    "delivery_state": str(drow["state"]) if drow else "none",
+                    "reason": str(drow["error"]) if drow else "",
                 }
+
+            sub_row = conn.execute(
+                "SELECT * FROM subscriptions WHERE brief_id = ? AND person_sub = ?",
+                (brief_id, clean_sub),
+            ).fetchone()
 
             run_id = uuid.uuid4().hex[:12]
             conn.execute(
@@ -1398,22 +1660,117 @@ class Store:
                     now,
                 ),
             )
+
             delivery_queued = False
-            if deliver and effective_email:
-                delivery_key = f"{run_id}:{clean_sub}"
-                conn.execute(
-                    """
-                    INSERT INTO deliveries (
-                        run_id, person_sub, recipient_email, delivery_key, state, created_at
-                    ) VALUES (?, ?, ?, ?, 'pending', ?)
-                    """,
-                    (run_id, clean_sub, effective_email, delivery_key, now),
+            delivery_state = "none"
+            suppress_reason = ""
+            delivery_key = f"{run_id}:{clean_sub}"
+
+            if deliver:
+                should_send = True
+                if enforce_gating:
+                    if sub_row is None or not bool(sub_row["enabled"]):
+                        should_send = False
+                        suppress_reason = "unsubscribed"
+                    else:
+                        sub_dict = {
+                            "enabled": bool(sub_row["enabled"]),
+                            "email": effective_email,
+                            "slot_mode": str(sub_row["slot_mode"] or "all"),
+                            "weekdays_only": bool(sub_row["weekdays_only"]),
+                            "pause_until": str(sub_row["pause_until"] or ""),
+                            "skip_quiet": bool(sub_row["skip_quiet"]),
+                            "timezone": str(person_row["timezone"] or "UTC"),
+                            "global_pause_until": str(person_row["global_pause_until"] or ""),
+                        }
+                        should_send, suppress_reason = subscriber_should_receive(
+                            sub_dict,
+                            slot_key_name=slot,
+                            now_utc=now_dt,
+                            is_quiet=is_quiet,
+                        )
+                elif not effective_email:
+                    should_send = False
+                    suppress_reason = "no_email"
+
+                if should_send and effective_email:
+                    conn.execute(
+                        """
+                        INSERT INTO deliveries (
+                            run_id, person_sub, recipient_email, delivery_key, state, created_at
+                        ) VALUES (?, ?, ?, ?, 'pending', ?)
+                        """,
+                        (run_id, clean_sub, effective_email, delivery_key, now),
+                    )
+                    delivery_queued = True
+                    delivery_state = "pending"
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO deliveries (
+                            run_id, person_sub, recipient_email, delivery_key, state, error, created_at
+                        ) VALUES (?, ?, ?, ?, 'suppressed', ?, ?)
+                        """,
+                        (
+                            run_id,
+                            clean_sub,
+                            effective_email,
+                            delivery_key,
+                            suppress_reason or "no_email",
+                            now,
+                        ),
+                    )
+                    delivery_state = "suppressed"
+
+        if attachments and delivery_queued:
+            try:
+                self.save_run_attachments(run_id, attachments)
+            except StoreError as exc:
+                self.finalize_delivery(
+                    delivery_key=delivery_key,
+                    state="failed",
+                    error=str(exc),
+                    retryable=False,
                 )
-                delivery_queued = True
+                raise
+
+        return {
+            "run_id": run_id,
+            "created": True,
+            "delivery_queued": delivery_queued,
+            "delivery_key": delivery_key if deliver else "",
+            "delivery_state": delivery_state,
+            "reason": suppress_reason,
+        }
+
+    def get_external_delivery_status(
+        self, brief_id: str, delivery_key: str
+    ) -> dict[str, Any] | None:
+        """Return delivery status for one external delivery_key scoped to `brief_id`."""
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT d.delivery_key, d.run_id, d.person_sub, d.state, d.mail_id,
+                       d.error, d.retryable, d.retry_count, d.created_at, d.sent_at
+                FROM deliveries d
+                JOIN runs r ON r.run_id = d.run_id
+                WHERE r.brief_id = ? AND d.delivery_key = ?
+                """,
+                (brief_id, delivery_key),
+            ).fetchone()
+            if row is None:
+                return None
             return {
-                "run_id": run_id,
-                "created": True,
-                "delivery_queued": delivery_queued,
+                "delivery_key": str(row["delivery_key"]),
+                "run_id": str(row["run_id"]),
+                "person_sub": str(row["person_sub"]),
+                "state": str(row["state"]),
+                "mail_id": row["mail_id"],
+                "error": str(row["error"] or ""),
+                "retryable": bool(row["retryable"]),
+                "retry_count": int(row["retry_count"] or 0),
+                "created_at": str(row["created_at"]),
+                "sent_at": row["sent_at"],
             }
 
     def upsert_brief_sample(
@@ -1644,8 +2001,9 @@ class Store:
     ) -> tuple[int, int]:
         """Transition orphaned `running` runs and builder jobs to `failed`.
 
-        Pass `max_age_minutes=0` on worker startup to reap all left-over `running` rows
-        from a previous process; pass e.g. `30` during periodic ticks.
+        For scheduled runs that have zero delivery rows (meaning mail fan-out never
+        started), rewrite `slot_key` so the unique index allows re-claiming the slot
+        within `grace_minutes` after a restart.
         """
         now = _now_iso()
         cutoff = (
@@ -1655,6 +2013,17 @@ class Store:
         )
         with self.connect(immediate=True) as conn:
             if cutoff is None:
+                conn.execute(
+                    """
+                    UPDATE runs
+                    SET slot_key = slot_key || ':reaped:' || run_id
+                    WHERE state = 'running'
+                      AND trigger = 'scheduled'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM deliveries d WHERE d.run_id = runs.run_id
+                      )
+                    """
+                )
                 r_cur = conn.execute(
                     """
                     UPDATE runs
@@ -1672,6 +2041,19 @@ class Store:
                     (reason[:400], now),
                 )
             else:
+                conn.execute(
+                    """
+                    UPDATE runs
+                    SET slot_key = slot_key || ':reaped:' || run_id
+                    WHERE state = 'running'
+                      AND trigger = 'scheduled'
+                      AND created_at < ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM deliveries d WHERE d.run_id = runs.run_id
+                      )
+                    """,
+                    (cutoff,),
+                )
                 r_cur = conn.execute(
                     """
                     UPDATE runs
@@ -1689,6 +2071,93 @@ class Store:
                     (reason[:400], now, cutoff),
                 )
             return r_cur.rowcount, j_cur.rowcount
+
+    def claim_next_retryable_delivery(
+        self,
+        now_utc: datetime | None = None,
+        *,
+        max_retries: int = 3,
+    ) -> dict[str, Any] | None:
+        """Atomically claim one `failed` + `retryable=1` (`not_submitted`) delivery due for retry."""
+        now_iso = (now_utc or datetime.now(timezone.utc)).isoformat()
+        with self.connect(immediate=True) as conn:
+            row = conn.execute(
+                """
+                SELECT d.id, d.run_id, d.person_sub, d.recipient_email, d.delivery_key,
+                       d.retry_count, r.subject, r.rendered_html, r.synth_provider,
+                       r.brief_id, r.brief_json
+                FROM deliveries d
+                JOIN runs r ON r.run_id = d.run_id
+                WHERE d.state = 'failed'
+                  AND d.retryable = 1
+                  AND d.retry_count < ?
+                  AND (d.next_retry_at = '' OR d.next_retry_at <= ?)
+                ORDER BY d.created_at ASC
+                LIMIT 1
+                """,
+                (max_retries, now_iso),
+            ).fetchone()
+            if row is None:
+                return None
+            cur = conn.execute(
+                """
+                UPDATE deliveries
+                SET state = 'possibly_sent',
+                    retry_count = retry_count + 1,
+                    next_retry_at = '',
+                    error = ''
+                WHERE id = ? AND state = 'failed' AND retryable = 1
+                """,
+                (row["id"],),
+            )
+            if cur.rowcount != 1:
+                return None
+            out = dict(row)
+            out["retry_count"] = int(row["retry_count"] or 0) + 1
+            return out
+
+    def list_possibly_sent_deliveries(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        """Return recent `possibly_sent` deliveries for SentItems reconciliation."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT d.id, d.run_id, d.person_sub, d.recipient_email, d.delivery_key, d.created_at
+                FROM deliveries d
+                WHERE d.state = 'possibly_sent'
+                ORDER BY d.created_at ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def queue_failed_deliveries_for_retry(
+        self,
+        run_id: str,
+        *,
+        person_sub: str | None = None,
+    ) -> int:
+        """Mark definitively `failed` deliveries for `run_id` as immediately retryable by worker."""
+        with self.connect(immediate=True) as conn:
+            if person_sub is not None:
+                cur = conn.execute(
+                    """
+                    UPDATE deliveries
+                    SET retryable = 1, retry_count = 0, next_retry_at = ''
+                    WHERE run_id = ? AND person_sub = ? AND state = 'failed'
+                    """,
+                    (run_id, person_sub),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE deliveries
+                    SET retryable = 1, retry_count = 0, next_retry_at = ''
+                    WHERE run_id = ? AND state = 'failed'
+                    """,
+                    (run_id,),
+                )
+            return cur.rowcount
 
     def failed_deliveries_for_run(self, run_id: str) -> list[dict[str, Any]]:
         """Return only definitively `failed` deliveries for `run_id` (never `sent`/`possibly_sent`)."""

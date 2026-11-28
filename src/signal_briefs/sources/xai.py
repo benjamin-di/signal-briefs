@@ -166,6 +166,7 @@ class XHandlesAdapter(_BaseXAIAdapter):
         window: DateWindow,
         *,
         owner_sub: str | None = None,
+        owner_person_id: str | None = None,
     ) -> list[SourceResult]:
         async with self._client() as client:
             coros = []
@@ -196,6 +197,7 @@ class XTopicsAdapter(_BaseXAIAdapter):
         window: DateWindow,
         *,
         owner_sub: str | None = None,
+        owner_person_id: str | None = None,
     ) -> list[SourceResult]:
         excluded = list(spec.excluded_handles)
         if "grok" not in [h.lower() for h in excluded]:
@@ -228,6 +230,7 @@ class XAIWebAdapter(_BaseXAIAdapter):
         window: DateWindow,
         *,
         owner_sub: str | None = None,
+        owner_person_id: str | None = None,
     ) -> list[SourceResult]:
         async with self._client() as client:
             coros = []

@@ -26,10 +26,10 @@ _WIRE_DELIVERY_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 MAX_ATTACHMENTS_BYTES = 2_500_000
 
 
-def _filter_safe_attachments(
+def _validate_attachments(
     attachments: list[MailAttachment] | None,
 ) -> list[tuple[MailAttachment, bytes]]:
-    """Decode and cap total attachment bytes; drop invalid or oversized files instead of failing send."""
+    """Decode and cap total attachment bytes; fail closed on invalid or oversized files."""
     if not attachments:
         return []
     kept: list[tuple[MailAttachment, bytes]] = []
@@ -37,20 +37,20 @@ def _filter_safe_attachments(
     for att in attachments:
         try:
             raw = base64.b64decode(att.content_base64, validate=True)
-        except (binascii.Error, ValueError):
-            logger.warning("mail.attachment_invalid_base64 filename=%s", att.filename)
-            continue
+        except (binascii.Error, ValueError) as exc:
+            raise MailNotSent(f"invalid base64 attachment {att.filename!r}: {exc}") from exc
         if total + len(raw) > MAX_ATTACHMENTS_BYTES:
-            logger.warning(
-                "mail.attachment_oversized filename=%s bytes=%d limit=%d",
-                att.filename,
-                len(raw),
-                MAX_ATTACHMENTS_BYTES,
+            raise MailNotSent(
+                f"attachment {att.filename!r} exceeds total limit "
+                f"({total + len(raw)} > {MAX_ATTACHMENTS_BYTES} bytes)"
             )
-            continue
         total += len(raw)
         kept.append((att, raw))
     return kept
+
+
+class MailNotSent(RuntimeError):
+    """Definitive pre-submission failure; safe to retry without risking duplicate delivery."""
 
 
 class SendOutcomeUnknown(RuntimeError):
@@ -85,7 +85,7 @@ class NoopSink:
         attachments: list[MailAttachment] | None = None,
     ) -> str | None:
         msg_id = f"noop-{uuid.uuid4().hex[:10]}"
-        safe = _filter_safe_attachments(attachments)
+        safe = _validate_attachments(attachments)
         self.sent.append(
             {
                 "to": to,
@@ -121,7 +121,7 @@ class SMTPSink:
         msg["X-Signal-Briefs-Delivery-Key"] = delivery_key
         msg.set_content("This email requires an HTML-capable mail client.")
         msg.add_alternative(html_body, subtype="html")
-        for att, raw in _filter_safe_attachments(attachments):
+        for att, raw in _validate_attachments(attachments):
             maintype, _, subtype = att.content_type.split(";", 1)[0].strip().partition("/")
             msg.add_attachment(
                 raw,
@@ -223,7 +223,7 @@ class MCPMailSink:
             "content_type": "HTML",
             "delivery_key": wire_key,
         }
-        safe_atts = _filter_safe_attachments(attachments)
+        safe_atts = _validate_attachments(attachments)
         if safe_atts:
             arguments["attachments"] = [
                 {
@@ -245,11 +245,17 @@ class MCPMailSink:
         try:
             async with httpx.AsyncClient(timeout=45.0, transport=self._transport) as client:
                 resp = await client.post(self._settings.mcp_url, json=payload, headers=headers)
+        except httpx.ConnectError as exc:
+            raise MailNotSent(f"mail backend unreachable before submission: {exc}") from exc
         except (httpx.TimeoutException, httpx.ReadError, httpx.RemoteProtocolError) as exc:
             raise SendOutcomeUnknown(f"mail transport interrupted: {exc}") from exc
 
         if resp.status_code in {502, 503, 504}:
             raise SendOutcomeUnknown(f"ambiguous gateway status {resp.status_code}")
+        if resp.status_code in {400, 401, 403, 404, 422, 429}:
+            raise MailNotSent(
+                f"mail backend rejected request before send (HTTP {resp.status_code})"
+            )
         resp.raise_for_status()
         body = resp.json()
         if not isinstance(body, dict):
@@ -259,11 +265,25 @@ class MCPMailSink:
         result = body.get("result")
         if isinstance(result, dict):
             tool_data = self._extract_tool_payload(result)
-            if str(tool_data.get("outcome") or "").lower() == "unknown":
+            outcome = str(tool_data.get("outcome") or "").strip().lower()
+            code = str(tool_data.get("code") or "").strip().lower()
+            submission_state = str(tool_data.get("submission_state") or "").strip().lower()
+            if outcome == "unknown" or code == "send_outcome_unknown":
                 raise SendOutcomeUnknown(f"mail backend reported unknown outcome: {tool_data}")
+            if submission_state == "not_submitted" or code in {
+                "validation_error",
+                "invalid_argument",
+                "policy_denied",
+                "rate_limited",
+                "graph_unavailable",
+            }:
+                raise MailNotSent(f"mail backend reported not submitted: {tool_data}")
             if result.get("isError"):
                 raise RuntimeError(f"mail backend tool error: {result.get('content', 'rejected')}")
-            if tool_data.get("ok") is False:
+            if (
+                tool_data.get("ok") is False
+                or str(tool_data.get("status") or "").lower() == "error"
+            ):
                 raise RuntimeError(f"mail backend tool rejected send: {tool_data}")
             return str(
                 tool_data.get("internet_message_id")
@@ -271,6 +291,74 @@ class MCPMailSink:
                 or delivery_key
             )
         return delivery_key
+
+    async def lookup_sent(self, *, delivery_key: str) -> str | None:
+        """Best-effort SentItems reconciliation for `possibly_sent` deliveries.
+
+        Returns the internet_message_id when positive SentItems evidence exists,
+        or None if not found or if the configured bearer lacks search scope.
+        """
+        wire_key = self._wire_delivery_key(delivery_key)
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        if self._settings.mcp_bearer_token:
+            headers["Authorization"] = f"Bearer {self._settings.mcp_bearer_token}"
+        payload = {
+            "jsonrpc": "2.0",
+            "id": f"reconcile-{wire_key}",
+            "method": "tools/call",
+            "params": {
+                "name": "mail_search",
+                "arguments": {
+                    "mailbox": "bot",
+                    "folder": "SentItems",
+                    "limit": 50,
+                    "include_body": False,
+                    "query": wire_key,
+                },
+            },
+        }
+        try:
+            async with httpx.AsyncClient(timeout=20.0, transport=self._transport) as client:
+                resp = await client.post(self._settings.mcp_url, json=payload, headers=headers)
+            if resp.status_code != 200:
+                return None
+            body = resp.json()
+        except (httpx.HTTPError, ValueError):
+            return None
+        if not isinstance(body, dict) or body.get("error") is not None:
+            return None
+        result = body.get("result")
+        if not isinstance(result, dict) or result.get("isError"):
+            return None
+        tool_data = self._extract_tool_payload(result)
+        messages = tool_data.get("messages") or tool_data.get("items") or []
+        if not isinstance(messages, list):
+            return None
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            hdrs = msg.get("headers") or msg.get("internet_message_headers") or {}
+            found_key = ""
+            if isinstance(hdrs, dict):
+                found_key = str(
+                    hdrs.get("X-Agent-Delivery-Key") or hdrs.get("x-agent-delivery-key") or ""
+                ).strip()
+            elif isinstance(hdrs, list):
+                for h in hdrs:
+                    if (
+                        isinstance(h, dict)
+                        and str(h.get("name") or "").lower() == "x-agent-delivery-key"
+                    ):
+                        found_key = str(h.get("value") or "").strip()
+                        break
+            if not found_key:
+                found_key = str(msg.get("delivery_key") or "").strip()
+            if found_key == wire_key:
+                return str(msg.get("internet_message_id") or msg.get("id") or wire_key)
+        return None
 
 
 def build_mail_sink(settings: MailSettings) -> DeliverySink:

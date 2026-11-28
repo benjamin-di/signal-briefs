@@ -10,6 +10,7 @@ import os
 import re
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from importlib import resources
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -28,10 +29,12 @@ from ..build_identity import BUILD
 from ..config import Settings
 from ..mcp_server import create_mcp, groups_context, person_context
 from ..models import (
+    SOURCE_KIND_META,
     Archetype,
     BriefDefinition,
     DayPattern,
     EditorialConfig,
+    MailAttachment,
     ScheduleConfig,
     ScheduleSlot,
     SlotMode,
@@ -618,14 +621,11 @@ def create_app(
             ]
         )
         kind_opts = "".join(
-            f'<option value="{v}"' + (" selected" if kind_val == v else "") + f">{lbl}</option>"
-            for v, lbl in [
-                ("x_handles", "X Handles (one search per handle)"),
-                ("x_topics", "X Topic Queries (open firehose)"),
-                ("xai_web", "Web Search Queries"),
-                ("newsclip", "Newsclip (your news subscriptions)"),
-                ("podcast", "Podcast Digest (recent episode summaries)"),
-            ]
+            f'<option value="{v}"'
+            + (" selected" if kind_val == v else "")
+            + f">{html.escape(str(meta['label']))}</option>"
+            for v, meta in SOURCE_KIND_META.items()
+            if meta.get("personal_allowed")
         )
         day_opts = "".join(
             f'<option value="{v}"' + (" selected" if day_pattern == v else "") + f">{lbl}</option>"
@@ -656,15 +656,15 @@ def create_app(
             f'<div class="field"><label for="b-arch">Report archetype</label><select id="b-arch" name="archetype">{arch_opts}</select></div>'
             f'<div class="field"><label for="b-kind">Source adapter</label><select id="b-kind" name="source_kind">{kind_opts}</select></div>'
             "</div>"
-            '<div class="field"><label for="b-handles">X Handles (one per line or comma-separated, for x_handles)</label>'
+            '<div class="field" data-source-field="handles"><label for="b-handles">X Handles (one per line or comma-separated, for x_handles)</label>'
             f'<textarea id="b-handles" name="handles" rows="4" placeholder="handle1&#10;handle2">{html.escape(handles_val)}</textarea></div>'
-            f'<div class="field"><label for="b-qtmpl">Per-handle query template</label><input id="b-qtmpl" name="query_template" value="{html.escape(tmpl_val, quote=True)}"></div>'
-            '<div class="field"><label for="b-queries">Topic queries (one per line: <code>key | main|counter | query text</code>)</label>'
+            f'<div class="field" data-source-field="query_template"><label for="b-qtmpl">Per-handle query template</label><input id="b-qtmpl" name="query_template" value="{html.escape(tmpl_val, quote=True)}"></div>'
+            '<div class="field" data-source-field="queries"><label for="b-queries">Topic queries (one per line: <code>key | main|counter | query text</code>)</label>'
             f'<textarea id="b-queries" name="queries" rows="5" placeholder="procurement | main | Firsthand GPU rental reports...&#10;easing | counter | Evidence scarcity is easing...">{html.escape(queries_val)}</textarea></div>'
-            f'<div class="field"><label for="b-excl">Excluded handles</label><input id="b-excl" name="excluded_handles" value="{html.escape(excl_val, quote=True)}"></div>'
+            f'<div class="field" data-source-field="excluded_handles"><label for="b-excl">Excluded handles</label><input id="b-excl" name="excluded_handles" value="{html.escape(excl_val, quote=True)}"></div>'
             '<div class="row-2">'
-            f'<div class="field"><label for="b-providers">Newsclip providers (comma-separated, optional)</label><input id="b-providers" name="providers" placeholder="ft, wsj, bloomberg" value="{html.escape(providers_val, quote=True)}"></div>'
-            f'<div class="field"><label for="b-shows">Podcast shows (one per line or comma-separated, optional)</label><textarea id="b-shows" name="shows" rows="2" placeholder="All shows if blank">{html.escape(shows_val)}</textarea></div>'
+            f'<div class="field" data-source-field="providers"><label for="b-providers">Newsclip providers (comma-separated, optional)</label><input id="b-providers" name="providers" placeholder="ft, wsj, bloomberg" value="{html.escape(providers_val, quote=True)}"></div>'
+            f'<div class="field" data-source-field="shows"><label for="b-shows">Podcast shows (one per line or comma-separated, optional)</label><textarea id="b-shows" name="shows" rows="2" placeholder="All shows if blank">{html.escape(shows_val)}</textarea></div>'
             "</div>"
             + extra_sources_note
             + '<div class="field"><label for="b-focus">Editorial focus</label>'
@@ -679,10 +679,10 @@ def create_app(
             f'<div class="field"><label for="b-h2">Second fire hour (optional)</label>{render_hour_select(slot_b_hour, field_id="b-h2", name="slot_b_hour", allow_empty=True)}</div>'
             "</div>"
             '<div class="row-2">'
-            f'<div class="field"><label for="b-dmode">Delivery mode</label><select id="b-dmode" name="delivery_mode">{delivery_mode_opts}</select></div>'
+            f'<div class="field" data-source-field="delivery_mode"><label for="b-dmode">Delivery mode</label><select id="b-dmode" name="delivery_mode">{delivery_mode_opts}</select></div>'
             f'<div class="field"><label for="b-days">Day pattern</label><select id="b-days" name="day_pattern">{day_opts}</select></div>'
             "</div>"
-            '<label class="check"><input type="checkbox" name="attach_transcript"'
+            '<label class="check" data-source-field="attach_transcript"><input type="checkbox" name="attach_transcript"'
             + (" checked" if attach_transcript_val else "")
             + "> Attach cleaned transcript (for per-episode podcast briefs)</label>"
             '<div class="form-error" role="alert"></div>'
@@ -727,11 +727,17 @@ def create_app(
                     "possibly_sent": "warn",
                     "failed": "bad",
                 }.get(state, "neutral")
+                retry_btn = (
+                    f'<form class="inline-form" method="post" action="/connections/runs/{html.escape(d["run_id"], quote=True)}/retry" data-async="reload">'
+                    '<button type="submit" class="button secondary btn-sm">Retry</button></form>'
+                    if state == "failed"
+                    else ""
+                )
                 rows.append(
                     "<li>"
                     '<div class="row-main"><div class="row-head">'
                     f'<a href="/connections/runs/{html.escape(d["run_id"], quote=True)}"><b>{html.escape(d["brief_title"])}</b></a>'
-                    f"{badge(state, tone)}</div>"
+                    f"{badge(state, tone)}{retry_btn}</div>"
                     f'<p class="muted small">{html.escape(d["subject"] or "(no subject)")}</p></div>'
                     f'<span class="muted small">{html.escape(str(d["created_at"])[:16].replace("T", " "))} UTC</span>'
                     "</li>"
@@ -1449,7 +1455,36 @@ def create_app(
     async def health(_request: Request) -> Response:
         return JSONResponse({"status": "ok", "build": BUILD.as_dict()})
 
-    _MAX_PUBLISH_BODY_BYTES = 2 * 1024 * 1024
+    _MAX_PUBLISH_BODY_BYTES = 5 * 1024 * 1024
+    _MAX_SAMPLE_BODY_BYTES = 2 * 1024 * 1024
+
+    async def retry_run_delivery(request: Request) -> Response:
+        if err := _check_post(request):
+            return err
+        res = _require_auth(request)
+        if isinstance(res, Response):
+            return res
+        ident, person = res
+        viewer_groups = _extract_groups(ident)
+        run_id = request.path_params["run_id"]
+        try:
+            run = store.get_run(
+                run_id, viewer_sub=str(person["subject"]), viewer_groups=viewer_groups
+            )
+        except PermissionDeniedError:
+            return JSONResponse({"error": "forbidden"}, status_code=403)
+        if run is None:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        queued = store.queue_failed_deliveries_for_retry(run_id, person_sub=str(person["subject"]))
+        if _wants_json(request):
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "queued_retries": queued,
+                    "message": "Retry queued" if queued else "No failed delivery to retry",
+                }
+            )
+        return RedirectResponse("/?view=history", status_code=303)
 
     def _authorize_publisher(request: Request, slug: str) -> Response | None:
         auth_hdr = request.headers.get("authorization", "")
@@ -1481,14 +1516,47 @@ def create_app(
             "true",
             "yes",
         }
+        slot = request.query_params.get("slot", "all").strip() or "all"
+        is_quiet = request.query_params.get("quiet", "").strip().lower() in {"1", "true", "yes"}
+        at_raw = request.query_params.get("at", "").strip()
+        at_dt: datetime | None = None
+        if at_raw:
+            try:
+                parsed = datetime.fromisoformat(at_raw.replace("Z", "+00:00"))
+                at_dt = (
+                    parsed.replace(tzinfo=timezone.utc)
+                    if parsed.tzinfo is None
+                    else parsed.astimezone(timezone.utc)
+                )
+            except ValueError:
+                return JSONResponse({"error": "invalid at timestamp"}, status_code=400)
         return JSONResponse(
             {
                 "slug": brief.slug,
                 "subscribers": store.list_external_subscribers(
-                    brief.slug, include_disabled=include_disabled
+                    brief.slug,
+                    include_disabled=include_disabled,
+                    slot=slot,
+                    at=at_dt,
+                    is_quiet=is_quiet,
                 ),
             }
         )
+
+    async def internal_external_delivery_status(request: Request) -> Response:
+        slug = str(request.path_params["slug"]).strip().lower()
+        if err := _authorize_publisher(request, slug):
+            return err
+        brief = store.get_brief_by_slug(slug)
+        if brief is None or not brief.is_external():
+            return JSONResponse({"error": "external brief not found"}, status_code=404)
+        delivery_key = str(request.path_params["delivery_key"]).strip()
+        if not delivery_key:
+            return JSONResponse({"error": "delivery_key is required"}, status_code=400)
+        status = store.get_external_delivery_status(brief.id, delivery_key)
+        if status is None:
+            return JSONResponse({"error": "delivery not found"}, status_code=404)
+        return JSONResponse({"ok": True, **status})
 
     async def internal_external_publish(request: Request) -> Response:
         slug = str(request.path_params["slug"]).strip().lower()
@@ -1528,6 +1596,21 @@ def create_app(
         raw_deliver = payload.get("deliver", True)
         if not isinstance(raw_deliver, bool):
             return JSONResponse({"error": "deliver must be a boolean"}, status_code=400)
+        raw_slot = payload.get("slot", "all")
+        if not isinstance(raw_slot, str) or not raw_slot.strip():
+            return JSONResponse({"error": "slot must be a non-empty string"}, status_code=400)
+        raw_quiet = payload.get("is_quiet", False)
+        if not isinstance(raw_quiet, bool):
+            return JSONResponse({"error": "is_quiet must be a boolean"}, status_code=400)
+        raw_attachments = payload.get("attachments")
+        parsed_attachments: list[MailAttachment] | None = None
+        if raw_attachments is not None:
+            if not isinstance(raw_attachments, list):
+                return JSONResponse({"error": "attachments must be a list"}, status_code=400)
+            try:
+                parsed_attachments = [MailAttachment.model_validate(a) for a in raw_attachments]
+            except ValueError as exc:
+                return JSONResponse({"error": f"invalid attachment: {exc}"}, status_code=400)
         person_sub = payload["person_sub"].strip()
         item_key = payload["item_key"].strip()
         subject = payload["subject"].strip()
@@ -1559,9 +1642,15 @@ def create_app(
                 rendered_md=rendered_md,
                 n_new=n_new,
                 deliver=deliver,
+                slot=raw_slot.strip(),
+                is_quiet=raw_quiet,
+                enforce_gating=True,
+                attachments=parsed_attachments,
             )
         except PermissionDeniedError as exc:
             return JSONResponse({"error": str(exc)}, status_code=403)
+        except StoreError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
         return JSONResponse({"ok": True, **result})
 
     async def internal_external_sample(request: Request) -> Response:
@@ -1574,14 +1663,14 @@ def create_app(
         content_len_hdr = request.headers.get("content-length")
         if content_len_hdr:
             try:
-                if int(content_len_hdr) > _MAX_PUBLISH_BODY_BYTES:
+                if int(content_len_hdr) > _MAX_SAMPLE_BODY_BYTES:
                     return JSONResponse({"error": "payload too large"}, status_code=413)
             except ValueError:
                 return JSONResponse({"error": "invalid content-length"}, status_code=400)
         buf = bytearray()
         async for chunk in request.stream():
             buf.extend(chunk)
-            if len(buf) > _MAX_PUBLISH_BODY_BYTES:
+            if len(buf) > _MAX_SAMPLE_BODY_BYTES:
                 return JSONResponse({"error": "payload too large"}, status_code=413)
         try:
             payload = json.loads(buf.decode("utf-8"))
@@ -1630,6 +1719,11 @@ def create_app(
             internal_external_sample,
             methods=["PUT"],
         ),
+        Route(
+            "/internal/external/{slug}/deliveries/{delivery_key:path}",
+            internal_external_delivery_status,
+            methods=["GET"],
+        ),
         Route("/connections", legacy_connections_redirect, methods=["GET"]),
         Route("/connections/", legacy_connections_redirect, methods=["GET"]),
         Route("/connections/assets/{name}", serve_asset, methods=["GET"]),
@@ -1646,6 +1740,7 @@ def create_app(
         ),
         Route("/connections/runs/{run_id}", read_run, methods=["GET"]),
         Route("/connections/runs/{run_id}/content", read_run_content, methods=["GET"]),
+        Route("/connections/runs/{run_id}/retry", retry_run_delivery, methods=["POST"]),
         Route("/connections/builder", enqueue_builder, methods=["POST"]),
         Route("/connections/builder/{job_id}", read_builder_job, methods=["GET"]),
         Route("/connections/settings", save_settings, methods=["POST"]),

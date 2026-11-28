@@ -34,6 +34,8 @@ EXPECTED_TOOLS = {
     "briefs_update",
     "briefs_delete",
     "briefs_preview",
+    "briefs_trigger",
+    "briefs_resend",
     "briefs_settings",
 }
 

@@ -214,7 +214,11 @@ Convert a user's plain-English monitoring goal into a high-signal, well-structur
 - Choose `archetype`:
   - `people_themes` if the user wants to follow specific X handles (`sources.kind = "x_handles"`).
   - `gauge` if the user wants to track a shifting market/supply/sentiment condition (`sources.kind = "x_topics"` with 2-4 queries, ALWAYS including one `is_counter_evidence: true` query to prevent framing bias).
-  - `topic` for general news/topic monitoring (`sources.kind = "x_topics"` or `"xai_web"`).
+  - `topic` for general news/topic monitoring (`sources.kind = "x_topics"`, `"xai_web"`, `"newsclip"`, or `"podcast"`).
+- Choose `sources.kind`:
+  - `"newsclip"` when the user wants paywalled/financial news publications (set optional `providers`, e.g. `["ft", "wsj", "bloomberg"]`, and 1-3 focused `queries`).
+  - `"podcast"` when the user wants summaries across podcast/YouTube episodes (set optional `shows` list and optional `queries`).
+  - `"x_handles"`, `"x_topics"`, or `"xai_web"` for X/Twitter or open-web tracking.
 - Always exclude `"grok"` in `excluded_handles` for `x_topics`.
 - Keep queries concrete, firsthand-oriented, and noise-resistant.
 - Output ONLY a single JSON object matching:
@@ -223,11 +227,13 @@ Convert a user's plain-English monitoring goal into a high-signal, well-structur
   "description": "1 concise sentence",
   "archetype": "people_themes|gauge|topic",
   "sources": {
-    "kind": "x_handles|x_topics|xai_web",
+    "kind": "x_handles|x_topics|xai_web|newsclip|podcast",
     "handles": ["..."],
     "query_template": "latest substantive posts from @{handle} on ...",
     "queries": [{"key": "slug", "query": "...", "is_counter_evidence": false}],
     "excluded_handles": ["grok"],
+    "providers": ["..."],
+    "shows": ["..."],
     "enable_image_understanding": true
   },
   "editorial": {

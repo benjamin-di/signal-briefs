@@ -201,6 +201,36 @@ def test_publisher_auth_subscribers_and_idempotent_publish(tmp_path: Path) -> No
     assert subs[0]["slot_mode"] == "slot_a"
     assert subs[0]["weekdays_only"] is True
     assert subs[0]["pause_until"] == "2026-12-01"
+    assert subs[0]["eligible"] is False
+    assert subs[0]["reason"] == "paused"
+
+    # Paused subscriber is suppressed authoritatively by server-side gating
+    paused_resp = client.post(
+        "/internal/external/portfolio-news/publish",
+        headers={"Authorization": f"Bearer {_TOKEN_PN}"},
+        json={
+            "person_sub": "alice",
+            "item_key": "2026-11-28:paused",
+            "subject": "Paused Portfolio news",
+            "rendered_html": "<html><body>Paused</body></html>",
+            "deliver": True,
+        },
+    )
+    assert paused_resp.status_code == 200
+    assert paused_resp.json()["delivery_queued"] is False
+    assert paused_resp.json()["delivery_state"] == "suppressed"
+    assert paused_resp.json()["reason"] == "paused"
+
+    # Unpause Alice (and disable weekdays_only so test is day-of-week independent)
+    store.upsert_subscription(
+        pn.id,
+        "alice",
+        enabled=True,
+        slot_mode=SlotMode.SLOT_A,
+        weekdays_only=False,
+        pause_until="",
+        skip_quiet=True,
+    )
 
     # Idempotent publish
     payload = {
@@ -233,10 +263,11 @@ def test_publisher_auth_subscribers_and_idempotent_publish(tmp_path: Path) -> No
     assert body2["created"] is False
     assert body2["delivery_queued"] is False
 
-    # Exactly one delivery row exists
+    # Delivery rows exist (newest is pending for the unpaused publish)
     deliveries = store.recent_deliveries_for_person("alice")
-    assert len(deliveries) == 1
+    assert len(deliveries) == 2
     assert deliveries[0]["state"] == "pending"
+    assert deliveries[1]["state"] == "suppressed"
 
 
 def test_recipient_sub_fail_closed_isolation_web_and_mcp(tmp_path: Path) -> None:
@@ -400,6 +431,7 @@ def test_hardening_guards_and_validation(tmp_path: Path) -> None:
         assert resp_denied.status_code == 403
 
     # Pocket ID email on `people` is authoritative over payload recipient_email
+    store.upsert_subscription(pn.id, "alice", enabled=True)
     resp_auth_email = client.post(
         "/internal/external/portfolio-news/publish",
         headers={"Authorization": f"Bearer {_TOKEN_PN}"},
@@ -415,8 +447,8 @@ def test_hardening_guards_and_validation(tmp_path: Path) -> None:
     assert resp_auth_email.status_code == 200
     assert store.recent_deliveries_for_person("alice")[0]["recipient_email"] == "alice@example.test"
 
-    # Oversized payload (> 2 MiB) rejected with 413
-    oversized = "x" * (2 * 1024 * 1024 + 1024)
+    # Oversized payload (> 5 MiB) rejected with 413
+    oversized = "x" * (5 * 1024 * 1024 + 1024)
     resp_413 = client.post(
         "/internal/external/portfolio-news/publish",
         headers={"Authorization": f"Bearer {_TOKEN_PN}"},
@@ -450,8 +482,7 @@ def test_worker_atomic_pending_to_possibly_sent_and_no_replay(tmp_path: Path) ->
     store = Store(settings.db_path)
     pn, _alerts = _seed_external_briefs(store)
     store.upsert_person("alice", email="alice@example.test", display_name="Alice")
-
-    # 1. Verify state is ALREADY `possibly_sent` inside sink.send()
+    store.upsert_subscription(pn.id, "alice", enabled=True)
     observed_states: list[str] = []
 
     class _SpySink(NoopSink):

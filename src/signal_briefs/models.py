@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import re
+from datetime import datetime
 from enum import Enum
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
@@ -586,3 +588,102 @@ class BuilderDraft(BaseModel):
     sources: SourceSpec
     editorial: EditorialConfig
     suggested_day_pattern: DayPattern = DayPattern.DAILY
+
+
+# ---------- Static per-source field table (shared by Web UI & MCP) --------
+
+SOURCE_KIND_META: dict[str, dict[str, Any]] = {
+    "x_handles": {
+        "label": "X Handles (one search per handle)",
+        "fields": ("handles", "query_template"),
+        "delivery_modes": ("slots",),
+        "personal_allowed": True,
+        "supports_live_preview": True,
+    },
+    "x_topics": {
+        "label": "X Topic Queries (open firehose)",
+        "fields": ("queries", "excluded_handles"),
+        "delivery_modes": ("slots",),
+        "personal_allowed": True,
+        "supports_live_preview": True,
+    },
+    "xai_web": {
+        "label": "Web Search Queries",
+        "fields": ("queries",),
+        "delivery_modes": ("slots",),
+        "personal_allowed": True,
+        "supports_live_preview": True,
+    },
+    "newsclip": {
+        "label": "Newsclip (your news subscriptions)",
+        "fields": ("queries", "providers"),
+        "delivery_modes": ("slots",),
+        "personal_allowed": True,
+        "supports_live_preview": True,
+    },
+    "podcast": {
+        "label": "Podcast Digest (recent episode summaries)",
+        "fields": ("shows", "queries", "delivery_mode", "attach_transcript"),
+        "delivery_modes": ("slots", "immediate"),
+        "personal_allowed": True,
+        "supports_live_preview": True,
+    },
+    "external": {
+        "label": "External Publisher (curated passthrough)",
+        "fields": (),
+        "delivery_modes": ("slots", "immediate"),
+        "personal_allowed": False,
+        "supports_live_preview": False,
+    },
+}
+
+
+# ---------- Canonical per-subscriber delivery gating ----------------------
+
+
+def _safe_zoneinfo(name: str) -> ZoneInfo:
+    try:
+        return ZoneInfo(name)
+    except (ValueError, ZoneInfoNotFoundError):
+        return ZoneInfo("UTC")
+
+
+def subscriber_should_receive(
+    sub: dict[str, Any],
+    *,
+    slot_key_name: str,
+    now_utc: datetime,
+    is_quiet: bool,
+) -> tuple[bool, str]:
+    """Return `(should_send, reason_if_suppressed)` for one subscriber.
+
+    Single canonical gating function shared by native fan-out, external
+    `/subscribers` eligibility queries, and authoritative `/publish` checks.
+    """
+    if "enabled" in sub and not sub.get("enabled"):
+        return False, "unsubscribed"
+    if not str(sub.get("email") or "").strip():
+        return False, "no_email"
+    if is_quiet and sub.get("skip_quiet"):
+        return False, "quiet_window"
+
+    slot_mode = str(sub.get("slot_mode") or "all")
+    if slot_key_name != "all" and slot_mode != "all" and slot_mode != slot_key_name:
+        return False, "slot_filtered"
+
+    tz = _safe_zoneinfo(str(sub.get("timezone") or "UTC"))
+    local_now = now_utc.astimezone(tz)
+    local_today = local_now.date().isoformat()
+
+    global_pause = str(sub.get("global_pause_until") or "").strip()
+    if global_pause and global_pause >= local_today:
+        return False, "global_paused"
+
+    sub_pause = str(sub.get("pause_until") or "").strip()
+    if sub_pause and sub_pause >= local_today:
+        return False, "paused"
+
+    if sub.get("weekdays_only") and local_now.weekday() >= 5:
+        return False, "weekend_paused"
+
+    return True, ""

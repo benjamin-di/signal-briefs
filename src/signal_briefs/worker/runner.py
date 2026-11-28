@@ -12,7 +12,13 @@ from typing import Any
 import httpx
 
 from ..config import Settings
-from ..delivery import DeliverySink, SendOutcomeUnknown, build_mail_sink, write_markdown_archive
+from ..delivery import (
+    DeliverySink,
+    MailNotSent,
+    SendOutcomeUnknown,
+    build_mail_sink,
+    write_markdown_archive,
+)
 from ..engine import (
     BRIEF_SCHEMA_BY_ARCHETYPE,
     build_builder_prompts,
@@ -43,6 +49,15 @@ from ..store import Store
 from .schedule import due_slots_for_brief, subscriber_should_receive
 
 logger = logging.getLogger("signal_briefs.worker")
+
+
+_RETRY_BACKOFF_SECONDS = (60, 300, 900)
+
+
+def _next_retry_iso(retry_count: int, now_utc: datetime | None = None) -> str:
+    idx = min(max(0, retry_count), len(_RETRY_BACKOFF_SECONDS) - 1)
+    base = now_utc or datetime.now(timezone.utc)
+    return (base + timedelta(seconds=_RETRY_BACKOFF_SECONDS[idx])).isoformat()
 
 
 def _window_for_spec(spec: SourceSpec, brief: BriefDefinition, now_utc: datetime) -> DateWindow:
@@ -211,12 +226,22 @@ class BriefWorker:
             except SendOutcomeUnknown as exc:
                 logger.error("delivery.unknown key=%s err=%s", delivery_key, exc)
                 # Keep `possibly_sent` intact — never blindly replay.
+            except MailNotSent as exc:
+                logger.warning("delivery.not_submitted key=%s err=%s", delivery_key, exc)
+                self.store.finalize_delivery(
+                    delivery_key=delivery_key,
+                    state="failed",
+                    error=str(exc),
+                    retryable=True,
+                    next_retry_at=_next_retry_iso(0, now_utc),
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.exception("delivery.failed key=%s", delivery_key)
                 self.store.finalize_delivery(
                     delivery_key=delivery_key,
                     state="failed",
                     error=str(exc),
+                    retryable=False,
                 )
 
     async def _execute_immediate_preview(
@@ -421,10 +446,17 @@ class BriefWorker:
         window = DateWindow(from_date=yesterday, to_date=today)
 
         seen_keys = self.store.load_seen_keys(brief.id, brief.lookback_days)
+        owner_person_id: str | None = None
+        if brief.owner_sub:
+            person_row = self.store.get_person(brief.owner_sub)
+            if person_row:
+                pid = str(person_row.get("person_id") or "").strip()
+                owner_person_id = pid or None
         raw_results = await self.registry.fetch_all(
             brief.sources,
             lambda sp: _window_for_spec(sp, brief, now_utc),
             owner_sub=brief.owner_sub,
+            owner_person_id=owner_person_id,
         )
         filtered = filter_sources(raw_results, seen_keys)
         preview_recent = False
@@ -643,7 +675,59 @@ class BriefWorker:
             self.store.finish_builder_job(job["job_id"], state="failed", error=str(exc))
         return True
 
-    async def tick_scheduled(self, now_utc: datetime | None = None) -> int:
+    async def process_one_manual_run(self) -> bool:
+        job = self.store.claim_next_queued_manual()
+        if job is None:
+            return False
+        brief = self.store.get_brief(job["brief_id"])
+        if brief is None:
+            self.store.finish_run(job["run_id"], state="failed", error="brief not found")
+            return True
+        requester = job.get("requested_by")
+        if requester:
+            used = self.store.daily_source_calls_used(str(requester))
+            if used + brief.estimated_calls() > self.settings.quotas.daily_source_call_budget:
+                self.store.finish_run(
+                    job["run_id"],
+                    state="failed",
+                    error="daily source call budget exceeded",
+                )
+                return True
+        try:
+            await self.execute_brief_run(
+                brief,
+                run_id=job["run_id"],
+                label="MANUAL",
+                now_utc=datetime.now(timezone.utc),
+                preview=False,
+                slot_key_name="all",
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("manual.failed run_id=%s", job["run_id"])
+            self.store.finish_run(job["run_id"], state="failed", error=str(exc))
+        return True
+
+    async def tick_immediate_all(self, now_utc: datetime | None = None) -> int:
+        """Poll all enabled non-external immediate briefs (e.g. podcast-episodes)."""
+        now = now_utc or datetime.now(timezone.utc)
+        ran = 0
+        for brief in self.store.list_all_enabled_briefs():
+            if brief.is_external() or brief.schedule.mode != "immediate":
+                continue
+            if now.minute % brief.schedule.poll_interval_minutes != 0:
+                continue
+            try:
+                ran += await self.tick_immediate_brief(brief, now)
+            except Exception:  # noqa: BLE001
+                logger.exception("passthrough.poll_failed brief=%s", brief.slug)
+        return ran
+
+    async def tick_scheduled(
+        self,
+        now_utc: datetime | None = None,
+        *,
+        include_immediate: bool = True,
+    ) -> int:
         """Evaluate all enabled briefs at `now_utc` and run any due slots or immediate polls."""
         now = now_utc or datetime.now(timezone.utc)
         ran = 0
@@ -651,6 +735,8 @@ class BriefWorker:
             if brief.is_external():
                 continue
             if brief.schedule.mode == "immediate":
+                if not include_immediate:
+                    continue
                 if now.minute % brief.schedule.poll_interval_minutes != 0:
                     continue
                 try:
@@ -689,12 +775,10 @@ class BriefWorker:
                     self.store.finish_run(run_id, state="failed", error=str(exc))
         return ran
 
-    async def resend_failed_deliveries(self, run_id: str) -> dict[str, int]:
-        """Retry only definitively `failed` deliveries for a completed run (never `possibly_sent`)."""
-        run = self.store.get_run(run_id)
-        if run is None or not run.get("rendered_html"):
-            raise ValueError(f"run not found or has no rendered HTML: {run_id}")
-        attachments: list[MailAttachment] | None = None
+    async def _load_attachments_for_run(self, run: dict[str, Any]) -> list[MailAttachment] | None:
+        persisted = self.store.load_run_attachments(str(run["run_id"]))
+        if persisted:
+            return persisted
         if run.get("synth_provider") == "podcast-digest-passthrough" and run.get("brief_json"):
             try:
                 meta = json.loads(str(run["brief_json"]))
@@ -704,16 +788,25 @@ class BriefWorker:
             guid = str(meta.get("guid") or "")
             brief = self.store.get_brief(str(run["brief_id"]))
             if feed_url and guid and (brief is None or brief.schedule.attach_transcript):
-                try:
-                    env = await self._podcast_adapter().fetch_episode_envelope(
-                        feed_url=feed_url, guid=guid, include_attachments=True
-                    )
-                    if env and env.get("attachments"):
-                        attachments = env["attachments"]
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "delivery.resend_attachment_fetch_failed run_id=%s err=%s", run_id, exc
-                    )
+                env = await self._podcast_adapter().fetch_episode_envelope(
+                    feed_url=feed_url, guid=guid, include_attachments=True
+                )
+                if env and env.get("attachments"):
+                    return env["attachments"]
+        return None
+
+    async def resend_failed_deliveries(self, run_id: str) -> dict[str, int]:
+        """Retry only definitively `failed` deliveries for a completed run (never `possibly_sent`)."""
+        run = self.store.get_run(run_id)
+        if run is None or not run.get("rendered_html"):
+            raise ValueError(f"run not found or has no rendered HTML: {run_id}")
+        attachments: list[MailAttachment] | None = None
+        try:
+            attachments = await self._load_attachments_for_run(run)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("delivery.resend_attachment_fetch_failed run_id=%s err=%s", run_id, exc)
+            if run.get("synth_provider") == "external":
+                raise
         failed = self.store.failed_deliveries_for_run(run_id)
         sent = 0
         unknown = 0
@@ -742,12 +835,23 @@ class BriefWorker:
             except SendOutcomeUnknown as exc:
                 logger.error("delivery.resend_unknown key=%s err=%s", delivery_key, exc)
                 unknown += 1
+            except MailNotSent as exc:
+                logger.warning("delivery.resend_not_submitted key=%s err=%s", delivery_key, exc)
+                self.store.finalize_delivery(
+                    delivery_key=delivery_key,
+                    state="failed",
+                    error=str(exc),
+                    retryable=True,
+                    next_retry_at=_next_retry_iso(int(row.get("retry_count") or 0)),
+                )
+                still_failed += 1
             except Exception as exc:  # noqa: BLE001
                 logger.exception("delivery.resend_failed key=%s", delivery_key)
                 self.store.finalize_delivery(
                     delivery_key=delivery_key,
                     state="failed",
                     error=str(exc),
+                    retryable=False,
                 )
                 still_failed += 1
         return {"attempted": len(failed), "sent": sent, "unknown": unknown, "failed": still_failed}
@@ -768,12 +872,16 @@ class BriefWorker:
             return False
         delivery_key = str(row["delivery_key"])
         try:
-            mail_id = await self.mail_sink.send(
-                to=str(row["recipient_email"]),
-                subject=str(row["subject"]),
-                html_body=str(row["rendered_html"] or ""),
-                delivery_key=delivery_key,
-            )
+            attachments = self.store.load_run_attachments(str(row["run_id"]))
+            send_kwargs: dict[str, Any] = {
+                "to": str(row["recipient_email"]),
+                "subject": str(row["subject"]),
+                "html_body": str(row["rendered_html"] or ""),
+                "delivery_key": delivery_key,
+            }
+            if attachments:
+                send_kwargs["attachments"] = attachments
+            mail_id = await self.mail_sink.send(**send_kwargs)
             self.store.finalize_delivery(
                 delivery_key=delivery_key,
                 state="sent",
@@ -783,14 +891,156 @@ class BriefWorker:
         except SendOutcomeUnknown as exc:
             logger.error("external.delivery_unknown key=%s err=%s", delivery_key, exc)
             # Keep `possibly_sent` intact — never blindly replay.
+        except MailNotSent as exc:
+            logger.warning("external.delivery_not_submitted key=%s err=%s", delivery_key, exc)
+            self.store.finalize_delivery(
+                delivery_key=delivery_key,
+                state="failed",
+                error=str(exc),
+                retryable=True,
+                next_retry_at=_next_retry_iso(0),
+            )
         except Exception as exc:  # noqa: BLE001
             logger.exception("external.delivery_failed key=%s", delivery_key)
             self.store.finalize_delivery(
                 delivery_key=delivery_key,
                 state="failed",
                 error=str(exc),
+                retryable=False,
             )
         return True
+
+    async def drain_one_retryable_delivery(self, now_utc: datetime | None = None) -> bool:
+        """Retry one `failed` + `retryable=1` (`not_submitted`) delivery whose backoff elapsed."""
+        row = self.store.claim_next_retryable_delivery(now_utc)
+        if row is None:
+            return False
+        delivery_key = str(row["delivery_key"])
+        retry_count = int(row.get("retry_count") or 1)
+        try:
+            attachments = await self._load_attachments_for_run(row)
+            send_kwargs: dict[str, Any] = {
+                "to": str(row["recipient_email"]),
+                "subject": str(row["subject"]),
+                "html_body": str(row["rendered_html"] or ""),
+                "delivery_key": delivery_key,
+            }
+            if attachments:
+                send_kwargs["attachments"] = attachments
+            mail_id = await self.mail_sink.send(**send_kwargs)
+            self.store.finalize_delivery(
+                delivery_key=delivery_key,
+                state="sent",
+                mail_id=mail_id,
+            )
+            logger.info("delivery.retry_sent key=%s attempt=%d", delivery_key, retry_count)
+        except SendOutcomeUnknown as exc:
+            logger.error("delivery.retry_unknown key=%s err=%s", delivery_key, exc)
+        except MailNotSent as exc:
+            logger.warning(
+                "delivery.retry_not_submitted key=%s attempt=%d err=%s",
+                delivery_key,
+                retry_count,
+                exc,
+            )
+            self.store.finalize_delivery(
+                delivery_key=delivery_key,
+                state="failed",
+                error=str(exc),
+                retryable=True,
+                next_retry_at=_next_retry_iso(retry_count, now_utc),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("delivery.retry_failed key=%s", delivery_key)
+            self.store.finalize_delivery(
+                delivery_key=delivery_key,
+                state="failed",
+                error=str(exc),
+                retryable=False,
+            )
+        return True
+
+    async def reconcile_possibly_sent(self) -> int:
+        """Promote `possibly_sent` deliveries to `sent` when SentItems proves delivery."""
+        lookup = getattr(self.mail_sink, "lookup_sent", None)
+        if lookup is None:
+            return 0
+        reconciled = 0
+        for row in self.store.list_possibly_sent_deliveries(limit=20):
+            dkey = str(row["delivery_key"])
+            try:
+                mail_id = await lookup(delivery_key=dkey)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("delivery.reconcile_error key=%s err=%s", dkey, exc)
+                continue
+            if mail_id:
+                self.store.finalize_delivery(delivery_key=dkey, state="sent", mail_id=mail_id)
+                logger.info("delivery.reconciled_sent key=%s mail_id=%s", dkey, mail_id)
+                reconciled += 1
+        return reconciled
+
+    async def _delivery_loop(self, stop: asyncio.Event, *, poll_seconds: float) -> None:
+        """Fast loop: drains external deliveries, retries `not_submitted`, polls immediate briefs."""
+        last_imm_minute = ""
+        last_reconcile_minute = ""
+        while not stop.is_set():
+            did_work = await self.drain_one_pending_external_delivery()
+            did_work = (await self.drain_one_retryable_delivery()) or did_work
+            now = datetime.now(timezone.utc)
+            minute_key = now.strftime("%Y-%m-%dT%H:%M")
+            if minute_key != last_imm_minute:
+                last_imm_minute = minute_key
+                try:
+                    if await self.tick_immediate_all(now):
+                        did_work = True
+                except Exception:  # noqa: BLE001
+                    logger.exception("delivery_loop.immediate_failed")
+            if now.minute % 5 == 0 and minute_key != last_reconcile_minute:
+                last_reconcile_minute = minute_key
+                try:
+                    await self.reconcile_possibly_sent()
+                except Exception:  # noqa: BLE001
+                    logger.exception("delivery_loop.reconcile_failed")
+            if not did_work:
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=poll_seconds)
+                except TimeoutError:
+                    pass
+
+    async def _scheduler_loop(self, stop: asyncio.Event, *, poll_seconds: float) -> None:
+        """Synthesis loop: scheduled slot runs, manual runs, previews, and AI Builder jobs."""
+        last_minute_key = ""
+        last_prune_day = ""
+        while not stop.is_set():
+            did_work = await self.process_one_builder_job()
+            did_work = (await self.process_one_preview()) or did_work
+            did_work = (await self.process_one_manual_run()) or did_work
+            now = datetime.now(timezone.utc)
+            minute_key = now.strftime("%Y-%m-%dT%H:%M")
+            if minute_key != last_minute_key:
+                last_minute_key = minute_key
+                r_stale, j_stale = self.store.reap_stale_running(
+                    max_age_minutes=30,
+                    reason="timed out after 30 minutes",
+                )
+                if r_stale or j_stale:
+                    logger.warning("worker.reaped_stale runs=%d jobs=%d", r_stale, j_stale)
+                await self.tick_scheduled(now, include_immediate=False)
+                await self._ping_healthchecks()
+            today_key = now.date().isoformat()
+            if today_key != last_prune_day:
+                last_prune_day = today_key
+                try:
+                    pruned = self.store.prune_old_attachments(days=14)
+                    if pruned:
+                        logger.info("worker.pruned_attachments dirs=%d", pruned)
+                except Exception:  # noqa: BLE001
+                    logger.exception("worker.prune_attachments_failed")
+            if not did_work:
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=poll_seconds)
+                except TimeoutError:
+                    pass
 
     async def serve_forever(self, *, poll_seconds: float = 2.0) -> None:
         reaped_runs, reaped_jobs = self.store.reap_stale_running(max_age_minutes=0)
@@ -806,25 +1056,7 @@ class BriefWorker:
                 loop.add_signal_handler(sig, stop.set)
             except NotImplementedError:
                 pass
-        last_minute_key = ""
-        while not stop.is_set():
-            did_work = await self.drain_one_pending_external_delivery()
-            did_work = (await self.process_one_builder_job()) or did_work
-            did_work = (await self.process_one_preview()) or did_work
-            now = datetime.now(timezone.utc)
-            minute_key = now.strftime("%Y-%m-%dT%H:%M")
-            if minute_key != last_minute_key:
-                last_minute_key = minute_key
-                r_stale, j_stale = self.store.reap_stale_running(
-                    max_age_minutes=30,
-                    reason="timed out after 30 minutes",
-                )
-                if r_stale or j_stale:
-                    logger.warning("worker.reaped_stale runs=%d jobs=%d", r_stale, j_stale)
-                await self.tick_scheduled(now)
-                await self._ping_healthchecks()
-            if not did_work:
-                try:
-                    await asyncio.wait_for(stop.wait(), timeout=poll_seconds)
-                except TimeoutError:
-                    pass
+        await asyncio.gather(
+            self._delivery_loop(stop, poll_seconds=poll_seconds),
+            self._scheduler_loop(stop, poll_seconds=poll_seconds),
+        )

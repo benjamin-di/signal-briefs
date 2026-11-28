@@ -152,6 +152,7 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
     def briefs_list() -> dict[str, Any]:
         sub = _caller()
         groups = groups_context.get()
+        sample_ids = store.brief_ids_with_samples()
         items = []
         for entry in store.list_briefs_for_person(sub, viewer_groups=groups):
             b: BriefDefinition = entry["brief"]
@@ -162,15 +163,23 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                     "id": b.id,
                     "slug": b.slug,
                     "title": b.title,
+                    "description": b.description,
                     "visibility": b.visibility.value,
                     "archetype": b.archetype.value,
                     "schedule_mode": b.schedule.mode,
+                    "schedule_label": b.schedule.schedule_label or None,
+                    "schedule_timezone": b.schedule.timezone,
+                    "slots": [s.model_dump(mode="json") for s in b.schedule.slots],
+                    "cadence_labels": b.schedule.cadence_labels or None,
                     "source_kind": b.primary_source.kind,
                     "source_kinds": b.source_kinds(),
                     "source_count": b.estimated_calls(),
+                    "has_sample": b.id in sample_ids,
                     "enabled": b.enabled,
                     "subscribed": entry["sub_enabled"],
                     "slot_mode": entry["slot_mode"],
+                    "weekdays_only": entry["weekdays_only"],
+                    "skip_quiet": entry["skip_quiet"],
                     "pause_until": entry["pause_until"] or None,
                     "latest_run": {
                         "run_id": latest["run_id"],
@@ -237,7 +246,7 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
 
     @server.tool(
         name="briefs_read_report",
-        description="Read a past report's structured JSON and Markdown by run_id, or the latest report for a brief slug.",
+        description="Read a past report's structured JSON and Markdown by run_id, or the latest report for a brief slug (with optional synthetic sample fallback for external briefs).",
         annotations={"readOnlyHint": True, "openWorldHint": False},
     )
     def briefs_read_report(
@@ -245,15 +254,26 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         slug: Annotated[
             str | None, Field(description="Brief slug (reads latest completed run)")
         ] = None,
+        include_sample: Annotated[
+            bool,
+            Field(
+                description="Fall back to synthetic sample preview when an external brief has no runs yet"
+            ),
+        ] = True,
     ) -> dict[str, Any]:
         sub = _caller()
         groups = groups_context.get()
+        resolved_brief: BriefDefinition | None = None
         try:
             if run_id:
                 run = store.get_run(run_id, viewer_sub=sub, viewer_groups=groups)
             elif slug:
-                b = _resolve_brief_for_caller(store, sub, viewer_groups=groups, slug=slug)
-                latest = store.latest_run_for_brief(b.id, viewer_sub=sub, viewer_groups=groups)
+                resolved_brief = _resolve_brief_for_caller(
+                    store, sub, viewer_groups=groups, slug=slug
+                )
+                latest = store.latest_run_for_brief(
+                    resolved_brief.id, viewer_sub=sub, viewer_groups=groups
+                )
                 run = (
                     store.get_run(latest["run_id"], viewer_sub=sub, viewer_groups=groups)
                     if latest
@@ -264,6 +284,23 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         except PermissionDeniedError as exc:
             raise ToolError(str(exc)) from exc
         if run is None:
+            if resolved_brief is not None and include_sample and resolved_brief.is_external():
+                sample = store.get_brief_sample(
+                    resolved_brief.id, viewer_sub=sub, viewer_groups=groups
+                )
+                if sample is not None:
+                    return {
+                        "run_id": None,
+                        "brief_id": resolved_brief.id,
+                        "brief_title": resolved_brief.title,
+                        "archetype": resolved_brief.archetype.value,
+                        "state": "sample",
+                        "is_sample": True,
+                        "subject": sample["subject"],
+                        "updated_at": sample["updated_at"],
+                        "brief": None,
+                        "markdown": "",
+                    }
             raise ToolError("Report not found.")
         return {
             "run_id": run["run_id"],
@@ -439,7 +476,23 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
             str, Field(description="IANA timezone, e.g. Europe/Berlin")
         ] = "UTC",
         fire_hours: Annotated[list[int] | None, Field(description="1-2 local hours (0-23)")] = None,
+        slots: Annotated[
+            list[dict[str, Any]] | None,
+            Field(
+                description="Optional list of 1-4 {key?, hour, minute?, label?} schedule slots (overrides fire_hours)"
+            ),
+        ] = None,
         day_pattern: Annotated[Literal["daily", "weekdays", "market_week"], Field()] = "daily",
+        lookback_days: Annotated[
+            int, Field(ge=1, le=14, description="Deduplication lookback window in days")
+        ] = 2,
+        gauge_labels: Annotated[
+            list[str] | None,
+            Field(description="Optional 3-label gauge scale [high, mid, low]"),
+        ] = None,
+        gauge_rules: Annotated[
+            str | None, Field(description="Optional gauge evidence rules")
+        ] = None,
         delivery_mode: Annotated[
             Literal["slots", "immediate"],
             Field(
@@ -455,18 +508,34 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
             ZoneInfo(timezone_name)
         except (ValueError, ZoneInfoNotFoundError) as exc:
             raise ToolError(f"Invalid timezone: {timezone_name}") from exc
-        hours = fire_hours or [19]
-        if not (1 <= len(hours) <= 2):
-            raise ToolError("fire_hours must contain 1 or 2 hours.")
-        slots = [
-            ScheduleSlot(
-                key="slot_a" if idx == 0 else "slot_b",
-                hour=h,
-                minute=0,
-                label="AM" if h < 12 else "PM",
-            )
-            for idx, h in enumerate(hours)
-        ]
+        if slots is not None:
+            if not (1 <= len(slots) <= 4):
+                raise ToolError("slots must contain between 1 and 4 entries.")
+            parsed_slots = [
+                ScheduleSlot(
+                    key=str(
+                        s.get("key")
+                        or ("slot_a" if idx == 0 else "slot_b" if idx == 1 else f"slot_{idx + 1}")
+                    ),
+                    hour=int(s["hour"]),
+                    minute=int(s.get("minute", 0)),
+                    label=str(s.get("label") or ("AM" if int(s["hour"]) < 12 else "PM")),
+                )
+                for idx, s in enumerate(slots)
+            ]
+        else:
+            hours = fire_hours or [19]
+            if not (1 <= len(hours) <= 2):
+                raise ToolError("fire_hours must contain 1 or 2 hours.")
+            parsed_slots = [
+                ScheduleSlot(
+                    key="slot_a" if idx == 0 else "slot_b",
+                    hour=h,
+                    minute=0,
+                    label="AM" if h < 12 else "PM",
+                )
+                for idx, h in enumerate(hours)
+            ]
         try:
             if sources is not None:
                 parsed_sources = [SourceSpec.model_validate(s) for s in sources]
@@ -484,11 +553,22 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                     )
                 ]
             ed_defaults = EditorialConfig()
-            editorial = EditorialConfig(
-                focus=focus.strip() or ed_defaults.focus,
-                signal_bar=signal_bar.strip() or ed_defaults.signal_bar,
-                noise_filter=noise_filter.strip() or ed_defaults.noise_filter,
-            )
+            ed_kwargs: dict[str, Any] = {
+                "focus": focus.strip() or ed_defaults.focus,
+                "signal_bar": signal_bar.strip() or ed_defaults.signal_bar,
+                "noise_filter": noise_filter.strip() or ed_defaults.noise_filter,
+            }
+            if gauge_labels is not None:
+                if len(gauge_labels) != 3:
+                    raise ValueError("gauge_labels must contain exactly 3 strings")
+                ed_kwargs["gauge_labels"] = (
+                    gauge_labels[0].strip(),
+                    gauge_labels[1].strip(),
+                    gauge_labels[2].strip(),
+                )
+            if gauge_rules is not None and gauge_rules.strip():
+                ed_kwargs["gauge_rules"] = gauge_rules.strip()
+            editorial = EditorialConfig(**ed_kwargs)
             defn = BriefDefinition(
                 slug=_slugify(title, sub),
                 title=title.strip(),
@@ -502,9 +582,10 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                     timezone=timezone_name,
                     mode=delivery_mode,
                     attach_transcript=attach_transcript,
-                    slots=slots,
+                    slots=parsed_slots,
                     day_pattern=DayPattern(day_pattern),
                 ),
+                lookback_days=lookback_days,
             )
             created = store.create_personal_brief(
                 sub,
@@ -538,7 +619,11 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         noise_filter: Annotated[str | None, Field()] = None,
         timezone_name: Annotated[str | None, Field()] = None,
         fire_hours: Annotated[list[int] | None, Field()] = None,
+        slots: Annotated[list[dict[str, Any]] | None, Field()] = None,
         day_pattern: Annotated[Literal["daily", "weekdays", "market_week"] | None, Field()] = None,
+        lookback_days: Annotated[int | None, Field(ge=1, le=14)] = None,
+        gauge_labels: Annotated[list[str] | None, Field()] = None,
+        gauge_rules: Annotated[str | None, Field()] = None,
         delivery_mode: Annotated[Literal["slots", "immediate"] | None, Field()] = None,
         attach_transcript: Annotated[bool | None, Field()] = None,
         enabled: Annotated[bool | None, Field()] = None,
@@ -569,21 +654,31 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                 SourceSpec.model_validate(primary.model_dump())
                 new_sources = [primary, *existing.sources[1:]]
 
-            new_editorial = existing.editorial.model_copy(
-                update={
-                    "focus": focus.strip() if focus is not None else existing.editorial.focus,
-                    "signal_bar": signal_bar.strip()
-                    if signal_bar is not None
-                    else existing.editorial.signal_bar,
-                    "noise_filter": noise_filter.strip()
-                    if noise_filter is not None
-                    else existing.editorial.noise_filter,
-                }
-            )
+            ed_update: dict[str, Any] = {
+                "focus": focus.strip() if focus is not None else existing.editorial.focus,
+                "signal_bar": signal_bar.strip()
+                if signal_bar is not None
+                else existing.editorial.signal_bar,
+                "noise_filter": noise_filter.strip()
+                if noise_filter is not None
+                else existing.editorial.noise_filter,
+            }
+            if gauge_labels is not None:
+                if len(gauge_labels) != 3:
+                    raise ValueError("gauge_labels must contain exactly 3 strings")
+                ed_update["gauge_labels"] = (
+                    gauge_labels[0].strip(),
+                    gauge_labels[1].strip(),
+                    gauge_labels[2].strip(),
+                )
+            if gauge_rules is not None:
+                ed_update["gauge_rules"] = gauge_rules.strip()
+            new_editorial = existing.editorial.model_copy(update=ed_update)
             new_schedule = existing.schedule
             if (
                 timezone_name is not None
                 or fire_hours is not None
+                or slots is not None
                 or day_pattern is not None
                 or delivery_mode is not None
                 or attach_transcript is not None
@@ -593,10 +688,31 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                     ZoneInfo(tz)
                 except (ValueError, ZoneInfoNotFoundError) as exc:
                     raise ValueError(f"Invalid timezone: {tz}") from exc
-                if fire_hours is not None:
+                if slots is not None:
+                    if not (1 <= len(slots) <= 4):
+                        raise ValueError("slots must contain between 1 and 4 entries.")
+                    parsed_slots = [
+                        ScheduleSlot(
+                            key=str(
+                                s.get("key")
+                                or (
+                                    "slot_a"
+                                    if idx == 0
+                                    else "slot_b"
+                                    if idx == 1
+                                    else f"slot_{idx + 1}"
+                                )
+                            ),
+                            hour=int(s["hour"]),
+                            minute=int(s.get("minute", 0)),
+                            label=str(s.get("label") or ("AM" if int(s["hour"]) < 12 else "PM")),
+                        )
+                        for idx, s in enumerate(slots)
+                    ]
+                elif fire_hours is not None:
                     if not (1 <= len(fire_hours) <= 2):
                         raise ValueError("fire_hours must contain 1 or 2 hours.")
-                    slots = [
+                    parsed_slots = [
                         ScheduleSlot(
                             key="slot_a" if idx == 0 else "slot_b",
                             hour=h,
@@ -606,7 +722,7 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                         for idx, h in enumerate(fire_hours)
                     ]
                 else:
-                    slots = existing.schedule.slots
+                    parsed_slots = existing.schedule.slots
                 new_schedule = ScheduleConfig(
                     timezone=tz,
                     mode=delivery_mode if delivery_mode is not None else existing.schedule.mode,
@@ -616,7 +732,7 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                         if attach_transcript is not None
                         else existing.schedule.attach_transcript
                     ),
-                    slots=slots,
+                    slots=parsed_slots,
                     day_pattern=DayPattern(day_pattern)
                     if day_pattern is not None
                     else existing.schedule.day_pattern,
@@ -628,6 +744,9 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                     "sources": [s.model_dump() for s in new_sources],
                     "editorial": new_editorial.model_dump(),
                     "schedule": new_schedule.model_dump(),
+                    "lookback_days": (
+                        lookback_days if lookback_days is not None else existing.lookback_days
+                    ),
                     "enabled": enabled if enabled is not None else existing.enabled,
                 }
             )
@@ -689,6 +808,52 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
             "state": "queued",
             "next": f"Poll with briefs_read_report(run_id={run_id!r}).",
         }
+
+    @server.tool(
+        name="briefs_trigger",
+        description="Queue an immediate manual run for an owned personal or native curated brief (delivers email to eligible subscribers); poll status with briefs_read_report.",
+        annotations={"openWorldHint": False},
+    )
+    def briefs_trigger(
+        slug: Annotated[str, Field(description="Brief slug to run now")],
+    ) -> dict[str, Any]:
+        sub = _caller()
+        groups = groups_context.get()
+        try:
+            b = _resolve_brief_for_caller(store, sub, viewer_groups=groups, slug=slug)
+            run_id = store.enqueue_manual_run(
+                b.id,
+                sub,
+                daily_source_call_budget=settings.quotas.daily_source_call_budget,
+                viewer_groups=groups,
+            )
+        except (PermissionDeniedError, QuotaExceededError, StoreError) as exc:
+            raise ToolError(str(exc)) from exc
+        return {
+            "ok": True,
+            "run_id": run_id,
+            "state": "queued",
+            "next": f"Poll with briefs_read_report(run_id={run_id!r}).",
+        }
+
+    @server.tool(
+        name="briefs_resend",
+        description="Queue retry for your definitively failed email delivery on a completed run (never replays `possibly_sent`).",
+        annotations={"idempotentHint": True, "openWorldHint": False},
+    )
+    def briefs_resend(
+        run_id: Annotated[str, Field(description="Run ID whose failed delivery should be retried")],
+    ) -> dict[str, Any]:
+        sub = _caller()
+        groups = groups_context.get()
+        try:
+            run = store.get_run(run_id, viewer_sub=sub, viewer_groups=groups)
+        except PermissionDeniedError as exc:
+            raise ToolError(str(exc)) from exc
+        if run is None:
+            raise ToolError("Run not found.")
+        queued = store.queue_failed_deliveries_for_retry(run_id, person_sub=sub)
+        return {"ok": True, "run_id": run_id, "queued_retries": queued}
 
     @server.tool(
         name="briefs_settings",

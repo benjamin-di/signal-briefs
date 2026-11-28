@@ -13,7 +13,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from signal_briefs.config import MailSettings, PodcastSettings, Settings
-from signal_briefs.delivery.mail import MAX_ATTACHMENTS_BYTES, MCPMailSink
+from signal_briefs.delivery.mail import MAX_ATTACHMENTS_BYTES, MCPMailSink, MailNotSent
 from signal_briefs.models import (
     Archetype,
     BriefDefinition,
@@ -101,17 +101,33 @@ async def test_mcp_mail_sink_forwards_attachments_and_enforces_size_cap() -> Non
                 content_type="text/markdown; charset=utf-8",
                 content_base64=small_b64,
             ),
-            MailAttachment(
-                filename="huge.md",
-                content_type="text/markdown; charset=utf-8",
-                content_base64=huge_b64,
-            ),
         ],
     )
     args = sent_payloads[0]["params"]["arguments"]
     assert len(args["attachments"]) == 1
     assert args["attachments"][0]["filename"] == "ep1.md"
     assert args["attachments"][0]["content_base64"] == small_b64
+
+    with pytest.raises(MailNotSent, match="exceeds total limit"):
+        await sink.send(
+            to="reader@example.com",
+            subject="[Podcast] Show — Ep 1 (30m)",
+            html_body="<p>Summary</p>",
+            delivery_key="run1:sub2",
+            attachments=[
+                MailAttachment(
+                    filename="ep1.md",
+                    content_type="text/markdown; charset=utf-8",
+                    content_base64=small_b64,
+                ),
+                MailAttachment(
+                    filename="huge.md",
+                    content_type="text/markdown; charset=utf-8",
+                    content_base64=huge_b64,
+                ),
+            ],
+        )
+    assert len(sent_payloads) == 1
 
 
 @pytest.mark.asyncio

@@ -63,7 +63,10 @@ class NewsclipAdapter:
     ) -> SourceResult:
         payload: dict[str, Any] = {
             "query": query,
-            "filters": {"from_date": window.from_date},
+            "filters": {
+                "limit": max_results,
+                "published_after": f"{window.from_date}T00:00:00Z",
+            },
         }
         if providers:
             payload["providers"] = providers
@@ -81,7 +84,7 @@ class NewsclipAdapter:
             return SourceResult(key=key, error=f"newsclip_error:{cat}")
 
         result = body.get("result") or {}
-        raw_items = result.get("items") if isinstance(result, dict) else []
+        raw_items = result.get("results") if isinstance(result, dict) else []
         if not isinstance(raw_items, list) or not raw_items:
             return SourceResult(key=key, summary="", items=[], error="no_results")
 
@@ -93,10 +96,10 @@ class NewsclipAdapter:
             url = str(hit.get("url") or "").strip()
             if not url:
                 continue
-            title = str(hit.get("title") or "").strip()[:240]
-            source = str(hit.get("source") or hit.get("provider") or "newsclip").strip()
-            snippet = str(hit.get("snippet") or hit.get("summary") or "").strip()[:320]
-            published = str(hit.get("published_at") or "").strip()[:10]
+            title = str(hit.get("headline") or "").strip()[:240]
+            source = str(hit.get("provider") or "newsclip").strip()
+            snippet = str(hit.get("snippet") or "").strip()[:320]
+            published = str(hit.get("published") or "").strip()[:10]
             meta = f" ({published})" if published else ""
             line = f"[{idx}] [{source}]{meta} {title} — {snippet}".strip(" —")
             items.append(
@@ -115,16 +118,41 @@ class NewsclipAdapter:
             return SourceResult(key=key, summary="", items=[], error="no_results")
         return SourceResult(key=key, summary="\n".join(lines), items=items)
 
+    def _resolve_header_identity(
+        self,
+        *,
+        owner_sub: str | None,
+        owner_person_id: str | None,
+    ) -> str:
+        """Select the identity value matching `user_header`; fail closed if missing."""
+        hdr_lower = self._settings.user_header.strip().lower()
+        clean_pid = (owner_person_id or "").strip()
+        clean_sub = (owner_sub or "").strip()
+        if hdr_lower == "x-fleet-person":
+            if not clean_pid:
+                raise PermissionError(
+                    "newsclip source requires person_id on your profile; sign in again via Web UI"
+                )
+            return clean_pid
+        if clean_pid:
+            return clean_pid
+        if not clean_sub:
+            raise PermissionError("newsclip source requires an authenticated owner_sub")
+        return clean_sub
+
     async def fetch(
         self,
         spec: SourceSpec,
         window: DateWindow,
         *,
         owner_sub: str | None = None,
+        owner_person_id: str | None = None,
     ) -> list[SourceResult]:
-        if not owner_sub or not owner_sub.strip():
-            raise PermissionError("newsclip source requires an authenticated owner_sub")
-        async with self._client(owner_sub.strip()) as client:
+        identity = self._resolve_header_identity(
+            owner_sub=owner_sub,
+            owner_person_id=owner_person_id,
+        )
+        async with self._client(identity) as client:
             coros = [
                 self._search_one(
                     client,

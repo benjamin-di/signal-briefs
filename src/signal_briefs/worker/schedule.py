@@ -5,7 +5,13 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from ..models import BriefDefinition, DayPattern, ScheduleSlot
+from ..models import BriefDefinition, DayPattern, ScheduleSlot, subscriber_should_receive
+
+__all__ = [
+    "due_slots_for_brief",
+    "format_slot_in_timezone",
+    "subscriber_should_receive",
+]
 
 
 def _safe_tz(name: str) -> ZoneInfo:
@@ -66,41 +72,6 @@ def due_slots_for_brief(
             seen_keys.add(slot_key)
             out.append((slot, slot_key, slot_dt))
     return out
-
-
-def subscriber_should_receive(
-    sub: dict,
-    *,
-    slot_key_name: str,
-    now_utc: datetime,
-    is_quiet: bool,
-) -> tuple[bool, str]:
-    """Return `(should_send, reason_if_suppressed)` for one subscriber."""
-    if not sub.get("email"):
-        return False, "no_email"
-    if is_quiet and sub.get("skip_quiet"):
-        return False, "quiet_window"
-
-    slot_mode = str(sub.get("slot_mode") or "all")
-    if slot_mode != "all" and slot_mode != slot_key_name:
-        return False, "slot_filtered"
-
-    tz = _safe_tz(str(sub.get("timezone") or "UTC"))
-    local_now = now_utc.astimezone(tz)
-    local_today = local_now.date().isoformat()
-
-    global_pause = str(sub.get("global_pause_until") or "")
-    if global_pause and global_pause >= local_today:
-        return False, "global_paused"
-
-    sub_pause = str(sub.get("pause_until") or "")
-    if sub_pause and sub_pause >= local_today:
-        return False, "paused"
-
-    if sub.get("weekdays_only") and local_now.weekday() >= 5:
-        return False, "weekend_paused"
-
-    return True, ""
 
 
 def format_slot_in_timezone(

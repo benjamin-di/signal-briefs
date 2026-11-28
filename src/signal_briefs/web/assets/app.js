@@ -245,10 +245,13 @@
               .join("\n"),
           );
           setVal("b-excl", (d.sources?.excluded_handles || ["grok"]).join(", "));
+          setVal("b-providers", (d.sources?.providers || []).join(", "));
+          setVal("b-shows", (d.sources?.shows || []).join("\n"));
           setVal("b-focus", d.editorial?.focus || "");
           setVal("b-signal", d.editorial?.signal_bar || "");
           setVal("b-noise", d.editorial?.noise_filter || "");
           setVal("b-days", d.suggested_day_pattern || "daily");
+          document.getElementById("b-kind")?.dispatchEvent(new Event("change"));
           if (statusEl) statusEl.textContent = "Draft applied below — review and save.";
           return;
         }
@@ -264,6 +267,26 @@
       if (statusEl) statusEl.textContent = "";
     }
   });
+
+  // Show only fields relevant to the selected source_kind in the brief editor.
+  const kindSelect = document.getElementById("b-kind");
+  if (kindSelect) {
+    const SOURCE_FIELDS = {
+      x_handles: new Set(["handles", "query_template"]),
+      x_topics: new Set(["queries", "excluded_handles"]),
+      xai_web: new Set(["queries"]),
+      newsclip: new Set(["queries", "providers"]),
+      podcast: new Set(["shows", "queries", "delivery_mode", "attach_transcript"]),
+    };
+    const syncSourceFields = () => {
+      const active = SOURCE_FIELDS[kindSelect.value] || new Set();
+      document.querySelectorAll("[data-source-field]").forEach((el) => {
+        el.hidden = !active.has(el.dataset.sourceField || "");
+      });
+    };
+    kindSelect.addEventListener("change", syncSourceFields);
+    syncSourceFields();
+  }
 
   // Offer a one-click timezone switch in Settings when browser timezone differs from saved default.
   try {

@@ -201,21 +201,23 @@ def test_filter_sources_dedup_property(ids: list[int], seen: set[int]) -> None:
 @pytest.mark.asyncio
 async def test_newsclip_adapter_enforces_owner_scope_and_normalizes_hits() -> None:
     seen_headers: list[dict[str, str]] = []
+    seen_bodies: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen_headers.append(dict(request.headers))
+        seen_bodies.append(json.loads(request.content.decode("utf-8")))
         return httpx.Response(
             200,
             json={
                 "ok": True,
                 "result": {
-                    "items": [
+                    "results": [
                         {
                             "url": "https://www.ft.com/content/abc-123",
-                            "title": "Grid bottlenecks slow datacenter builds",
-                            "source": "ft",
+                            "headline": "Grid bottlenecks slow datacenter builds",
+                            "provider": "ft",
                             "snippet": "Utility lead times stretched to 5 years.",
-                            "published_at": "2026-11-27T01:00:00Z",
+                            "published": "2026-11-27T01:00:00Z",
                         }
                     ]
                 },
@@ -223,7 +225,11 @@ async def test_newsclip_adapter_enforces_owner_scope_and_normalizes_hits() -> No
         )
 
     adapter = NewsclipAdapter(
-        NewsclipSettings(url="http://newsclip.local", bearer_token="tok-123"),
+        NewsclipSettings(
+            url="http://newsclip.local",
+            bearer_token="tok-123",
+            user_header="X-Fleet-Person",
+        ),
         transport=httpx.MockTransport(handler),
     )
     spec = SourceSpec(
@@ -233,9 +239,9 @@ async def test_newsclip_adapter_enforces_owner_scope_and_normalizes_hits() -> No
     )
     window = DateWindow(from_date="2026-11-26", to_date="2026-11-27")
 
-    # Refuses calls without an authenticated owner_sub.
-    with pytest.raises(PermissionError, match="owner_sub"):
-        await adapter.fetch(spec, window)
+    # Refuses calls without a resolved person_id when user_header is X-Fleet-Person.
+    with pytest.raises(PermissionError, match="person_id"):
+        await adapter.fetch(spec, window, owner_sub="5d9c7bfc-uuid")
 
     # Curated briefs cannot use newsclip (paywalled sessions stay owner-scoped).
     with pytest.raises(ValueError, match="newsclip briefs must be personal"):
@@ -246,10 +252,15 @@ async def test_newsclip_adapter_enforces_owner_scope_and_normalizes_hits() -> No
             sources=spec,
         )
 
-    results = await adapter.fetch(spec, window, owner_sub="alice")
+    results = await adapter.fetch(spec, window, owner_sub="5d9c7bfc-uuid", owner_person_id="alice")
     assert len(results) == 1
     assert results[0].error is None
     assert results[0].items[0].item_key.startswith("newsclip:")
     assert results[0].items[0].author == "ft"
-    assert seen_headers[0]["x-fleet-subject"] == "alice"
+    assert results[0].items[0].title == "Grid bottlenecks slow datacenter builds"
+    assert seen_headers[0]["x-fleet-person"] == "alice"
     assert seen_headers[0]["authorization"] == "Bearer tok-123"
+    assert seen_bodies[0]["filters"] == {
+        "limit": 20,
+        "published_after": "2026-11-26T00:00:00Z",
+    }

@@ -156,6 +156,7 @@ class PodcastAdapter:
         window: DateWindow,
         *,
         owner_sub: str | None = None,
+        owner_person_id: str | None = None,
     ) -> list[SourceResult]:
         async with self._client() as client:
             if not spec.queries:

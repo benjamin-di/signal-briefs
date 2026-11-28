@@ -1282,19 +1282,22 @@ class Store:
                 (state, mail_id, error[:400], now, delivery_key),
             )
 
-    def list_external_subscribers(self, slug: str) -> list[dict[str, Any]]:
-        """Return active subscribers for a curated external brief with their delivery prefs."""
+    def list_external_subscribers(
+        self, slug: str, *, include_disabled: bool = False
+    ) -> list[dict[str, Any]]:
+        """Return subscribers for a curated external brief with their delivery prefs."""
         brief = self.get_brief_by_slug(slug.strip().lower())
         if brief is None or not brief.is_external():
             return []
+        enabled_clause = "" if include_disabled else "AND s.enabled = 1 "
         with self.connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT s.person_sub, p.person_id, p.email, p.timezone, p.global_pause_until,
-                       s.slot_mode, s.weekdays_only, s.pause_until, s.skip_quiet
+                       s.enabled, s.slot_mode, s.weekdays_only, s.pause_until, s.skip_quiet
                 FROM subscriptions s
                 JOIN people p ON p.subject = s.person_sub
-                WHERE s.brief_id = ? AND s.enabled = 1 AND p.active = 1
+                WHERE s.brief_id = ? {enabled_clause}AND p.active = 1
                 ORDER BY s.person_sub
                 """,
                 (brief.id,),
@@ -1305,6 +1308,7 @@ class Store:
                     "person_id": str(r["person_id"] or ""),
                     "email": str(r["email"] or ""),
                     "timezone": str(r["timezone"] or "UTC"),
+                    "enabled": bool(r["enabled"]),
                     "slot_mode": str(r["slot_mode"] or "all"),
                     "weekdays_only": bool(r["weekdays_only"]),
                     "pause_until": str(r["pause_until"] or ""),

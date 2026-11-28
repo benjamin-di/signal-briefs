@@ -624,3 +624,186 @@ def test_oidc_person_id_persists_without_clobber_and_exposes_to_subscribers(
     assert len(subs) == 1
     assert subs[0]["person_sub"] == "sub-alice-uuid"
     assert subs[0]["person_id"] == "alice"
+    assert subs[0]["enabled"] is True
+
+
+def test_external_subscribers_include_disabled_flag(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    store = Store(settings.db_path)
+    pn, _alerts = _seed_external_briefs(store)
+
+    store.upsert_person("alice", email="alice@example.test", display_name="Alice")
+    store.upsert_person("bob", email="bob@example.test", display_name="Bob")
+    store.upsert_person("carol", email="carol@example.test", display_name="Carol")
+    store.upsert_person("inactive", email="inactive@example.test", active=False)
+
+    store.upsert_subscription(pn.id, "alice", enabled=True, slot_mode=SlotMode.SLOT_A)
+    store.upsert_subscription(pn.id, "bob", enabled=False, slot_mode=SlotMode.SLOT_B)
+    store.upsert_subscription(pn.id, "inactive", enabled=False, slot_mode=SlotMode.ALL)
+    # carol has no subscription row at all
+
+    app = create_app(settings, store, identity_override=lambda _req: None)
+    client = TestClient(app, base_url="https://briefs.example.test")
+    headers = {"Authorization": f"Bearer {_TOKEN_PN}"}
+
+    # Default omits disabled rows and includes enabled=True
+    default_resp = client.get("/internal/external/portfolio-news/subscribers", headers=headers)
+    assert default_resp.status_code == 200
+    default_subs = default_resp.json()["subscribers"]
+    assert [s["person_sub"] for s in default_subs] == ["alice"]
+    assert default_subs[0]["enabled"] is True
+
+    # ?include_disabled=1 returns enabled=True and enabled=False for active people with subscriptions
+    all_resp = client.get(
+        "/internal/external/portfolio-news/subscribers?include_disabled=1",
+        headers=headers,
+    )
+    assert all_resp.status_code == 200
+    by_sub = {s["person_sub"]: s for s in all_resp.json()["subscribers"]}
+    assert set(by_sub.keys()) == {"alice", "bob"}
+    assert by_sub["alice"]["enabled"] is True
+    assert by_sub["alice"]["slot_mode"] == "slot_a"
+    assert by_sub["bob"]["enabled"] is False
+    assert by_sub["bob"]["slot_mode"] == "slot_b"
+
+
+def test_schedule_config_custom_ux_and_validation(tmp_path: Path) -> None:
+    # Validation: trims keys/values and schedule_label
+    cfg = ScheduleConfig(
+        schedule_label="  Daily close + Sunday recap  ",
+        cadence_labels={" slot_b ": " Weekly recap only ", "all": "Daily + Weekly"},
+        show_weekdays_only=False,
+        show_skip_quiet=False,
+    )
+    assert cfg.schedule_label == "Daily close + Sunday recap"
+    assert list(cfg.cadence_labels.items()) == [
+        ("slot_b", "Weekly recap only"),
+        ("all", "Daily + Weekly"),
+    ]
+    assert cfg.show_weekdays_only is False
+    assert cfg.show_skip_quiet is False
+
+    # Validation: rejects empty/whitespace-only cadence labels
+    for bad_label in ("", "   "):
+        try:
+            ScheduleConfig(cadence_labels={"all": bad_label})
+            raise AssertionError(f"expected ValueError for cadence_labels label={bad_label!r}")
+        except ValueError:
+            pass
+
+    # Validation: rejects cadence labels > 100 chars
+    try:
+        ScheduleConfig(cadence_labels={"slot_a": "x" * 101})
+        raise AssertionError("expected ValueError for overly long cadence label")
+    except ValueError:
+        pass
+
+    # Validation: rejects unknown cadence key
+    try:
+        ScheduleConfig.model_validate({"cadence_labels": {"slot_c": "Invalid"}})
+        raise AssertionError("expected ValueError for unknown cadence_labels key")
+    except ValueError:
+        pass
+
+    # Backward compatibility: legacy schedule_json without new fields parses with defaults
+    legacy = ScheduleConfig.model_validate_json('{"timezone":"UTC","mode":"slots"}')
+    assert legacy.schedule_label == ""
+    assert legacy.cadence_labels == {}
+    assert legacy.show_weekdays_only is True
+    assert legacy.show_skip_quiet is True
+
+    # End-to-end Web UI rendering and subscription save
+    settings = _make_settings(tmp_path)
+    store = Store(settings.db_path)
+    custom_brief = BriefDefinition(
+        slug="market-recap",
+        title="Market Recap",
+        description="End-of-day and weekly performance summary.",
+        visibility=Visibility.CURATED,
+        archetype=Archetype.TOPIC,
+        sources=[SourceSpec(kind="external", per_person=True)],
+        schedule=ScheduleConfig(
+            timezone="UTC",
+            mode="slots",
+            slots=[ScheduleSlot(key="slot_a", hour=22, minute=0, label="Daily")],
+            schedule_label="Daily after close + Sunday weekly recap",
+            cadence_labels={
+                "all": "Daily + Weekly recap",
+                "slot_a": "Daily close only",
+                "slot_b": "Weekly recap only",
+            },
+            show_weekdays_only=False,
+            show_skip_quiet=False,
+        ),
+    )
+    store.sync_curated_briefs([custom_brief])
+    saved = store.get_brief_by_slug("market-recap")
+    assert saved is not None
+
+    store.upsert_person("alice", email="alice@example.test", display_name="Alice")
+    store.publish_external_run(
+        brief_id=saved.id,
+        person_sub="alice",
+        recipient_email="alice@example.test",
+        item_key="2026-11-28:daily",
+        subject="Market Recap — +1.4% today",
+        rendered_html="<html><body><p>Summary</p></body></html>",
+        n_new=1,
+        deliver=False,
+    )
+
+    app = create_app(
+        settings,
+        store,
+        identity_override=lambda _req: {
+            "sub": "alice",
+            "email": "alice@example.test",
+            "name": "Alice",
+        },
+    )
+    client = TestClient(app, base_url="https://briefs.example.test")
+
+    home = client.get("/")
+    assert home.status_code == 200
+    body = home.text
+    # schedule_label renders truthfully
+    assert "Schedule: Daily after close + Sunday weekly recap" in body
+    # External slots brief shows real subject line instead of "N new items"
+    assert "Last: Market Recap — +1.4% today" in body
+    assert "1 new items" not in body
+    # Custom cadence_labels render in declared order
+    idx_all = body.index("Daily + Weekly recap")
+    idx_a = body.index("Daily close only")
+    idx_b = body.index("Weekly recap only")
+    assert idx_all < idx_a < idx_b
+    # show_weekdays_only=False omits weekdays_only checkbox
+    assert 'name="weekdays_only"' not in body
+    # show_skip_quiet=False renders hidden input instead of checkbox
+    assert '<input type="hidden" name="skip_quiet" value="on">' in body
+    assert "Only email when there are new items" not in body
+
+    # Saving subscription with slot_mode=slot_b persists and re-renders checked
+    save_resp = client.post(
+        "/connections/subscription",
+        headers={
+            "Origin": "https://briefs.example.test",
+            "Accept": "application/json",
+        },
+        data={
+            "brief_id": saved.id,
+            "enabled": "on",
+            "slot_mode": "slot_b",
+            "skip_quiet": "on",
+        },
+    )
+    assert save_resp.status_code == 200
+    assert save_resp.json()["ok"] is True
+
+    subs = store.list_external_subscribers("market-recap")
+    assert len(subs) == 1
+    assert subs[0]["slot_mode"] == "slot_b"
+    assert subs[0]["weekdays_only"] is False
+    assert subs[0]["skip_quiet"] is True
+
+    home_after = client.get("/")
+    assert 'value="slot_b" checked' in home_after.text

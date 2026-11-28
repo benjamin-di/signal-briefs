@@ -194,6 +194,10 @@ class ScheduleConfig(BaseModel):
         default_factory=lambda: [ScheduleSlot(key="slot_b", hour=19, minute=0, label="PM")]
     )
     day_pattern: DayPattern = DayPattern.DAILY
+    schedule_label: str = Field(default="", max_length=120)
+    cadence_labels: dict[Literal["all", "slot_a", "slot_b"], str] = Field(default_factory=dict)
+    show_weekdays_only: bool = True
+    show_skip_quiet: bool = True
 
     @field_validator("slots")
     @classmethod
@@ -201,6 +205,33 @@ class ScheduleConfig(BaseModel):
         if not (1 <= len(v) <= 4):
             raise ValueError("schedule must define between 1 and 4 slots")
         return v
+
+    @field_validator("schedule_label", mode="before")
+    @classmethod
+    def _strip_schedule_label(cls, v: object) -> object:
+        if isinstance(v, str):
+            return v.strip()
+        return v
+
+    @field_validator("cadence_labels", mode="before")
+    @classmethod
+    def _validate_cadence_labels(cls, v: object) -> object:
+        if v is None:
+            return {}
+        if not isinstance(v, dict):
+            return v
+        cleaned: dict[str, str] = {}
+        for raw_k, raw_v in v.items():
+            if not isinstance(raw_k, str) or not isinstance(raw_v, str):
+                raise ValueError("cadence_labels keys and values must be strings")
+            k = raw_k.strip()
+            lbl = raw_v.strip()
+            if not lbl:
+                raise ValueError(f"cadence_labels[{k!r}] must not be empty")
+            if len(lbl) > 100:
+                raise ValueError(f"cadence_labels[{k!r}] must be at most 100 characters")
+            cleaned[k] = lbl
+        return cleaned
 
 
 class BriefDefinition(BaseModel):

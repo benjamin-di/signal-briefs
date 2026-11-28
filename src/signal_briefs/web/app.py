@@ -360,17 +360,23 @@ def create_app(
 
             is_external = b.is_external()
             is_immediate = b.schedule.mode == "immediate"
-            if is_external and is_immediate:
+            slots_str = (
+                ""
+                if is_immediate
+                else ", ".join(
+                    f"{s.label} {format_slot_local(s, b.schedule.timezone, tz)}"
+                    for s in b.schedule.slots
+                )
+            )
+            if b.schedule.schedule_label:
+                schedule_line = f"Schedule: {b.schedule.schedule_label}"
+            elif is_external and is_immediate:
                 schedule_line = "Schedule: Event-driven alerts"
             elif is_immediate:
                 schedule_line = (
                     f"Schedule: As episodes finish (every {b.schedule.poll_interval_minutes} min)"
                 )
             else:
-                slots_str = ", ".join(
-                    f"{s.label} {format_slot_local(s, b.schedule.timezone, tz)}"
-                    for s in b.schedule.slots
-                )
                 schedule_line = f"Schedule ({tz}): {slots_str}"
             last_meta = "No runs yet"
             if latest:
@@ -379,18 +385,24 @@ def create_app(
                         f"Last: {latest['gauge_state'].upper()} ({latest['gauge_direction']}) · "
                         f"{latest['n_new']} new"
                     )
-                elif is_immediate and latest.get("subject"):
+                elif (is_immediate or is_external) and latest.get("subject"):
                     last_meta = f"Last: {latest['subject']}"
                 else:
                     last_meta = f"Last: {latest['n_new']} new items ({latest['state']})"
 
             slot_radios = ""
-            if not is_immediate and len(b.schedule.slots) >= 2:
+            opts: list[tuple[str, str]]
+            if b.schedule.cadence_labels:
+                opts = list(b.schedule.cadence_labels.items())
+            elif not is_immediate and len(b.schedule.slots) >= 2:
                 opts = [
                     ("all", f"All slots ({slots_str})"),
                     ("slot_a", f"{b.schedule.slots[0].label} only"),
                     ("slot_b", f"{b.schedule.slots[1].label} only"),
                 ]
+            else:
+                opts = []
+            if opts:
                 slot_radios = (
                     '<fieldset class="radios"><legend>Cadence</legend>'
                     + "".join(
@@ -412,9 +424,16 @@ def create_app(
                 if raw_email
                 else "Subscribe — enable this brief"
             )
+            weekdays_control = (
+                '<label class="check"><input type="checkbox" name="weekdays_only"'
+                + (" checked" if item["weekdays_only"] else "")
+                + "> Weekdays only (Mon–Fri)</label>"
+                if b.schedule.show_weekdays_only
+                else ""
+            )
             skip_quiet_control = (
                 '<input type="hidden" name="skip_quiet" value="on">'
-                if is_immediate
+                if is_immediate or not b.schedule.show_skip_quiet
                 else (
                     '<label class="check"><input type="checkbox" name="skip_quiet"'
                     + (" checked" if item["skip_quiet"] else "")
@@ -452,9 +471,7 @@ def create_app(
                 + (" checked" if item["sub_enabled"] else "")
                 + f"> <b>{enable_label}</b></label>"
                 + slot_radios
-                + '<label class="check"><input type="checkbox" name="weekdays_only"'
-                + (" checked" if item["weekdays_only"] else "")
-                + "> Weekdays only (Mon–Fri)</label>"
+                + weekdays_control
                 + skip_quiet_control
                 + '<div class="field"><label>Pause until (optional)</label>'
                 + f'<input type="date" name="pause_until" value="{html.escape(item["pause_until"], quote=True)}"></div>'
@@ -1386,10 +1403,17 @@ def create_app(
         brief = store.get_brief_by_slug(slug)
         if brief is None or not brief.is_external():
             return JSONResponse({"error": "external brief not found"}, status_code=404)
+        include_disabled = request.query_params.get("include_disabled", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
         return JSONResponse(
             {
                 "slug": brief.slug,
-                "subscribers": store.list_external_subscribers(brief.slug),
+                "subscribers": store.list_external_subscribers(
+                    brief.slug, include_disabled=include_disabled
+                ),
             }
         )
 

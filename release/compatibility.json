@@ -5,16 +5,23 @@
     "change": "compatible",
     "from": "0.10.1",
     "to": "0.11.0",
-    "rollback_versions": ["0.10.1"]
+    "rollback_versions": [
+      "0.10.1"
+    ]
   },
   "configuration": {
     "change": "compatible",
     "from": "0.10.1",
     "to": "0.11.0",
-    "rollback_versions": ["0.10.1"]
+    "rollback_versions": [
+      "0.10.1"
+    ]
   },
   "rollback_check": {
-    "command": ["make", "rollback-check"],
+    "command": [
+      "make",
+      "rollback-check"
+    ],
     "receipt": ".artifacts/rollback-check.json"
   }
 }

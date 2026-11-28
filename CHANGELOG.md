@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.11.0] - 2026-11-28
+
+### Added
+
+- Per-person external passthrough briefs (`SourceSpec.kind = "external"`), additive `runs.recipient_sub` fail-closed isolation across Web UI, `/connections/runs/*`, `gauge_history`, and all `briefs_*` MCP tools.
+- Per-publisher slug-scoped bearer auth (`[publishers.<name>]`), `GET /internal/external/{slug}/subscribers`, idempotent `POST /internal/external/{slug}/publish` (2 MiB streaming cap, active-person & Pocket ID email authority), and atomic `pending -> possibly_sent` delivery drain in `BriefWorker`.
+
+### Upgrade
+
+- Action required: None for existing briefs; `runs.recipient_sub` is added idempotently under `BEGIN IMMEDIATE` on startup.
+- Rollback: Compatible with `0.10.1` for all non-external briefs (`make rollback-check` verifies additive `runs.recipient_sub` compatibility). If any `external` brief was synced, remove it from `curated.toml` and delete its `briefs` row from SQLite (with `PRAGMA foreign_keys = ON;` so `runs`/`deliveries` cascade) before downgrading to `0.10.1`.
+
 ## [0.10.1] - 2026-11-28
 
 ### Fixed

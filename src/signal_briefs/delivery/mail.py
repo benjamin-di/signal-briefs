@@ -135,9 +135,7 @@ class SMTPSink:
         msg["To"] = to
         msg["Subject"] = subject
         msg["X-Signal-Briefs-Delivery-Key"] = delivery_key
-        msg.set_content(
-            text_body.strip() or "This email requires an HTML-capable mail client."
-        )
+        msg.set_content(text_body.strip() or "This email requires an HTML-capable mail client.")
         msg.add_alternative(html_body, subtype="html")
         for att, raw in _validate_attachments(attachments):
             maintype, _, subtype = att.content_type.split(";", 1)[0].strip().partition("/")

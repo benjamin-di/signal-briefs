@@ -162,7 +162,9 @@ def _render_podcast_episode_html(env: dict[str, Any]) -> str:
     preheader = summary_text[:160] if summary_text else title[:160]
     parts: list[str] = []
     if title:
-        parts.append(f'<h1 style="margin:0 0 14px 0;font-size:20px;line-height:1.3;">{html.escape(title)}</h1>')
+        parts.append(
+            f'<h1 style="margin:0 0 14px 0;font-size:20px;line-height:1.3;">{html.escape(title)}</h1>'
+        )
     parts.append(summary_html)
     ep_url = str(env.get("url") or "").strip()
     if is_safe_http_url(ep_url):

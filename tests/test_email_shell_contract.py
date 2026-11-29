@@ -47,7 +47,11 @@ def _native_fixtures() -> list[tuple[BriefDefinition, PeopleBrief | GaugeBrief |
     )
     people_brief = PeopleBrief(
         tickers=["NVDA", "TSM"],
-        top_signal=[TopSignal(headline="CoWoS capacity doubles", rationale="Verified supply check", citation=cite)],
+        top_signal=[
+            TopSignal(
+                headline="CoWoS capacity doubles", rationale="Verified supply check", citation=cite
+            )
+        ],
         themes=[Theme(label="Packaging", summary="Lead times tightening", contributors=[cite])],
         per_author=[
             AuthorEntry(
@@ -69,8 +73,12 @@ def _native_fixtures() -> list[tuple[BriefDefinition, PeopleBrief | GaugeBrief |
     )
     gauge_brief = GaugeBrief(
         tickers=["NVDA"],
-        gauge=GaugeReading(state="tight", direction="tightening", one_line="Zero B200 spot capacity"),
-        top_signal=[TopSignal(headline="B200 sold out", rationale="12-month commit required", citation=cite)],
+        gauge=GaugeReading(
+            state="tight", direction="tightening", one_line="Zero B200 spot capacity"
+        ),
+        top_signal=[
+            TopSignal(headline="B200 sold out", rationale="12-month commit required", citation=cite)
+        ],
         evidence_for=[EvidenceBullet(bullet="Spot $4.20/hr", citation=cite)],
         evidence_against=[],
         n_new=1,
@@ -84,8 +92,20 @@ def _native_fixtures() -> list[tuple[BriefDefinition, PeopleBrief | GaugeBrief |
     topic_brief = TopicBrief(
         tickers=["AMD"],
         executive_summary="Inference demand is driving memory bandwidth bottlenecks across hyperscalers.",
-        top_signal=[TopSignal(headline="HBM4 tape-out on track", rationale="Primary foundry note", citation=cite)],
-        developments=[Theme(label="HBM4", summary="Yields improving", bull_case="Faster ramp", bear_case="Power cost", contributors=[cite])],
+        top_signal=[
+            TopSignal(
+                headline="HBM4 tape-out on track", rationale="Primary foundry note", citation=cite
+            )
+        ],
+        developments=[
+            Theme(
+                label="HBM4",
+                summary="Yields improving",
+                bull_case="Faster ramp",
+                bear_case="Power cost",
+                contributors=[cite],
+            )
+        ],
         n_new=1,
     )
     return [(people_def, people_brief), (gauge_def, gauge_brief), (topic_def, topic_brief)]
@@ -93,7 +113,9 @@ def _native_fixtures() -> list[tuple[BriefDefinition, PeopleBrief | GaugeBrief |
 
 def test_all_native_archetypes_share_canonical_v2_shell() -> None:
     prod = ProducerIdentity(service="signal-briefs", version="0.23.0", source_revision="a" * 40)
-    footer = RunFooter(scope_summary="2 new · 1 source", coverage_note="Quiet: @silent", model="test")
+    footer = RunFooter(
+        scope_summary="2 new · 1 source", coverage_note="Quiet: @silent", model="test"
+    )
     for defn, brief in _native_fixtures():
         raw = render_email_html(
             defn,

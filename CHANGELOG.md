@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.23.0] - 2026-11-29
+
+### Changed
+
+- `compose_email_html` now renders the 3-band footer via Jinja2 and injects scoped dark-mode CSS for `.briefs-caveat` and `.briefs-footer` into external/passthrough HTML lacking those rules.
+- Cached Jinja2 `Environment` instances in `engine/render.py` instead of instantiating per render.
+
+### Added
+
+- Canonical v2 Jinja2 email design system (`_base.html.j2`, `_macros.html.j2`, `_footer.html.j2`, `tokens.py`) shared across all native briefs (`email_topic`, `email_gauge`, `email_people`) with 680px MSO ghost tables, hidden inbox preheaders, and unified light/dark styling.
+- Optional `body_html` + `header` (Fragment-in-Shell) mode on `POST /internal/external/{slug}/publish` and `PUT /internal/external/{slug}/sample`, wrapping sanitized external fragments in the canonical Briefs shell while preserving `rendered_html` passthrough.
+- Forward-compatible `summary_html` shell-wrapping for `podcast-episodes` passthrough runs, and plain-text multipart body support in `SMTPSink`.
+
+### Upgrade
+
+- Action required: None. Additive API fields (`body_html`, `header`); existing `rendered_html` callers are unchanged.
+- Rollback: Compatible with `0.22.0`; no SQLite schema changes.
+
 ## [0.22.0] - 2026-11-29
 
 ### Added

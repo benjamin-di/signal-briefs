@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "signal-briefs"
-version = "0.28.0"
+version = "0.28.1"
 description = "Multi-user scheduled X & web intelligence briefs with pluggable sources, structured synthesis, an OIDC web UI, and an MCP server"
 requires-python = ">=3.12"
 license = "MIT"
@@ -18,7 +18,7 @@ dependencies = [
     "jinja2>=3.1,<4",
     "pyyaml>=6,<7",
     "tzdata>=2024.1",
-    "signin-window[oidc]>=0.15.0,<0.16",
+    "signin-window[oidc]>=0.17.1,<0.18",
     "python-multipart>=0.0.20,<1",
     "uvicorn>=0.34,<1",
 ]

@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.28.1] - 2026-11-29
+
+### Fixed
+
+- Upgrade `signin-window[oidc]` to `>=0.17.1,<0.18` for 12-hour browser sessions, atomic per-state pending OIDC login tracking, and OIDC Back-Channel Logout (`/connections/backchannel-logout`).
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with 0.28.0.
+
 ## [0.28.0] - 2026-11-29
 
 ### Added

@@ -1471,6 +1471,93 @@ def test_filtered_history_bridge_mobile_reader_and_return_path(tmp_path: Path) -
 
     # _safe_return_path allows bounded History query params and rejects unsafe targets.
     assert _safe_return_path(f"/?view=history&brief={curated.slug}&run={c_run}&days=30") is not None
+    assert _safe_return_path("/?view=history&subscribed=1") is not None
+    assert _safe_return_path("/?view=history&subscribed=bogus") is None
     assert _safe_return_path("https://evil.example/?view=history") is None
     assert _safe_return_path("/?view=history&evil=1") is None
     assert _safe_return_path("/?view=history&brief=../etc") is None
+
+
+def test_history_multiterm_search_subscribed_filter_optgroups_and_footer_deeplink(
+    tmp_path: Path,
+) -> None:
+    """History supports multi-term AND search, subscribed_only toggle, optgroups, and #brief-slug footer links."""
+    from signal_briefs.models import TopicQuerySpec
+
+    client, store, curated = _make_client(tmp_path)
+    other = store.sync_curated_briefs(
+        [
+            curated,
+            BriefDefinition(
+                slug="compute-watch",
+                title="Compute Watch",
+                visibility=Visibility.CURATED,
+                archetype=Archetype.GAUGE,
+                sources=SourceSpec(
+                    kind="x_topics",
+                    queries=[TopicQuerySpec(key="q1", query="gpu pricing")],
+                ),
+            ),
+        ]
+    )[1]
+    alice = {"X-Test-Sub": "alice"}
+    # Alice is subscribed to `curated` only, NOT `other`.
+    store.upsert_person("alice", email="alice@example.com")
+    store.upsert_subscription(curated.id, "alice", enabled=True)
+
+    r_sub = store.claim_scheduled_run(curated.id, "2026-11-29:slot_a")
+    assert r_sub is not None
+    store.finish_run(
+        r_sub,
+        state="completed",
+        subject="Curated — TSMC update",
+        rendered_html="<p>TSMC fab report</p>",
+        rendered_md="TSMC expanded Arizona fab capacity; 2027 capex guidance rose 15%.",
+        n_new=2,
+    )
+    r_other = store.claim_scheduled_run(other.id, "2026-11-29:slot_b")
+    assert r_other is not None
+    store.finish_run(
+        r_other,
+        state="completed",
+        subject="Compute Watch — TIGHT → · 2026-11-29 · TSMC packaging",
+        rendered_html="<p>Compute Watch</p>",
+        rendered_md="TSMC CoWoS packaging remains tight; capex acceleration noted.",
+        gauge_state="tight",
+        gauge_direction="stable",
+        n_new=3,
+    )
+
+    # 1. Default view shows both briefs, grouped dropdown, and #brief-<slug> footer deep-link.
+    all_hist = client.get("/?view=history", headers=alice)
+    assert all_hist.status_code == 200
+    assert '<optgroup label="Subscribed">' in all_hist.text
+    assert '<optgroup label="Other">' in all_hist.text
+    assert "Subscribed only" in all_hist.text
+    assert 'Digests <span class="scope-count">2</span>' in all_hist.text
+    assert f'data-run-id="{r_sub}"' in all_hist.text
+    assert f'data-run-id="{r_other}"' in all_hist.text
+    assert f'href="/?view=briefs#brief-{other.slug}">Brief settings</a>' in all_hist.text
+
+    # 2. Multi-term AND search matches non-adjacent words and scopes counts to matching runs.
+    q_hist = client.get("/?view=history&q=TSMC+guidance", headers=alice)
+    assert q_hist.status_code == 200
+    assert f'data-run-id="{r_sub}"' in q_hist.text
+    assert f'data-run-id="{r_other}"' not in q_hist.text
+    assert 'Digests <span class="scope-count">1</span>' in q_hist.text
+
+    # 3. Subscribed-only filter hides unsubscribed brief runs + gauge ribbon and propagates to full page.
+    sub_hist = client.get("/?view=history&subscribed=1", headers=alice)
+    assert sub_hist.status_code == 200
+    assert f'data-run-id="{r_sub}"' in sub_hist.text
+    assert f'data-run-id="{r_other}"' not in sub_hist.text
+    assert 'class="gauge-ribbons"' not in sub_hist.text
+    assert 'Digests <span class="scope-count">1</span>' in sub_hist.text
+    assert f'href="/connections/runs/{r_sub}?subscribed=1"' in sub_hist.text
+    assert f'href="/?view=briefs#brief-{curated.slug}">Brief settings</a>' in sub_hist.text
+
+    # Standalone run page preserves subscribed=1 in Back to History and deep-links Brief settings.
+    full = client.get(f"/connections/runs/{r_sub}?subscribed=1", headers=alice)
+    assert full.status_code == 200
+    assert 'href="/?view=history&amp;subscribed=1">← Back to History</a>' in full.text
+    assert f'href="/?view=briefs#brief-{curated.slug}">Brief settings</a>' in full.text

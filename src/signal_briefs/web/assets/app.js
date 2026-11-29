@@ -956,7 +956,7 @@
         url.searchParams.set("run", runId);
         window.history.replaceState(null, "", url.pathname + url.search);
         const keep = new URLSearchParams();
-        for (const k of ["scope", "brief", "q", "days"]) {
+        for (const k of ["scope", "brief", "q", "days", "subscribed"]) {
           const v = url.searchParams.get(k);
           if (v) keep.set(k, v);
         }
@@ -1150,7 +1150,11 @@
           const right = document.createElement("div");
           right.className = "reader-footer-links";
           const settingsLink = document.createElement("a");
-          settingsLink.setAttribute("href", "/?view=briefs");
+          const slug = data.brief_slug || "";
+          settingsLink.setAttribute(
+            "href",
+            slug ? `/?view=briefs#brief-${encodeURIComponent(slug)}` : "/?view=briefs",
+          );
           settingsLink.textContent = "Brief settings";
           right.append(settingsLink);
           const extraLinks = Array.isArray(prov.extra_links) ? prov.extra_links : [];

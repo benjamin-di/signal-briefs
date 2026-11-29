@@ -101,11 +101,21 @@ def _slugify(title: str, owner_sub: str) -> str:
 def _excerpt(markdown: str, query: str, *, radius: int = 180) -> str:
     if not markdown:
         return ""
-    idx = markdown.lower().find(query.lower())
+    low = markdown.lower()
+    needle = query.strip().lower()
+    idx = low.find(needle) if needle else -1
+    match_len = len(needle)
+    if idx == -1:
+        for term in needle.split():
+            found = low.find(term)
+            if found != -1:
+                idx = found
+                match_len = len(term)
+                break
     if idx == -1:
         return markdown[: radius * 2].strip()
     start = max(0, idx - radius)
-    end = min(len(markdown), idx + len(query) + radius)
+    end = min(len(markdown), idx + match_len + radius)
     return markdown[start:end].strip()
 
 
@@ -232,7 +242,7 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
 
     @server.tool(
         name="briefs_recent_reports",
-        description="List recent brief runs/reports visible to you, with optional brief, date-window, offset, and delivery-issue filters.",
+        description="List recent brief runs/reports visible to you, with optional brief, subscribed-only, date-window, offset, and delivery-issue filters.",
         annotations={"readOnlyHint": True, "openWorldHint": False},
     )
     def briefs_recent_reports(
@@ -242,6 +252,9 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         ] = False,
         issues_only: Annotated[
             bool, Field(description="Only return failed runs or failed/uncertain deliveries")
+        ] = False,
+        subscribed_only: Annotated[
+            bool, Field(description="Only return runs for briefs you are currently subscribed to")
         ] = False,
         since: Annotated[
             str | None, Field(description="Optional inclusive start date (YYYY-MM-DD, UTC)")
@@ -260,6 +273,7 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                 brief_slug=slug,
                 include_previews=include_previews,
                 issues_only=issues_only,
+                subscribed_only=subscribed_only,
                 since=since,
                 until=until,
                 limit=limit,
@@ -372,14 +386,22 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
 
     @server.tool(
         name="briefs_search_reports",
-        description="Search past reports (subjects, tickers, and body text) across briefs visible to you, with optional date bounds.",
+        description="Search past reports (subjects, tickers, and body text; multi-term AND) across briefs visible to you, with optional subscribed-only and date bounds.",
         annotations={"readOnlyHint": True, "openWorldHint": False},
     )
     def briefs_search_reports(
         query: Annotated[
-            str, Field(min_length=2, max_length=120, description="Search term or ticker")
+            str,
+            Field(
+                min_length=2,
+                max_length=120,
+                description="Search terms or ticker (space-separated AND)",
+            ),
         ],
         slug: Annotated[str | None, Field(description="Optional brief slug filter")] = None,
+        subscribed_only: Annotated[
+            bool, Field(description="Only search briefs you are currently subscribed to")
+        ] = False,
         since: Annotated[
             str | None, Field(description="Optional inclusive start date (YYYY-MM-DD, UTC)")
         ] = None,
@@ -395,6 +417,7 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                 sub,
                 query,
                 brief_slug=slug,
+                subscribed_only=subscribed_only,
                 since=since,
                 until=until,
                 limit=limit,

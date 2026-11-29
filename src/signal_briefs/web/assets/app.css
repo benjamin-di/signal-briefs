@@ -868,7 +868,8 @@ details.endpoint .address code { flex: 1 1 14rem; min-width: 0; user-select: all
 .scope-pill.tone-bad { color: var(--bad); border-color: var(--bad-border); background: var(--bad-bg); }
 .scope-count { font-size: .72rem; opacity: .82; }
 
-.days-pills { display: flex; gap: .3rem; align-items: center; }
+.days-pills { display: flex; gap: .3rem; align-items: center; flex-wrap: wrap; }
+.days-pill-toggle { margin-left: auto; }
 .days-pill {
   padding: .12rem .55rem;
   border-radius: 99px;

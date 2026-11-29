@@ -116,7 +116,7 @@ def _serialize_run_provenance(run: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _render_run_provenance_html(run: dict[str, Any]) -> tuple[str, str]:
+def _render_run_provenance_html(run: dict[str, Any], *, brief_slug: str = "") -> tuple[str, str]:
     """Return `(caveat_html, footer_chrome_html)` rendered natively outside the iframe."""
     prov = _serialize_run_provenance(run)
     coverage_note = str(prov["coverage_note"] or "").strip()
@@ -186,7 +186,11 @@ def _render_run_provenance_html(run: dict[str, Any]) -> tuple[str, str]:
             f"<code>{html.escape(diag_text)}</code></div>"
         )
 
-    links_html = ['<a href="/?view=briefs">Brief settings</a>']
+    slug = (brief_slug or str(run.get("brief_slug") or "")).strip()
+    settings_href = (
+        f"/?view=briefs#brief-{html.escape(slug, quote=True)}" if slug else "/?view=briefs"
+    )
+    links_html = [f'<a href="{settings_href}">Brief settings</a>']
     for link in prov["extra_links"]:
         links_html.append(
             f'<a href="{html.escape(str(link["url"]), quote=True)}" '
@@ -249,7 +253,7 @@ def _safe_return_path(raw: str | None) -> str | None:
     params = dict(pairs)
     if params.get("view") != "history":
         return None
-    allowed_keys = {"view", "scope", "brief", "run", "days", "q", "offset"}
+    allowed_keys = {"view", "scope", "brief", "run", "days", "q", "offset", "subscribed"}
     if not set(params).issubset(allowed_keys):
         return None
     scope = params.get("scope", "")
@@ -263,6 +267,9 @@ def _safe_return_path(raw: str | None) -> str | None:
         return None
     days = params.get("days", "")
     if days and days not in {"7", "30", "90"}:
+        return None
+    subscribed = params.get("subscribed", "")
+    if subscribed and subscribed not in {"1"}:
         return None
     offset = params.get("offset", "")
     if offset and (not offset.isdigit() or int(offset) > 10000):
@@ -386,11 +393,21 @@ def _strip_subject_prefix(subject: str, brief_title: str) -> str:
 def _search_excerpt(text: str, query: str, *, radius: int = 85) -> str:
     if not text:
         return ""
-    idx = text.lower().find(query.strip().lower())
+    low = text.lower()
+    needle = query.strip().lower()
+    idx = low.find(needle) if needle else -1
+    match_len = len(needle)
+    if idx == -1:
+        for term in needle.split():
+            found = low.find(term)
+            if found != -1:
+                idx = found
+                match_len = len(term)
+                break
     if idx == -1:
         return ""
     start = max(0, idx - radius)
-    end = min(len(text), idx + len(query) + radius)
+    end = min(len(text), idx + match_len + radius)
     snippet = " ".join(text[start:end].split())
     if start > 0:
         snippet = "…" + snippet
@@ -495,6 +512,7 @@ def _history_url(
     brief: str = "",
     q: str = "",
     days: int = 0,
+    subscribed: bool = False,
     run: str = "",
     offset: int = 0,
 ) -> str:
@@ -507,6 +525,8 @@ def _history_url(
         params.append(("q", q))
     if days in {7, 30, 90}:
         params.append(("days", str(days)))
+    if subscribed:
+        params.append(("subscribed", "1"))
     if run:
         params.append(("run", run))
     if offset > 0:
@@ -1635,6 +1655,7 @@ def create_app(
         brief_filter = str(qp.get("brief") or "").strip().lower()
         search_q = str(qp.get("q") or "").strip()
         requested_run = str(qp.get("run") or "").strip()
+        subscribed_only = str(qp.get("subscribed") or "").strip().lower() in {"1", "true", "on"}
         try:
             days_raw = int(str(qp.get("days") or "0"))
         except ValueError:
@@ -1654,6 +1675,8 @@ def create_app(
         counts = store.count_history_scopes(
             sub,
             brief_slug=brief_filter or None,
+            query=search_q or None,
+            subscribed_only=subscribed_only,
             since=since_iso,
             viewer_groups=viewer_groups,
         )
@@ -1663,19 +1686,25 @@ def create_app(
         if raw_scope in {"digests", "previews", "issues", "emailed"}:
             scope = raw_scope
         elif (
-            counts["digests"] == 0 and counts["previews"] > 0 and not brief_filter and not search_q
+            counts["digests"] == 0
+            and counts["previews"] > 0
+            and not brief_filter
+            and not search_q
+            and not subscribed_only
         ):
             scope = "previews"
         else:
             scope = "digests"
 
-        # 1. Compact Gauge Ribbon(s) for any Gauge briefs visible to the user (scoped when brief_filter is active).
+        # 1. Compact Gauge Ribbon(s) for any Gauge briefs visible to the user (scoped when brief_filter/subscribed_only is active).
         gauge_cards: list[str] = []
         for item in entries:
             b: BriefDefinition = item["brief"]
             if b.archetype != Archetype.GAUGE:
                 continue
             if brief_filter and b.slug != brief_filter:
+                continue
+            if subscribed_only and not brief_filter and not item["sub_enabled"]:
                 continue
             pts = store.gauge_history(b.id, viewer_sub=sub, viewer_groups=viewer_groups, limit=30)
             if not pts:
@@ -1709,14 +1738,19 @@ def create_app(
                 plabel = f"{pdate} · {str(p.get('gauge_state') or '').upper()} ({p.get('gauge_direction') or ''})"
                 spark_parts.append(
                     f'<a class="spark-bar spark-{ptone}" '
-                    f'href="{html.escape(_history_url(scope=scope, brief=brief_filter, q=search_q, days=days_filter, run=prid), quote=True)}" '
+                    f'href="{html.escape(_history_url(scope=scope, brief=brief_filter, q=search_q, days=days_filter, subscribed=subscribed_only, run=prid), quote=True)}" '
                     f'data-run-select="{html.escape(prid, quote=True)}" '
                     f'aria-label="{html.escape(b.title + ": " + plabel, quote=True)}" '
                     f'title="{html.escape(plocal + " · " + plabel, quote=True)}"></a>'
                 )
             latest_rid = str(latest["run_id"])
             latest_href = _history_url(
-                scope=scope, brief=brief_filter, q=search_q, days=days_filter, run=latest_rid
+                scope=scope,
+                brief=brief_filter,
+                q=search_q,
+                days=days_filter,
+                subscribed=subscribed_only,
+                run=latest_rid,
             )
             gauge_cards.append(
                 '<div class="gauge-ribbon">'
@@ -1746,6 +1780,7 @@ def create_app(
             scope=scope,
             brief_slug=brief_filter or None,
             query=search_q or None,
+            subscribed_only=subscribed_only,
             since=since_iso,
             limit=page_size,
             offset=offset,
@@ -1781,12 +1816,27 @@ def create_app(
 
         # 3. Build Left Rail (Search + Brief Select + Scope Tabs + Day-grouped Items).
         brief_opts = ['<option value="">All briefs</option>']
-        for item in entries:
-            b = item["brief"]
-            sel = " selected" if b.slug == brief_filter else ""
+        sub_entries = [it for it in entries if it["sub_enabled"]]
+        other_entries = [it for it in entries if not it["sub_enabled"]]
+
+        def _brief_option(it: dict[str, Any]) -> str:
+            b_opt: BriefDefinition = it["brief"]
+            sel = " selected" if b_opt.slug == brief_filter else ""
+            return f'<option value="{html.escape(b_opt.slug, quote=True)}"{sel}>{html.escape(b_opt.title)}</option>'
+
+        if sub_entries and other_entries:
             brief_opts.append(
-                f'<option value="{html.escape(b.slug, quote=True)}"{sel}>{html.escape(b.title)}</option>'
+                '<optgroup label="Subscribed">'
+                + "".join(_brief_option(it) for it in sub_entries)
+                + "</optgroup>"
             )
+            brief_opts.append(
+                '<optgroup label="Other">'
+                + "".join(_brief_option(it) for it in other_entries)
+                + "</optgroup>"
+            )
+        else:
+            brief_opts.extend(_brief_option(it) for it in entries)
 
         scope_tabs: list[tuple[str, str, int]] = [
             ("digests", "Digests", counts["digests"]),
@@ -1796,7 +1846,7 @@ def create_app(
             scope_tabs.append(("issues", "Issues", counts["issues"]))
         scope_links = "".join(
             f'<a class="scope-pill{" active" if key == scope else ""}{" tone-bad" if key == "issues" and cnt > 0 else ""}" '
-            f'href="{html.escape(_history_url(scope=key, brief=brief_filter, q=search_q, days=days_filter), quote=True)}">'
+            f'href="{html.escape(_history_url(scope=key, brief=brief_filter, q=search_q, days=days_filter, subscribed=subscribed_only), quote=True)}">'
             f"{html.escape(lbl)}"
             + (f' <span class="scope-count">{cnt}</span>' if cnt > 0 else "")
             + "</a>"
@@ -1804,15 +1854,29 @@ def create_app(
         )
         days_links = "".join(
             f'<a class="days-pill{" active" if dval == days_filter else ""}" '
-            f'href="{html.escape(_history_url(scope=scope, brief=brief_filter, q=search_q, days=dval), quote=True)}">'
+            f'href="{html.escape(_history_url(scope=scope, brief=brief_filter, q=search_q, days=dval, subscribed=subscribed_only), quote=True)}">'
             f"{dlbl}</a>"
             for dval, dlbl in ((7, "7d"), (30, "30d"), (90, "90d"), (0, "All"))
+        )
+        sub_toggle_href = _history_url(
+            scope=scope,
+            brief=brief_filter,
+            q=search_q,
+            days=days_filter,
+            subscribed=not subscribed_only,
+        )
+        sub_toggle_link = (
+            f'<a class="days-pill days-pill-toggle{" active" if subscribed_only else ""}" '
+            f'href="{html.escape(sub_toggle_href, quote=True)}"'
+            + (' aria-pressed="true"' if subscribed_only else ' aria-pressed="false"')
+            + ">Subscribed only</a>"
         )
         days_hidden = (
             f'<input type="hidden" name="days" value="{days_filter}">' if days_filter else ""
         )
+        sub_hidden = '<input type="hidden" name="subscribed" value="1">' if subscribed_only else ""
         clear_q = (
-            f'<a class="clear-search" href="{html.escape(_history_url(scope=scope, brief=brief_filter, days=days_filter), quote=True)}" '
+            f'<a class="clear-search" href="{html.escape(_history_url(scope=scope, brief=brief_filter, days=days_filter, subscribed=subscribed_only), quote=True)}" '
             'aria-label="Clear search">×</a>'
             if search_q
             else ""
@@ -1823,6 +1887,7 @@ def create_app(
             '<input type="hidden" name="view" value="history">'
             f'<input type="hidden" name="scope" value="{html.escape(scope, quote=True)}">'
             f"{days_hidden}"
+            f"{sub_hidden}"
             '<div class="search-wrap">'
             f'<input type="search" name="q" value="{html.escape(search_q, quote=True)}" '
             'placeholder="Search reports, $tickers, topics…" aria-label="Search reports">'
@@ -1832,7 +1897,7 @@ def create_app(
             f'<select name="brief" class="brief-select" aria-label="Filter by brief" data-auto-submit="true">{"".join(brief_opts)}</select>'
             f'<div class="scope-pills" role="navigation" aria-label="Report scope">{scope_links}</div>'
             "</div>"
-            f'<div class="days-pills" role="navigation" aria-label="Time window">{days_links}</div>'
+            f'<div class="days-pills" role="navigation" aria-label="Time window and subscription filter">{days_links}{sub_toggle_link}</div>'
             "</form></div>"
         )
 
@@ -1864,13 +1929,18 @@ def create_app(
             ticker_html = ""
             if tickers:
                 tk_links = "".join(
-                    f'<a class="ticker-chip" href="{html.escape(_history_url(scope=scope, brief=brief_filter, q=tk, days=days_filter), quote=True)}">'
+                    f'<a class="ticker-chip" href="{html.escape(_history_url(scope=scope, brief=brief_filter, q=tk, days=days_filter, subscribed=subscribed_only), quote=True)}">'
                     f"{html.escape(tk)}</a>"
                     for tk in tickers
                 )
                 ticker_html = f'<div class="ticker-row">{tk_links}</div>'
             item_href = _history_url(
-                scope=scope, brief=brief_filter, q=search_q, days=days_filter, run=rid
+                scope=scope,
+                brief=brief_filter,
+                q=search_q,
+                days=days_filter,
+                subscribed=subscribed_only,
+                run=rid,
             )
             return (
                 f'<div class="history-item{" is-selected" if is_sel else ""}" data-run-id="{html.escape(rid, quote=True)}">'
@@ -1957,12 +2027,12 @@ def create_app(
         pager_html = ""
         if offset > 0 or has_more:
             prev_link = (
-                f'<a class="button secondary btn-sm" href="{html.escape(_history_url(scope=scope, brief=brief_filter, q=search_q, days=days_filter, offset=max(0, offset - page_size)), quote=True)}">← Newer</a>'
+                f'<a class="button secondary btn-sm" href="{html.escape(_history_url(scope=scope, brief=brief_filter, q=search_q, days=days_filter, subscribed=subscribed_only, offset=max(0, offset - page_size)), quote=True)}">← Newer</a>'
                 if offset > 0
                 else ""
             )
             next_link = (
-                f'<a class="button secondary btn-sm" href="{html.escape(_history_url(scope=scope, brief=brief_filter, q=search_q, days=days_filter, offset=offset + page_size), quote=True)}">Older reports →</a>'
+                f'<a class="button secondary btn-sm" href="{html.escape(_history_url(scope=scope, brief=brief_filter, q=search_q, days=days_filter, subscribed=subscribed_only, offset=offset + page_size), quote=True)}">Older reports →</a>'
                 if has_more
                 else ""
             )
@@ -2025,9 +2095,12 @@ def create_app(
                     " and has no rendered HTML report.</p></div></div>"
                 )
 
-            s_caveat_html, s_footer_chrome = _render_run_provenance_html(selected_run)
             s_brief_id = str(selected_run.get("brief_id") or "")
             s_brief_def = brief_by_id.get(s_brief_id)
+            s_caveat_html, s_footer_chrome = _render_run_provenance_html(
+                selected_run,
+                brief_slug=s_brief_def.slug if s_brief_def is not None else "",
+            )
             s_can_preview = s_brief_def is not None and not s_brief_def.is_external()
             s_fresh_btn = (
                 f'<button type="button" class="button secondary btn-xs" id="reader-fresh-preview" '
@@ -2044,10 +2117,16 @@ def create_app(
                 full_params.append(("q", search_q))
             if days_filter in {7, 30, 90}:
                 full_params.append(("days", str(days_filter)))
+            if subscribed_only:
+                full_params.append(("subscribed", "1"))
             full_qs = ("?" + urlencode(full_params)) if full_params else ""
             full_href = f"/connections/runs/{s_rid}{full_qs}"
             mobile_list_href = _history_url(
-                scope=scope, brief=brief_filter, q=search_q, days=days_filter
+                scope=scope,
+                brief=brief_filter,
+                q=search_q,
+                days=days_filter,
+                subscribed=subscribed_only,
             )
             filtered_brief = brief_by_slug.get(brief_filter) if brief_filter else None
             mobile_back_label = f"← {filtered_brief.title}" if filtered_brief else "← All reports"
@@ -2086,7 +2165,9 @@ def create_app(
 
         filtered_brief_obj = brief_by_slug.get(brief_filter) if brief_filter else None
         if filtered_brief_obj is not None:
-            clear_brief_href = _history_url(scope=scope, q=search_q, days=days_filter)
+            clear_brief_href = _history_url(
+                scope=scope, q=search_q, days=days_filter, subscribed=subscribed_only
+            )
             subtitle_html = (
                 '<div class="history-filter-bar">'
                 f'<span class="muted small">Showing: <b>{html.escape(filtered_brief_obj.title)}</b></span>'
@@ -2615,6 +2696,11 @@ def create_app(
         ret_scope = str(request.query_params.get("scope") or "").strip().lower()
         ret_brief = str(request.query_params.get("brief") or "").strip().lower()
         ret_q = str(request.query_params.get("q") or "").strip()
+        ret_subscribed = str(request.query_params.get("subscribed") or "").strip().lower() in {
+            "1",
+            "true",
+            "on",
+        }
         try:
             ret_days_raw = int(str(request.query_params.get("days") or "0"))
         except ValueError:
@@ -2627,6 +2713,7 @@ def create_app(
             brief=ret_brief if _SAFE_SLUG_RE.fullmatch(ret_brief) else "",
             q=ret_q[:120],
             days=ret_days,
+            subscribed=ret_subscribed,
         )
         if not run.get("rendered_html"):
             err_block = (
@@ -2703,7 +2790,9 @@ def create_app(
             if err_text and receipt_tone == "bad"
             else ""
         )
-        caveat_html, footer_chrome = _render_run_provenance_html(run)
+        caveat_html, footer_chrome = _render_run_provenance_html(
+            run, brief_slug=brief_def.slug if brief_def is not None else ""
+        )
         body = (
             '<div class="run-meta-bar">'
             f'<p class="muted small">{html.escape(" · ".join(meta_bits))}</p>'

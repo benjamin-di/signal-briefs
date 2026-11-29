@@ -602,3 +602,77 @@ async def test_mcp_and_web_source_parity(tmp_path: Path) -> None:
                     assert key in create_schema_str
     finally:
         person_context.reset(tok)
+
+
+@pytest.mark.asyncio
+async def test_mcp_multiterm_search_and_subscribed_only_parity(tmp_path: Path) -> None:
+    """MCP briefs_recent_reports and briefs_search_reports support multi-term AND and subscribed_only."""
+    settings, store, gauge_brief = _seed_store(tmp_path)
+    second = store.sync_curated_briefs(
+        [
+            gauge_brief,
+            BriefDefinition(
+                slug="semi-watch",
+                title="Semi Watch",
+                visibility=Visibility.CURATED,
+                archetype=Archetype.TOPIC,
+                sources=SourceSpec(
+                    kind="x_topics",
+                    queries=[TopicQuerySpec(key="semi", query="TSMC capex")],
+                ),
+            ),
+        ]
+    )[1]
+    r2 = store.claim_scheduled_run(second.id, "2026-11-28:slot_a")
+    assert r2 is not None
+    store.finish_run(
+        r2,
+        state="completed",
+        subject="Semi Watch — 2026-11-28",
+        rendered_md="TSMC Arizona fab ramps smoothly; 2027 capex guidance hiked.",
+        n_new=2,
+    )
+    # Alice subscribes only to `semi-watch`, not `compute-watch`.
+    store.upsert_subscription(second.id, "alice", enabled=True)
+
+    mcp = create_mcp(settings, store)
+    tok = person_context.set("alice")
+    try:
+        async with Client(mcp) as client:
+            all_reps = json.loads(
+                (await client.call_tool("briefs_recent_reports", {})).content[0].text
+            )
+            assert all_reps["count"] == 2
+
+            sub_reps = json.loads(
+                (await client.call_tool("briefs_recent_reports", {"subscribed_only": True}))
+                .content[0]
+                .text
+            )
+            assert sub_reps["count"] == 1
+            assert sub_reps["reports"][0]["brief_slug"] == "semi-watch"
+
+            # Multi-term AND search matches non-adjacent words ("TSMC" and "hiked").
+            multi = json.loads(
+                (await client.call_tool("briefs_search_reports", {"query": "TSMC hiked"}))
+                .content[0]
+                .text
+            )
+            assert multi["count"] == 1
+            assert multi["hits"][0]["brief_slug"] == "semi-watch"
+            assert "TSMC" in multi["hits"][0]["excerpt"]
+
+            # subscribed_only excludes unsubscribed compute-watch from search results.
+            unsub_hit = json.loads(
+                (
+                    await client.call_tool(
+                        "briefs_search_reports",
+                        {"query": "B200", "subscribed_only": True},
+                    )
+                )
+                .content[0]
+                .text
+            )
+            assert unsub_hit["count"] == 0
+    finally:
+        person_context.reset(tok)

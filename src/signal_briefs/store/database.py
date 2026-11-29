@@ -241,6 +241,23 @@ def _group_sql_clause(
     return f"({alias}.required_group = '' OR {alias}.required_group IN ({placeholders}))", groups
 
 
+_MAX_SEARCH_TERMS = 6
+
+
+def _search_terms_sql(query: str | None) -> tuple[list[str], list[Any]]:
+    """Split `query` on whitespace into up to 6 AND-ed case-insensitive LIKE clauses."""
+    terms = [t.lower() for t in (query or "").split() if t.strip()][:_MAX_SEARCH_TERMS]
+    clauses: list[str] = []
+    params: list[Any] = []
+    for term in terms:
+        needle = f"%{term}%"
+        clauses.append(
+            "(LOWER(r.subject) LIKE ? OR LOWER(COALESCE(r.rendered_md, '')) LIKE ? OR LOWER(COALESCE(r.brief_json, '')) LIKE ?)"
+        )
+        params.extend([needle, needle, needle])
+    return clauses, params
+
+
 def _date_bounds_sql(
     since: str | None,
     until: str | None,
@@ -1384,6 +1401,7 @@ class Store:
         brief_slug: str | None = None,
         include_previews: bool = False,
         issues_only: bool = False,
+        subscribed_only: bool = False,
         since: str | None = None,
         until: str | None = None,
         limit: int = 20,
@@ -1397,7 +1415,7 @@ class Store:
             grp_clause,
             "(r.recipient_sub IS NULL OR r.recipient_sub = ?)",
         ]
-        params: list[Any] = [person_sub, person_sub, *grp_params, person_sub]
+        params: list[Any] = [person_sub, person_sub, person_sub, *grp_params, person_sub]
         if not include_previews:
             clauses.append("r.trigger != 'preview'")
         else:
@@ -1405,6 +1423,8 @@ class Store:
             params.append(person_sub)
         if issues_only:
             clauses.append("(r.state = 'failed' OR d.state IN ('failed', 'possibly_sent'))")
+        if subscribed_only:
+            clauses.append("COALESCE(s.enabled, 0) = 1")
         if brief_slug:
             clauses.append("b.slug = ?")
             params.append(brief_slug.strip().lower())
@@ -1423,6 +1443,7 @@ class Store:
             FROM runs r
             JOIN briefs b ON b.id = r.brief_id
             LEFT JOIN deliveries d ON d.run_id = r.run_id AND d.person_sub = ?
+            LEFT JOIN subscriptions s ON s.brief_id = b.id AND s.person_sub = ?
             WHERE {" AND ".join(clauses)}
             ORDER BY r.created_at DESC, r.run_id DESC
             LIMIT ? OFFSET ?
@@ -1436,13 +1457,16 @@ class Store:
         query: str,
         *,
         brief_slug: str | None = None,
+        subscribed_only: bool = False,
         since: str | None = None,
         until: str | None = None,
         limit: int = 15,
         viewer_groups: frozenset[str] = frozenset(),
     ) -> list[dict[str, Any]]:
-        """Case-insensitive substring search across past report subjects, markdown, and JSON."""
-        needle = f"%{query.strip().lower()}%"
+        """Case-insensitive multi-term AND search across past report subjects, markdown, and JSON."""
+        search_clauses, search_params = _search_terms_sql(query)
+        if not search_clauses:
+            return []
         grp_clause, grp_params = _group_sql_clause(viewer_groups, alias="b")
         clauses = [
             "(b.visibility = 'curated' OR b.owner_sub = ?)",
@@ -1450,9 +1474,11 @@ class Store:
             "(r.recipient_sub IS NULL OR r.recipient_sub = ?)",
             "r.trigger != 'preview'",
             "r.state IN ('completed', 'quiet')",
-            "(LOWER(r.subject) LIKE ? OR LOWER(COALESCE(r.rendered_md, '')) LIKE ? OR LOWER(COALESCE(r.brief_json, '')) LIKE ?)",
+            *search_clauses,
         ]
-        params: list[Any] = [person_sub, *grp_params, person_sub, needle, needle, needle]
+        params: list[Any] = [person_sub, person_sub, *grp_params, person_sub, *search_params]
+        if subscribed_only:
+            clauses.append("COALESCE(s.enabled, 0) = 1")
         if brief_slug:
             clauses.append("b.slug = ?")
             params.append(brief_slug.strip().lower())
@@ -1466,6 +1492,7 @@ class Store:
                    r.n_new, r.created_at, r.rendered_md
             FROM runs r
             JOIN briefs b ON b.id = r.brief_id
+            LEFT JOIN subscriptions s ON s.brief_id = b.id AND s.person_sub = ?
             WHERE {" AND ".join(clauses)}
             ORDER BY r.created_at DESC
             LIMIT ?
@@ -2224,6 +2251,7 @@ class Store:
         scope: str = "digests",
         brief_slug: str | None = None,
         query: str | None = None,
+        subscribed_only: bool = False,
         since: str | None = None,
         until: str | None = None,
         limit: int = 40,
@@ -2249,16 +2277,14 @@ class Store:
             clauses.append("r.trigger != 'preview' AND d.id IS NOT NULL")
         else:
             clauses.append("r.trigger != 'preview'")
+        if subscribed_only:
+            clauses.append("COALESCE(s.enabled, 0) = 1")
         if brief_slug:
             clauses.append("b.slug = ?")
             params.append(brief_slug.strip().lower())
-        q_clean = (query or "").strip()
-        if q_clean:
-            needle = f"%{q_clean.lower()}%"
-            clauses.append(
-                "(LOWER(r.subject) LIKE ? OR LOWER(COALESCE(r.rendered_md, '')) LIKE ? OR LOWER(COALESCE(r.brief_json, '')) LIKE ?)"
-            )
-            params.extend([needle, needle, needle])
+        search_clauses, search_params = _search_terms_sql(query)
+        clauses.extend(search_clauses)
+        params.extend(search_params)
         date_clauses, date_params = _date_bounds_sql(since, until)
         clauses.extend(date_clauses)
         params.extend(date_params)
@@ -2321,6 +2347,8 @@ class Store:
         person_sub: str,
         *,
         brief_slug: str | None = None,
+        query: str | None = None,
+        subscribed_only: bool = False,
         since: str | None = None,
         until: str | None = None,
         viewer_groups: frozenset[str] = frozenset(),
@@ -2337,13 +2365,19 @@ class Store:
             person_sub,
             person_sub,
             person_sub,
+            person_sub,
             *grp_params,
             person_sub,
             person_sub,
         ]
+        if subscribed_only:
+            clauses.append("COALESCE(s.enabled, 0) = 1")
         if brief_slug:
             clauses.append("b.slug = ?")
             params.append(brief_slug.strip().lower())
+        search_clauses, search_params = _search_terms_sql(query)
+        clauses.extend(search_clauses)
+        params.extend(search_params)
         date_clauses, date_params = _date_bounds_sql(since, until)
         clauses.extend(date_clauses)
         params.extend(date_params)
@@ -2357,6 +2391,7 @@ class Store:
                 FROM runs r
                 JOIN briefs b ON b.id = r.brief_id
                 LEFT JOIN deliveries d ON d.run_id = r.run_id AND d.person_sub = ?
+                LEFT JOIN subscriptions s ON s.brief_id = b.id AND s.person_sub = ?
                 WHERE {" AND ".join(clauses)}
                 """,
                 params,

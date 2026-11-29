@@ -82,6 +82,7 @@ class PodcastAdapter:
         query: str | None,
         shows: list[str],
         window: DateWindow,
+        followed_by: str | None = None,
         limit: int = 30,
         max_summary_chars: int = 5000,
     ) -> SourceResult:
@@ -95,6 +96,8 @@ class PodcastAdapter:
             payload["shows"] = shows
         if query:
             payload["query"] = query
+        if followed_by and followed_by.strip():
+            payload["followed_by"] = followed_by.strip()
 
         try:
             resp = await client.post("/api/episodes/recent", json=payload)
@@ -108,9 +111,16 @@ class PodcastAdapter:
             err = body.get("error") or body.get("reason") if isinstance(body, dict) else "invalid"
             return SourceResult(key=key, error=f"podcast_error:{err}")
 
+        follow_fingerprint = str(body.get("follow_fingerprint") or "").strip()
         raw_eps = body.get("episodes")
         if not isinstance(raw_eps, list) or not raw_eps:
-            return SourceResult(key=key, summary="", items=[], error="no_results")
+            return SourceResult(
+                key=key,
+                summary="",
+                items=[],
+                error="no_results",
+                follow_fingerprint=follow_fingerprint,
+            )
 
         items: list[SourceItem] = []
         blocks: list[str] = []
@@ -147,8 +157,19 @@ class PodcastAdapter:
             blocks.append(block)
 
         if not items:
-            return SourceResult(key=key, summary="", items=[], error="no_results")
-        return SourceResult(key=key, summary="\n\n".join(blocks), items=items)
+            return SourceResult(
+                key=key,
+                summary="",
+                items=[],
+                error="no_results",
+                follow_fingerprint=follow_fingerprint,
+            )
+        return SourceResult(
+            key=key,
+            summary="\n\n".join(blocks),
+            items=items,
+            follow_fingerprint=follow_fingerprint,
+        )
 
     async def fetch(
         self,
@@ -157,7 +178,13 @@ class PodcastAdapter:
         *,
         owner_sub: str | None = None,
         owner_person_id: str | None = None,
+        followed_by: str | None = None,
     ) -> list[SourceResult]:
+        effective_followed_by = (
+            followed_by
+            if followed_by is not None
+            else (owner_person_id if (not spec.shows and owner_person_id) else None)
+        )
         async with self._client() as client:
             if not spec.queries:
                 return [
@@ -167,6 +194,7 @@ class PodcastAdapter:
                         query=None,
                         shows=spec.shows,
                         window=window,
+                        followed_by=effective_followed_by,
                     )
                 ]
             coros = [
@@ -176,16 +204,79 @@ class PodcastAdapter:
                     query=q.query,
                     shows=spec.shows,
                     window=window,
+                    followed_by=effective_followed_by,
                 )
                 for q in spec.queries
             ]
             return list(await asyncio.gather(*coros))
+
+    async def fetch_episode_followers(
+        self,
+        *,
+        feed_url: str,
+        show: str,
+    ) -> tuple[bool, set[str]]:
+        """Query `POST /api/episodes/followers` for who follows an episode's show.
+
+        Raises on HTTP/network/invalid response so callers fail closed.
+        """
+        payload = {"feed_url": feed_url, "show": show}
+        async with self._client() as client:
+            resp = await client.post("/api/episodes/followers", json=payload)
+            resp.raise_for_status()
+            body = resp.json()
+
+        if not isinstance(body, dict) or body.get("ok") is not True:
+            err = body.get("error") or body.get("reason") if isinstance(body, dict) else "invalid"
+            raise RuntimeError(f"podcast_followers_error:{err}")
+        follows_enabled = body.get("follows_enabled")
+        if not isinstance(follows_enabled, bool):
+            raise RuntimeError("podcast_followers_error:invalid_follows_enabled")
+        raw_followers = body.get("followers")
+        if not isinstance(raw_followers, list):
+            raise RuntimeError("podcast_followers_error:invalid_followers")
+        followers = {str(p).strip() for p in raw_followers if isinstance(p, str) and p.strip()}
+        return follows_enabled, followers
+
+    async def fetch_follow_summary(
+        self,
+        person_id: str | None = None,
+        *,
+        timeout_seconds: float = 3.0,
+    ) -> dict[str, Any] | None:
+        """Fetch `GET /api/follows/summary` with a short timeout; returns None on failure."""
+        if not self._settings.url and self._transport is None:
+            return None
+        params: dict[str, str] = {}
+        if person_id and person_id.strip():
+            params["person_id"] = person_id.strip()
+        headers: dict[str, str] = {}
+        if self._settings.bearer_token:
+            headers["Authorization"] = f"Bearer {self._settings.bearer_token}"
+        try:
+            async with httpx.AsyncClient(
+                base_url=(self._settings.url or "http://podcast.local").rstrip("/"),
+                timeout=timeout_seconds,
+                headers=headers,
+                follow_redirects=False,
+                transport=self._transport,
+            ) as client:
+                resp = await client.get("/api/follows/summary", params=params)
+                resp.raise_for_status()
+                body = resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("podcast.follow_summary_error err=%s", str(exc)[:160])
+            return None
+        if not isinstance(body, dict) or body.get("ok") is not True:
+            return None
+        return body
 
     async def fetch_delivered_episodes(
         self,
         spec: SourceSpec,
         window: DateWindow,
         *,
+        followed_by: str | None = None,
         limit: int = 30,
     ) -> list[dict[str, Any]]:
         """Lightweight poll for delivered episodes (metadata only, no summary text)."""
@@ -200,6 +291,8 @@ class PodcastAdapter:
             payload["shows"] = spec.shows
         if spec.queries:
             payload["query"] = spec.queries[0].query
+        if followed_by and followed_by.strip():
+            payload["followed_by"] = followed_by.strip()
 
         async with self._client() as client:
             resp = await client.post("/api/episodes/recent", json=payload)

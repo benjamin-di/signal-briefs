@@ -137,6 +137,7 @@ def filter_sources(
                 summary=filtered_summary,
                 items=kept_items,
                 error=res.error,
+                follow_fingerprint=res.follow_fingerprint,
             )
         )
         if not kept_items and (not res.error or res.error == "no_results"):

@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -16,6 +17,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qsl, urlencode, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import httpx
 from signin_window.connections import Suite, SuiteDirectory, badge
 from signin_window.oidc import BrowserAuth, OIDCConfig
 from starlette.applications import Starlette
@@ -29,7 +31,7 @@ from ..build_identity import BUILD
 from ..config import Settings
 from ..engine.footer import parse_footer, parse_producer, prepare_iframe_html
 from ..engine.render import render_external_shell
-from ..mcp_server import create_mcp, groups_context, person_context
+from ..mcp_server import create_mcp, groups_context, person_context, person_id_context
 from ..models import (
     NEWSCLIP_PROVIDER_GROUPS,
     SOURCE_KIND_META,
@@ -48,6 +50,7 @@ from ..models import (
     TopicQuerySpec,
     Visibility,
     is_pause_active,
+    is_safe_http_url,
 )
 from ..store import PermissionDeniedError, QuotaExceededError, Store, StoreError
 from .ui import (
@@ -549,6 +552,7 @@ def create_app(
     store: Store,
     *,
     identity_override: IdentityProvider | None = None,
+    podcast_transport: httpx.AsyncBaseTransport | None = None,
 ) -> Starlette:
     """Build the Connections Starlette application.
 
@@ -777,7 +781,52 @@ def create_app(
             parts.append("Weekdays")
         return " · ".join(p for p in parts if p)
 
-    def _render_briefs_view(person: dict[str, Any], viewer_groups: frozenset[str]) -> str:
+    _podcast_summary_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
+
+    async def _fetch_podcast_follow_summary(person_id: str) -> dict[str, Any] | None:
+        if not settings.podcast.url and podcast_transport is None:
+            return None
+        clean_pid = person_id.strip()
+        cache_key = clean_pid or "__anon__"
+        now_mono = time.monotonic()
+        if podcast_transport is None and cache_key in _podcast_summary_cache:
+            expires_at, cached = _podcast_summary_cache[cache_key]
+            if now_mono < expires_at:
+                return cached
+        params: dict[str, str] = {"person_id": clean_pid} if clean_pid else {}
+        headers: dict[str, str] = {}
+        if settings.podcast.bearer_token:
+            headers["Authorization"] = f"Bearer {settings.podcast.bearer_token}"
+        result: dict[str, Any] | None = None
+        try:
+            async with httpx.AsyncClient(
+                base_url=(settings.podcast.url or "http://podcast.local").rstrip("/"),
+                timeout=2.0,
+                headers=headers,
+                follow_redirects=False,
+                transport=podcast_transport,
+            ) as client:
+                resp = await client.get("/api/follows/summary", params=params)
+                resp.raise_for_status()
+                body = resp.json()
+            if (
+                isinstance(body, dict)
+                and body.get("ok") is True
+                and body.get("follows_enabled") is True
+            ):
+                result = body
+        except (httpx.HTTPError, ValueError) as exc:
+            _LOGGER.warning("podcast.follow_summary_ui_error err=%s", str(exc)[:160])
+        if podcast_transport is None:
+            _podcast_summary_cache[cache_key] = (now_mono + 15.0, result)
+        return result
+
+    def _render_briefs_view(
+        person: dict[str, Any],
+        viewer_groups: frozenset[str],
+        *,
+        podcast_follow_summary: dict[str, Any] | None = None,
+    ) -> str:
         sub = str(person["subject"])
         tz = str(person["timezone"] or "UTC")
         raw_email = str(person["email"] or "").strip()
@@ -1179,12 +1228,55 @@ def create_app(
                 + "</div></form></div></details>"
             )
 
+            follow_pill_html = ""
+            if (
+                b.visibility == Visibility.CURATED
+                and b.primary_source.kind == "podcast"
+                and podcast_follow_summary is not None
+                and podcast_follow_summary.get("follows_enabled") is True
+            ):
+                total_library = int(podcast_follow_summary.get("total_library") or 0)
+                viewer_pid = str(person.get("person_id") or "").strip()
+                raw_by_person = podcast_follow_summary.get("by_person")
+                pinfo = (
+                    raw_by_person.get(viewer_pid)
+                    if (viewer_pid and isinstance(raw_by_person, dict))
+                    else None
+                )
+                followed_count = (
+                    int(pinfo.get("followed_count") or 0) if isinstance(pinfo, dict) else 0
+                )
+                raw_pod_url = str(
+                    podcast_follow_summary.get("podcasts_url") or settings.podcast.public_url or ""
+                ).strip()
+                pod_link = (
+                    f' · <a href="{html.escape(raw_pod_url, quote=True)}" '
+                    'target="_blank" rel="noopener noreferrer">Manage podcasts ↗</a>'
+                    if is_safe_http_url(raw_pod_url)
+                    else ""
+                )
+                if followed_count > 0:
+                    follow_pill_html = (
+                        '<div class="signal-follow-bar">'
+                        f'<span class="badge neutral signal-follow-pill">'
+                        f"Following {followed_count} of {total_library} shows{pod_link}</span>"
+                        "</div>"
+                    )
+                else:
+                    follow_pill_html = (
+                        '<div class="signal-follow-bar">'
+                        f'<span class="badge warn signal-follow-pill">'
+                        f"Following 0 of {total_library} shows — won't email until you follow a show{pod_link}</span>"
+                        "</div>"
+                    )
+
             return (
                 f'<article class="signal-row{" is-off" if is_off_group else ""}" id="brief-{html.escape(b.slug, quote=True)}">'
                 '<div class="signal-row-head">'
                 f"{main_block}"
                 f'<div class="signal-aside">{"".join(aside_bits)}</div>'
                 "</div>"
+                f"{follow_pill_html}"
                 '<div class="preview-slot" aria-live="polite" hidden></div>'
                 f"{options_drawer}"
                 "</article>"
@@ -2311,11 +2403,18 @@ def create_app(
                     "/?view=briefs", status_code=303, headers={"Cache-Control": "no-store"}
                 )
             )
+        podcast_follow_summary = await _fetch_podcast_follow_summary(
+            str(person.get("person_id") or "")
+        )
         return _finish_home(
             _hub_html(
                 hub_page(
                     "Briefs",
-                    _render_briefs_view(person, viewer_groups),
+                    _render_briefs_view(
+                        person,
+                        viewer_groups,
+                        podcast_follow_summary=podcast_follow_summary,
+                    ),
                     active_view="briefs",
                     account_label=account_label,
                     suite=current_suite,
@@ -3503,6 +3602,8 @@ def create_app(
                 resp = JSONResponse({"error": "missing X-Fleet-Subject"}, status_code=400)
                 await resp(scope, receive, send)
                 return
+            person_hdr_name = settings.serve.mcp_person_header.strip().lower()
+            person_id_val = hdrs.get(person_hdr_name, "").strip() if person_hdr_name else ""
             groups_hdr_name = settings.serve.mcp_groups_header.strip().lower()
             group_tokens: set[str] = set()
             if groups_hdr_name:
@@ -3514,11 +3615,13 @@ def create_app(
                                 group_tokens.add(cleaned)
             parsed_groups = frozenset(group_tokens)
             tok = person_context.set(subject)
+            ptok = person_id_context.set(person_id_val)
             gtok = groups_context.set(parsed_groups)
             try:
                 await mcp_asgi(dict(scope, path="/mcp"), receive, send)
             finally:
                 groups_context.reset(gtok)
+                person_id_context.reset(ptok)
                 person_context.reset(tok)
 
         mcp_guarded = _guarded_mcp

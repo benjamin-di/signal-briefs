@@ -292,6 +292,9 @@ details.suite-switch { position: relative; border: 0; margin: 0; padding: 0; }
 }
 
 .inline-form { display: inline-flex; margin: 0; }
+.signal-follow-bar { margin-top: .45rem; }
+.signal-follow-pill { display: inline-flex; align-items: center; gap: .25rem; flex-wrap: wrap; }
+.signal-follow-pill a { color: inherit; font-weight: 600; text-decoration: underline; }
 
 /* Workspace shell & navigation */
 .app-shell {

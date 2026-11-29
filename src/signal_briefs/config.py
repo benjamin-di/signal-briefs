@@ -25,6 +25,7 @@ class ServeSettings:
     allowed_hosts: tuple[str, ...] = ("localhost", "127.0.0.1")
     mcp_bearer_token: str = ""
     mcp_groups_header: str = "X-Fleet-Groups"
+    mcp_person_header: str = "X-Fleet-Person"
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,7 @@ class NewsclipSettings:
 class PodcastSettings:
     url: str = ""
     bearer_token: str = ""
+    public_url: str = ""
     timeout_seconds: float = 30.0
 
 
@@ -149,6 +151,8 @@ def load_settings(config_path: Path | None = None) -> Settings:
         mcp_bearer_token=os.environ.get("SIGNAL_BRIEFS_MCP_BEARER_TOKEN", "").strip(),
         mcp_groups_header=os.environ.get("SIGNAL_BRIEFS_MCP_GROUPS_HEADER", "").strip()
         or str(serve_raw.get("mcp_groups_header", "X-Fleet-Groups")),
+        mcp_person_header=os.environ.get("SIGNAL_BRIEFS_MCP_PERSON_HEADER", "").strip()
+        or str(serve_raw.get("mcp_person_header", "X-Fleet-Person")),
     )
 
     oidc_raw = raw.get("oidc", {})
@@ -192,6 +196,8 @@ def load_settings(config_path: Path | None = None) -> Settings:
         url=os.environ.get("SIGNAL_BRIEFS_PODCAST_URL", "").strip() or str(pod_raw.get("url", "")),
         bearer_token=os.environ.get("SIGNAL_BRIEFS_PODCAST_BEARER", "").strip()
         or _read_secret_file(os.environ.get("SIGNAL_BRIEFS_PODCAST_TOKEN_FILE", "").strip()),
+        public_url=os.environ.get("SIGNAL_BRIEFS_PODCAST_PUBLIC_URL", "").strip()
+        or str(pod_raw.get("public_url", "")),
         timeout_seconds=float(pod_raw.get("timeout_seconds", 30.0)),
     )
 

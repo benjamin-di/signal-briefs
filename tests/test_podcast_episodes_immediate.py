@@ -230,6 +230,11 @@ async def test_immediate_worker_watermark_fanout_dedup_resend_and_preview(tmp_pa
                     "episodes": recent_episodes,
                 },
             )
+        if request.url.path == "/api/episodes/followers":
+            return httpx.Response(
+                200,
+                json={"ok": True, "follows_enabled": False, "followers": [], "matched_feed_id": ""},
+            )
         if request.url.path == "/api/episodes/envelope":
             env = envelopes.get(body["guid"])
             if env is None:

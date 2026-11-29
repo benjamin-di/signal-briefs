@@ -36,6 +36,9 @@ from .store import PermissionDeniedError, QuotaExceededError, Store, StoreError
 person_context: contextvars.ContextVar[str] = contextvars.ContextVar(
     "signal_briefs_person", default="local"
 )
+person_id_context: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "signal_briefs_person_id", default=""
+)
 groups_context: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
     "signal_briefs_groups", default=frozenset()
 )
@@ -159,8 +162,10 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         sub = person_context.get()
         if not sub:
             raise ToolError("Unauthenticated caller.")
-        if store.get_person(sub) is None:
-            store.upsert_person(sub)
+        pid = person_id_context.get().strip()
+        existing = store.get_person(sub)
+        if existing is None or (pid and str(existing.get("person_id") or "").strip() != pid):
+            store.upsert_person(sub, person_id=pid)
         return sub
 
     @server.tool(

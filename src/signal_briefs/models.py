@@ -351,6 +351,7 @@ class SourceResult(BaseModel):
     summary: str = ""
     items: list[SourceItem] = Field(default_factory=list)
     error: str | None = None
+    follow_fingerprint: str = ""
 
     @property
     def item_keys(self) -> list[str]:

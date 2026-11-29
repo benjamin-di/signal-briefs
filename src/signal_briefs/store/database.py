@@ -116,10 +116,6 @@ CREATE TABLE IF NOT EXISTS runs (
     FOREIGN KEY (brief_id) REFERENCES briefs(id) ON DELETE CASCADE
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_scheduled_slot
-    ON runs (brief_id, slot_key)
-    WHERE trigger = 'scheduled';
-
 CREATE INDEX IF NOT EXISTS idx_runs_brief_created
     ON runs (brief_id, created_at DESC);
 
@@ -403,6 +399,16 @@ class Store:
                     except sqlite3.OperationalError as exc:
                         if "duplicate column name" not in str(exc).lower():
                             raise
+                idx_row = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_runs_scheduled_slot'"
+                ).fetchone()
+                if idx_row is not None and "recipient_sub" not in str(idx_row[0] or "").lower():
+                    conn.execute("DROP INDEX idx_runs_scheduled_slot")
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_scheduled_slot "
+                    "ON runs (brief_id, slot_key, COALESCE(recipient_sub, '')) "
+                    "WHERE trigger = 'scheduled'"
+                )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_runs_recipient_created "
                     "ON runs (recipient_sub, created_at DESC)"
@@ -924,7 +930,7 @@ class Store:
         with self.connect() as conn:
             rows = conn.execute(
                 """
-                SELECT s.*, p.email, p.timezone, p.global_pause_until, p.display_name
+                SELECT s.*, p.email, p.timezone, p.global_pause_until, p.display_name, p.person_id
                 FROM subscriptions s
                 JOIN people p ON p.subject = s.person_sub
                 WHERE s.brief_id = ? AND s.enabled = 1 AND p.active = 1
@@ -950,31 +956,87 @@ class Store:
             ).fetchone()
             return run is not None
 
-    def load_seen_keys(self, brief_id: str, lookback_days: int) -> set[str]:
+    def load_seen_keys(
+        self,
+        brief_id: str,
+        lookback_days: int,
+        *,
+        scope_prefix: str = "",
+    ) -> set[str]:
         cutoff = (datetime.now(timezone.utc) - timedelta(days=lookback_days)).isoformat()
         with self.connect() as conn:
             rows = conn.execute(
                 "SELECT item_key FROM seen_items WHERE brief_id = ? AND first_seen_at >= ?",
                 (brief_id, cutoff),
             ).fetchall()
-            return {r["item_key"] for r in rows}
+            if not scope_prefix:
+                return {
+                    str(r["item_key"]) for r in rows if not str(r["item_key"]).startswith("sub:")
+                }
+            plen = len(scope_prefix)
+            return {
+                str(r["item_key"])[plen:]
+                for r in rows
+                if str(r["item_key"]).startswith(scope_prefix)
+            }
 
     def record_seen_keys(
-        self, brief_id: str, item_keys: list[str], *, prune_older_than_days: int = 30
+        self,
+        brief_id: str,
+        item_keys: list[str],
+        *,
+        prune_older_than_days: int = 30,
+        scope_prefix: str = "",
     ) -> None:
         now = _now_iso()
         prune_cutoff = (
             datetime.now(timezone.utc) - timedelta(days=prune_older_than_days)
         ).isoformat()
+        stored_keys = [f"{scope_prefix}{k}" for k in item_keys] if scope_prefix else list(item_keys)
         with self.connect(immediate=True) as conn:
             conn.executemany(
                 "INSERT OR IGNORE INTO seen_items (brief_id, item_key, first_seen_at) VALUES (?, ?, ?)",
-                [(brief_id, k, now) for k in item_keys],
+                [(brief_id, k, now) for k in stored_keys],
             )
             conn.execute(
                 "DELETE FROM seen_items WHERE brief_id = ? AND first_seen_at < ?",
                 (brief_id, prune_cutoff),
             )
+
+    def seed_person_seen_from_brief(self, brief_id: str, person_sub: str) -> int:
+        """One-time migration copying legacy brief-level seen_items into a subscriber's scope."""
+        meta_key = f"seen_seeded:{brief_id}:{person_sub}"
+        scope_prefix = f"sub:{person_sub}:"
+        with self.connect(immediate=True) as conn:
+            already = conn.execute(
+                "SELECT 1 FROM meta WHERE key = ?",
+                (meta_key,),
+            ).fetchone()
+            if already is not None:
+                return 0
+            legacy_rows = conn.execute(
+                """
+                SELECT item_key, first_seen_at
+                FROM seen_items
+                WHERE brief_id = ? AND item_key NOT LIKE 'sub:%'
+                """,
+                (brief_id,),
+            ).fetchall()
+            copied = 0
+            if legacy_rows:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO seen_items (brief_id, item_key, first_seen_at) VALUES (?, ?, ?)",
+                    [
+                        (brief_id, f"{scope_prefix}{r['item_key']}", r["first_seen_at"])
+                        for r in legacy_rows
+                    ],
+                )
+                copied = len(legacy_rows)
+            conn.execute(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
+                (meta_key, _now_iso()),
+            )
+            return copied
 
     def update_source_health(
         self,
@@ -1043,7 +1105,13 @@ class Store:
 
     # ---------- Runs, Preview Queue, Deliveries & Gauge History -----------
 
-    def claim_scheduled_run(self, brief_id: str, slot_key: str) -> str | None:
+    def claim_scheduled_run(
+        self,
+        brief_id: str,
+        slot_key: str,
+        *,
+        recipient_sub: str | None = None,
+    ) -> str | None:
         """Atomically claim a scheduled slot; returns run_id or None if already claimed."""
         run_id = uuid.uuid4().hex[:12]
         now = _now_iso()
@@ -1051,10 +1119,12 @@ class Store:
             try:
                 conn.execute(
                     """
-                    INSERT INTO runs (run_id, brief_id, slot_key, trigger, state, created_at)
-                    VALUES (?, ?, ?, 'scheduled', 'running', ?)
+                    INSERT INTO runs (
+                        run_id, brief_id, slot_key, trigger, recipient_sub, state, created_at
+                    )
+                    VALUES (?, ?, ?, 'scheduled', ?, 'running', ?)
                     """,
-                    (run_id, brief_id, slot_key, now),
+                    (run_id, brief_id, slot_key, recipient_sub, now),
                 )
             except sqlite3.IntegrityError:
                 return None

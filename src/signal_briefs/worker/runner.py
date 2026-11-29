@@ -51,6 +51,7 @@ from ..models import (
     RunFooter,
     SourceSpec,
     TopicBrief,
+    Visibility,
 )
 from ..sources import PodcastAdapter, SourceRegistry, default_registry, filter_sources
 from ..store import Store
@@ -230,11 +231,19 @@ class BriefWorker:
         producer: ProducerIdentity | dict[str, Any] | str | None = None,
         footer: RunFooter | dict[str, Any] | str | None = None,
         generated_at: str = "",
+        allowed_person_ids: set[str] | None = None,
+        only_person_sub: str | None = None,
     ) -> None:
         subscribers = self.store.active_subscribers(brief.id)
         eff_gen = generated_at or now_utc.isoformat()
         for sub in subscribers:
             person_sub = str(sub["person_sub"])
+            if only_person_sub is not None and person_sub != only_person_sub:
+                continue
+            if allowed_person_ids is not None:
+                pid = str(sub.get("person_id") or "").strip()
+                if not pid or pid not in allowed_person_ids:
+                    continue
             recipient = str(sub["email"])
             recipient_tz = str(sub.get("timezone") or "UTC")
             delivery_key = f"{run_id}:{person_sub}"
@@ -327,11 +336,14 @@ class BriefWorker:
         run_id: str,
         now_utc: datetime,
         preview: bool,
+        followed_by: str | None = None,
     ) -> dict[str, Any]:
         adapter = self._podcast_adapter()
         spec = brief.primary_source
         window = _window_for_spec(spec, brief, now_utc)
-        episodes = await adapter.fetch_delivered_episodes(spec, window, limit=10)
+        episodes = await adapter.fetch_delivered_episodes(
+            spec, window, followed_by=followed_by, limit=10
+        )
         if not episodes:
             self.store.finish_run(
                 run_id,
@@ -421,7 +433,15 @@ class BriefWorker:
         adapter = self._podcast_adapter()
         spec = brief.primary_source
         window = _window_for_spec(spec, brief, now_utc)
-        episodes = await adapter.fetch_delivered_episodes(spec, window, limit=30)
+        personal_followed_by: str | None = None
+        if brief.visibility == Visibility.PERSONAL and not spec.shows and brief.owner_sub:
+            person_row = self.store.get_person(brief.owner_sub)
+            if person_row:
+                pid = str(person_row.get("person_id") or "").strip()
+                personal_followed_by = pid or None
+        episodes = await adapter.fetch_delivered_episodes(
+            spec, window, followed_by=personal_followed_by, limit=30
+        )
         if not episodes:
             return 0
 
@@ -446,6 +466,23 @@ class BriefWorker:
                 if used + 1 > self.settings.quotas.daily_source_call_budget:
                     logger.warning("passthrough.quota_exceeded brief=%s", brief.slug)
                     break
+            allowed_person_ids: set[str] | None = None
+            if brief.visibility == Visibility.CURATED:
+                try:
+                    follows_enabled, followers = await adapter.fetch_episode_followers(
+                        feed_url=ep["feed_url"],
+                        show=ep["show"],
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "passthrough.followers_lookup_failed brief=%s show=%s err=%s; failing closed",
+                        brief.slug,
+                        ep["show"],
+                        str(exc)[:160],
+                    )
+                    break
+                if follows_enabled:
+                    allowed_person_ids = followers
             slot_key = f"item:{ep['item_key']}"
             run_id = self.store.claim_scheduled_run(brief.id, slot_key)
             if run_id is None:
@@ -520,6 +557,7 @@ class BriefWorker:
                     producer=ep_producer,
                     footer=ep_footer,
                     generated_at=now_utc.isoformat(),
+                    allowed_person_ids=allowed_person_ids,
                 )
                 delivered += 1
             except Exception as exc:  # noqa: BLE001
@@ -536,11 +574,19 @@ class BriefWorker:
         now_utc: datetime,
         preview: bool = False,
         slot_key_name: str = "slot_b",
+        recipient_sub: str | None = None,
+        followed_by: str | None = None,
+        seen_scope_prefix: str = "",
+        synth_cache: dict[tuple[str, tuple[str, ...]], tuple[AnyBrief, str, int]] | None = None,
     ) -> dict[str, Any]:
         """Run retrieval -> filter -> tool-free synth -> citation verify -> render -> deliver."""
         if brief.schedule.mode == "immediate":
             return await self._execute_immediate_preview(
-                brief, run_id=run_id, now_utc=now_utc, preview=preview
+                brief,
+                run_id=run_id,
+                now_utc=now_utc,
+                preview=preview,
+                followed_by=followed_by,
             )
         logger.info(
             "run.start run_id=%s brief=%s label=%s preview=%s sources=%s",
@@ -554,9 +600,11 @@ class BriefWorker:
         yesterday = (now_utc.date() - timedelta(days=1)).isoformat()
         window = DateWindow(from_date=yesterday, to_date=today)
 
-        seen_keys = self.store.load_seen_keys(brief.id, brief.lookback_days)
-        owner_person_id: str | None = None
-        if brief.owner_sub:
+        seen_keys = self.store.load_seen_keys(
+            brief.id, brief.lookback_days, scope_prefix=seen_scope_prefix
+        )
+        owner_person_id: str | None = followed_by
+        if owner_person_id is None and brief.owner_sub:
             person_row = self.store.get_person(brief.owner_sub)
             if person_row:
                 pid = str(person_row.get("person_id") or "").strip()
@@ -567,6 +615,7 @@ class BriefWorker:
             owner_sub=brief.owner_sub,
             owner_person_id=owner_person_id,
         )
+        follow_fp = next((r.follow_fingerprint for r in raw_results if r.follow_fingerprint), "")
         filtered = filter_sources(raw_results, seen_keys)
         preview_recent = False
         if preview and filtered.n_new == 0 and any(r.items for r in raw_results):
@@ -600,31 +649,41 @@ class BriefWorker:
             verified = _quiet_brief(brief, filtered)
             model_used = "quiet-short-circuit"
         else:
-            sys_prompt, user_prompt = build_synthesis_prompts(
-                brief,
-                filtered,
-                label=label,
-                today=today,
-                window=window,
-                n_seen=len(seen_keys),
+            cache_key = (
+                (follow_fp, tuple(sorted(filtered.new_item_keys)))
+                if synth_cache is not None
+                else None
             )
-            schema_cls = BRIEF_SCHEMA_BY_ARCHETYPE[brief.archetype]
-            raw_brief, model_used, _repaired = await self.llm.complete_json(
-                system_prompt=sys_prompt,
-                user_prompt=user_prompt,
-                schema=schema_cls,
-            )
-            before_cites = _count_citations(raw_brief)
-            verified = verify_citations(raw_brief, filtered.allowed_urls)
-            dropped_citations = max(0, before_cites - _count_citations(verified))
-            verified = verified.model_copy(update={"n_new": filtered.n_new})
-            if dropped_citations:
-                logger.warning(
-                    "run.citations_dropped run_id=%s brief=%s dropped=%d",
-                    run_id,
-                    brief.slug,
-                    dropped_citations,
+            if cache_key is not None and synth_cache is not None and cache_key in synth_cache:
+                verified, model_used, dropped_citations = synth_cache[cache_key]
+            else:
+                sys_prompt, user_prompt = build_synthesis_prompts(
+                    brief,
+                    filtered,
+                    label=label,
+                    today=today,
+                    window=window,
+                    n_seen=len(seen_keys),
                 )
+                schema_cls = BRIEF_SCHEMA_BY_ARCHETYPE[brief.archetype]
+                raw_brief, model_used, _repaired = await self.llm.complete_json(
+                    system_prompt=sys_prompt,
+                    user_prompt=user_prompt,
+                    schema=schema_cls,
+                )
+                before_cites = _count_citations(raw_brief)
+                verified = verify_citations(raw_brief, filtered.allowed_urls)
+                dropped_citations = max(0, before_cites - _count_citations(verified))
+                verified = verified.model_copy(update={"n_new": filtered.n_new})
+                if dropped_citations:
+                    logger.warning(
+                        "run.citations_dropped run_id=%s brief=%s dropped=%d",
+                        run_id,
+                        brief.slug,
+                        dropped_citations,
+                    )
+                if cache_key is not None and synth_cache is not None:
+                    synth_cache[cache_key] = (verified, model_used, dropped_citations)
 
         subject = render_subject(brief, verified, label=effective_label, today=today)
         html_body = render_email_html(
@@ -698,7 +757,9 @@ class BriefWorker:
 
         # Persist seen keys before attempting any mail delivery so uncertain sends never replay posts.
         if filtered.new_item_keys:
-            self.store.record_seen_keys(brief.id, filtered.new_item_keys)
+            self.store.record_seen_keys(
+                brief.id, filtered.new_item_keys, scope_prefix=seen_scope_prefix
+            )
 
         # Fan out email to all eligible subscribers with durable send-intent per subscriber.
         await self._deliver_to_subscribers(
@@ -712,6 +773,7 @@ class BriefWorker:
             producer=native_producer,
             footer=native_footer,
             generated_at=now_utc.isoformat(),
+            only_person_sub=recipient_sub,
         )
 
         if brief.archive_target and self.settings.archive_root:
@@ -751,6 +813,7 @@ class BriefWorker:
             self.store.finish_run(job["run_id"], state="failed", error="brief not found")
             return True
         requester = job.get("requested_by")
+        requester_person_id: str | None = None
         if requester:
             used = self.store.daily_source_calls_used(str(requester))
             if used + brief.estimated_calls() > self.settings.quotas.daily_source_call_budget:
@@ -760,6 +823,18 @@ class BriefWorker:
                     error="daily source call budget exceeded",
                 )
                 return True
+            person_row = self.store.get_person(str(requester))
+            if person_row:
+                pid = str(person_row.get("person_id") or "").strip()
+                requester_person_id = pid or None
+        preview_followed_by: str | None = (
+            requester_person_id
+            if (
+                brief.visibility == Visibility.CURATED
+                and any(s.kind == "podcast" for s in brief.sources)
+            )
+            else None
+        )
         try:
             await self.execute_brief_run(
                 brief,
@@ -767,6 +842,7 @@ class BriefWorker:
                 label="PREVIEW",
                 now_utc=datetime.now(timezone.utc),
                 preview=True,
+                followed_by=preview_followed_by,
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception("preview.failed run_id=%s", job["run_id"])
@@ -869,7 +945,64 @@ class BriefWorker:
                 except Exception:  # noqa: BLE001
                     logger.exception("passthrough.poll_failed brief=%s", brief.slug)
                 continue
-            for slot, slot_key, _local_dt in due_slots_for_brief(brief, now):
+            due = due_slots_for_brief(brief, now)
+            if not due:
+                continue
+            if brief.visibility == Visibility.CURATED and any(
+                s.kind == "podcast" for s in brief.sources
+            ):
+                follow_summary = await self._podcast_adapter().fetch_follow_summary()
+                if follow_summary is not None and follow_summary.get("follows_enabled") is True:
+                    raw_by_person = follow_summary.get("by_person")
+                    by_person: dict[str, Any] = (
+                        raw_by_person if isinstance(raw_by_person, dict) else {}
+                    )
+                    subscribers = self.store.active_subscribers(brief.id)
+                    for slot, slot_key, _local_dt in due:
+                        synth_cache: dict[
+                            tuple[str, tuple[str, ...]], tuple[AnyBrief, str, int]
+                        ] = {}
+                        for sub in subscribers:
+                            person_sub = str(sub["person_sub"])
+                            person_id = str(sub.get("person_id") or "").strip()
+                            if not person_id:
+                                continue
+                            pinfo = by_person.get(person_id)
+                            if (
+                                not isinstance(pinfo, dict)
+                                or int(pinfo.get("followed_count") or 0) <= 0
+                            ):
+                                continue
+                            self.store.seed_person_seen_from_brief(brief.id, person_sub)
+                            run_id = self.store.claim_scheduled_run(
+                                brief.id, slot_key, recipient_sub=person_sub
+                            )
+                            if run_id is None:
+                                continue
+                            try:
+                                await self.execute_brief_run(
+                                    brief,
+                                    run_id=run_id,
+                                    label=slot.label,
+                                    now_utc=now,
+                                    preview=False,
+                                    slot_key_name=slot.key,
+                                    recipient_sub=person_sub,
+                                    followed_by=person_id,
+                                    seen_scope_prefix=f"sub:{person_sub}:",
+                                    synth_cache=synth_cache,
+                                )
+                                ran += 1
+                            except Exception as exc:  # noqa: BLE001
+                                logger.exception(
+                                    "scheduled.failed brief=%s run_id=%s recipient=%s",
+                                    brief.slug,
+                                    run_id,
+                                    person_sub,
+                                )
+                                self.store.finish_run(run_id, state="failed", error=str(exc))
+                    continue
+            for slot, slot_key, _local_dt in due:
                 run_id = self.store.claim_scheduled_run(brief.id, slot_key)
                 if run_id is None:
                     continue

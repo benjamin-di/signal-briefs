@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.27.1] - 2026-11-29
+
+### Fixed
+
+- Set `Referrer-Policy: same-origin` on hub HTML pages so browser form `POST` submissions (Create brief, Save changes, Delete brief) send the real same-origin `Origin` header instead of `Origin: null`.
+- Render the personal-brief Delete `<form>` outside the main Brief editor `<form>` so clicking **Delete brief** posts to `/connections/briefs/<id>/delete` instead of submitting the outer update form.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `0.27.0`; no SQLite schema or configuration changes.
+
 ## [0.27.0] - 2026-11-29
 
 ### Added

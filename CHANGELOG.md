@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.24.0] - 2026-11-29
+
+### Added
+
+- Source-first 3-step Multi-Source Composer on `/?view=new` and `/?view=edit` supporting 1–5 combined sources (`newsclip`, `xai_web`, `podcast`, `x_topics`, `x_handles`), Paywalled vs. Open Newsclip provider toggle chips, structured repeating query rows, live query/handle/call-budget bar, `lookback_days` and gauge controls, starter recipes, and **Create & run preview**.
+- Source-aware AI Brief Builder with source selector pills (`Auto` or any subset of adapters), multi-source `BuilderDraft.sources` list support, additive `builder_jobs.preferred_sources_json` column, and per-source query discipline (short keyword queries for Newsclip, optional AND-matched keywords for Podcasts).
+- MCP parity updates: `briefs_create` derives source/provider guidance from shared `SOURCE_KIND_META` and `NEWSCLIP_PROVIDER_GROUPS` and accepts `run_preview=True`; `briefs_settings` exposes `quotas` and `person_id_present`.
+
+### Upgrade
+
+- Action required: None. Additive SQLite column `builder_jobs.preferred_sources_json` with default `'[]'`; flat-field form POSTs and single-object `BuilderDraft.sources` remain backward-compatible.
+- Rollback: Compatible with `0.23.0` (verified with `make rollback-check`).
+
 ## [0.23.0] - 2026-11-29
 
 ### Changed

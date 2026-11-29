@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.28.0] - 2026-11-29
+
+### Added
+
+- Persist `X-Fleet-Person` on MCP calls (`_guarded_mcp`) and select `p.person_id` in `Store.active_subscribers()` so per-person source adapters resolve subscribers cleanly.
+- Filter curated `podcast-episodes` fan-out via fail-closed `POST /api/episodes/followers` without writing `suppressed` rows for unfollowed shows (keeping `scope=emailed` clean).
+- Run curated `podcast-daily` per subscriber (`recipient_sub` at `claim_scheduled_run()` insert time, migrated unique index `(brief_id, slot_key, COALESCE(recipient_sub, ''))`, scoped `seen_items` seeded from legacy brief-level `seen_items`, and in-tick LLM synthesis cache keyed by `follow_fingerprint`), failing closed when follow state is unavailable.
+- Scope manual runs and live previews on curated podcast briefs and empty-`shows` personal podcast briefs to the caller's followed shows, and render a `Following N of M shows` pill linking to Podcasts on curated podcast brief cards.
+
+### Upgrade
+
+- Action required: None (`idx_runs_scheduled_slot` migrates automatically on startup; existing `podcast-daily` subscribers inherit legacy `seen_items` on first per-person tick).
+- Rollback: Compatible with `0.27.1`; `runs` and `seen_items` remain readable by prior versions.
+
 ## [0.27.1] - 2026-11-29
 
 ### Fixed

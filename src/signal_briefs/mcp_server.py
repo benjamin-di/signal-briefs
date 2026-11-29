@@ -546,6 +546,7 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         focus: Annotated[str, Field(max_length=1000)] = "",
         signal_bar: Annotated[str, Field(max_length=600)] = "",
         noise_filter: Annotated[str, Field(max_length=600)] = "",
+        jargon_audience: Annotated[str, Field(max_length=400)] = "",
         timezone_name: Annotated[
             str, Field(description="IANA timezone, e.g. Europe/Berlin")
         ] = "UTC",
@@ -643,6 +644,7 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                 "focus": focus.strip() or ed_defaults.focus,
                 "signal_bar": signal_bar.strip() or ed_defaults.signal_bar,
                 "noise_filter": noise_filter.strip() or ed_defaults.noise_filter,
+                "jargon_audience": jargon_audience.strip() or ed_defaults.jargon_audience,
             }
             if gauge_labels is not None:
                 if len(gauge_labels) != 3:
@@ -713,6 +715,11 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
     def briefs_update(
         slug: Annotated[str, Field(description="Slug of your personal brief")],
         title: Annotated[str | None, Field()] = None,
+        description: Annotated[str | None, Field(max_length=400)] = None,
+        archetype: Annotated[
+            Literal["people_themes", "gauge", "topic"] | None,
+            Field(description="Optional replacement brief archetype"),
+        ] = None,
         sources: Annotated[
             list[dict[str, Any]] | None,
             Field(description="Optional replacement list of 1-5 SourceSpec objects"),
@@ -724,6 +731,7 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         focus: Annotated[str | None, Field()] = None,
         signal_bar: Annotated[str | None, Field()] = None,
         noise_filter: Annotated[str | None, Field()] = None,
+        jargon_audience: Annotated[str | None, Field(max_length=400)] = None,
         timezone_name: Annotated[str | None, Field()] = None,
         fire_hours: Annotated[list[int] | None, Field()] = None,
         slots: Annotated[list[dict[str, Any]] | None, Field()] = None,
@@ -769,6 +777,9 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                 "noise_filter": noise_filter.strip()
                 if noise_filter is not None
                 else existing.editorial.noise_filter,
+                "jargon_audience": jargon_audience.strip()
+                if jargon_audience is not None
+                else existing.editorial.jargon_audience,
             }
             if gauge_labels is not None:
                 if len(gauge_labels) != 3:
@@ -848,6 +859,12 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                 {
                     **existing.model_dump(),
                     "title": title.strip() if title is not None else existing.title,
+                    "description": (
+                        description.strip() if description is not None else existing.description
+                    ),
+                    "archetype": (
+                        Archetype(archetype) if archetype is not None else existing.archetype
+                    ),
                     "sources": [s.model_dump() for s in new_sources],
                     "editorial": new_editorial.model_dump(),
                     "schedule": new_schedule.model_dump(),

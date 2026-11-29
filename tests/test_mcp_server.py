@@ -524,14 +524,16 @@ async def test_mcp_and_web_source_parity(tmp_path: Path) -> None:
             assert st["quotas"]["max_handles_per_brief"] == settings.quotas.max_handles_per_brief
             assert st["person_id_present"] is False
 
-            # 2. briefs_create supports run_preview=True and returns preview_run_id.
+            # 2. briefs_create supports run_preview=True and jargon_audience, and returns preview_run_id.
             created = json.loads(
                 (
                     await client.call_tool(
                         "briefs_create",
                         {
                             "title": "MCP Parity Multi",
+                            "description": "Initial desc",
                             "archetype": "topic",
+                            "jargon_audience": "Semiconductor analysts; skip DRAM/GPU.",
                             "sources": [
                                 {
                                     "kind": "newsclip",
@@ -551,14 +553,45 @@ async def test_mcp_and_web_source_parity(tmp_path: Path) -> None:
                 .text
             )
             assert created["ok"] is True
+            assert created["brief"]["editorial"]["jargon_audience"] == (
+                "Semiconductor analysts; skip DRAM/GPU."
+            )
             assert created.get("preview_run_id")
             assert store.get_run(created["preview_run_id"], viewer_sub="alice") is not None
+
+            # 2b. briefs_update supports description, archetype, and jargon_audience (100% Web UI parity).
+            updated = json.loads(
+                (
+                    await client.call_tool(
+                        "briefs_update",
+                        {
+                            "slug": created["brief"]["slug"],
+                            "description": "Updated gauge desc",
+                            "archetype": "gauge",
+                            "jargon_audience": "Generalist investors; decode CoWoS and HBM4.",
+                        },
+                    )
+                )
+                .content[0]
+                .text
+            )
+            assert updated["ok"] is True
+            assert updated["brief"]["description"] == "Updated gauge desc"
+            assert updated["brief"]["archetype"] == "gauge"
+            assert updated["brief"]["editorial"]["jargon_audience"] == (
+                "Generalist investors; decode CoWoS and HBM4."
+            )
 
             # 3. Every personal_allowed source kind in SOURCE_KIND_META is advertised on
             #    both /?view=new and briefs_create tool schema, and all Newsclip providers match.
             new_html = web_client.get("/?view=new", headers={"X-Test-Sub": "alice"}).text
             tools = {t.name: t for t in await client.list_tools()}
             create_schema_str = json.dumps(tools["briefs_create"].input_schema)
+            update_props = set((tools["briefs_update"].input_schema or {}).get("properties", {}))
+            create_props = set((tools["briefs_create"].input_schema or {}).get("properties", {}))
+            for field_name in ("jargon_audience", "description", "archetype"):
+                assert field_name in create_props
+                assert field_name in update_props
             for kind, meta in SOURCE_KIND_META.items():
                 if meta.get("personal_allowed"):
                     assert f'data-source-tile="{kind}"' in new_html

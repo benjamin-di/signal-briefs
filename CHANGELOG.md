@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.25.1] - 2026-11-29
+
+### Fixed
+
+- Fixed mobile horizontal overflow on form grids (`.row-2`, `.row-3`) and `<select>` / checkbox fields inside narrow cards (such as Podcast delivery mode in the Briefs composer) by using `minmax(0, 1fr)` grid tracks and `min-width: 0` / `width: 100%` on form fields and selects.
+
+### Upgrade
+
+- Action required: none
+- Rollback: Compatible with `0.25.0`.
+
 ## [0.25.0] - 2026-11-29
 
 ### Changed

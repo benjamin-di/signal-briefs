@@ -7,7 +7,6 @@ from typing import Any
 
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
 
-from ..build_identity import BUILD
 from ..models import (
     AnyBrief,
     BriefCitation,
@@ -137,7 +136,6 @@ def render_email_html(
         n_sources=n_sources,
         model=model,
         run_id=run_id,
-        footer_line=BUILD.email_footer(),
     )
 
 

@@ -11,6 +11,7 @@ from typing import Any
 
 import httpx
 
+from ..build_identity import BUILD
 from ..config import Settings
 from ..delivery import (
     DeliverySink,
@@ -28,6 +29,7 @@ from ..engine import (
     render_subject,
     verify_citations,
 )
+from ..engine.footer import build_native_footer, compose_email_html
 from ..llm import LLMClient
 from ..models import (
     AnyBrief,
@@ -565,6 +567,14 @@ class BriefWorker:
         gauge_dir = verified.gauge.direction if isinstance(verified, GaugeBrief) else None
         is_quiet = filtered.n_new == 0 or not _has_verified_content(verified)
 
+        native_producer = BUILD.as_dict()
+        native_footer = build_native_footer(
+            verified,
+            n_new=filtered.n_new,
+            n_seen=len(seen_keys),
+            n_sources=source_calls,
+            model=model_used,
+        )
         self.store.finish_run(
             run_id,
             state="quiet" if is_quiet else "completed",
@@ -578,6 +588,8 @@ class BriefWorker:
             n_dropped=filtered.n_dropped,
             source_calls=source_calls,
             synth_provider=model_used,
+            producer_json=json.dumps(native_producer),
+            footer_json=native_footer.model_dump_json(),
         )
         logger.info(
             "run.done run_id=%s brief=%s state=%s n_new=%d n_dropped=%d dropped_cites=%d model=%s",
@@ -601,12 +613,20 @@ class BriefWorker:
         if filtered.new_item_keys:
             self.store.record_seen_keys(brief.id, filtered.new_item_keys)
 
+        email_html = compose_email_html(
+            html_body,
+            run_id=run_id,
+            public_url=self.settings.serve.public_url,
+            producer=native_producer,
+            footer=native_footer,
+        )
+
         # Fan out email to all eligible subscribers with durable send-intent per subscriber.
         await self._deliver_to_subscribers(
             brief,
             run_id=run_id,
             subject=subject,
-            html_body=html_body,
+            html_body=email_html,
             slot_key_name=slot_key_name,
             now_utc=now_utc,
             is_quiet=is_quiet,
@@ -838,7 +858,13 @@ class BriefWorker:
             send_kwargs: dict[str, Any] = {
                 "to": str(row["recipient_email"]),
                 "subject": str(run["subject"]),
-                "html_body": str(run["rendered_html"]),
+                "html_body": compose_email_html(
+                    str(run["rendered_html"]),
+                    run_id=run_id,
+                    public_url=self.settings.serve.public_url,
+                    producer=run.get("producer_json"),
+                    footer=run.get("footer_json"),
+                ),
                 "delivery_key": delivery_key,
             }
             if attachments:
@@ -921,7 +947,13 @@ class BriefWorker:
         send_kwargs: dict[str, Any] = {
             "to": str(row["recipient_email"]),
             "subject": str(row["subject"]),
-            "html_body": str(row["rendered_html"] or ""),
+            "html_body": compose_email_html(
+                str(row["rendered_html"] or ""),
+                run_id=str(row["run_id"]),
+                public_url=self.settings.serve.public_url,
+                producer=row.get("producer_json"),
+                footer=row.get("footer_json"),
+            ),
             "delivery_key": delivery_key,
         }
         if attachments:
@@ -999,7 +1031,13 @@ class BriefWorker:
         send_kwargs: dict[str, Any] = {
             "to": str(row["recipient_email"]),
             "subject": str(row["subject"]),
-            "html_body": str(row["rendered_html"] or ""),
+            "html_body": compose_email_html(
+                str(row["rendered_html"] or ""),
+                run_id=str(row["run_id"]),
+                public_url=self.settings.serve.public_url,
+                producer=row.get("producer_json"),
+                footer=row.get("footer_json"),
+            ),
             "delivery_key": delivery_key,
         }
         if attachments:

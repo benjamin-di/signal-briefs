@@ -568,7 +568,7 @@ def test_run_view_serves_isolated_styled_content_endpoint(tmp_path: Path) -> Non
     # Iframe points to dedicated /content endpoint instead of srcdoc (which inherits parent CSP).
     assert f'src="/connections/runs/{run_id}/content"' in page.text
     assert "srcdoc=" not in page.text
-    assert 'sandbox=""' in page.text
+    assert 'sandbox="allow-popups allow-popups-to-escape-sandbox"' in page.text
 
     # Dedicated /content endpoint serves the rendered HTML with email-safe CSP allowing inline styles.
     content = client.get(f"/connections/runs/{run_id}/content", headers=alice_headers)

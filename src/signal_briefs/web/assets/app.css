@@ -1093,6 +1093,29 @@ details.immediate-group[open] > summary::after { content: "▴"; }
 .run-meta-bar p { margin: 0; }
 .run-meta-badges { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
 
+.reader-caveat { margin: 0 0 .5rem; padding: .5rem .8rem; font-size: .85rem; }
+.reader-caveat p { margin: 0; }
+.reader-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: .4rem 1rem;
+  padding: .55rem .85rem;
+  border-top: 1px solid var(--line);
+  font-size: .8rem;
+  color: var(--faint);
+}
+.reader-footer-links { display: flex; flex-wrap: wrap; gap: .35rem; align-items: center; }
+.reader-footer-links a { color: var(--accent); text-decoration: none; font-weight: 500; }
+.reader-footer-links a:hover { text-decoration: underline; }
+details.run-provenance { border: 0; margin: 0; padding: 0; }
+details.run-provenance summary { font-size: inherit; font-weight: 400; padding: 0; color: inherit; cursor: pointer; }
+.run-provenance-body { margin-top: .4rem; display: grid; gap: .25rem; }
+.prov-row { display: flex; flex-wrap: wrap; gap: .35rem .75rem; align-items: baseline; }
+.prov-row > span:first-child { font-weight: 600; color: var(--muted); min-width: 6.5rem; }
+.prov-row code { user-select: all; overflow-wrap: anywhere; font-size: .78rem; }
+
 @media (max-width: 959px) {
   .history-workspace { grid-template-columns: 1fr; }
   .history-rail { max-height: none; min-height: 0; }

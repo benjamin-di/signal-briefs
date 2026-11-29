@@ -60,9 +60,5 @@
 {% if not brief.top_signal and not brief.themes and not active_authors %}
 <p class="muted" style="color:#62676f;"><em>Quiet window. No new substantive posts since the last run.</em></p>
 {% endif %}
-<p class="muted rule" style="color:#62676f;font-size:12px;border-top:1px solid #dce1e5;padding-top:12px;margin:20px 0 0 0;">
-{% if quiet_authors %}Quiet: {% for a in quiet_authors %}@{{ a.author }}{% if not loop.last %}, {% endif %}{% endfor %}<br>{% endif %}
-<em>Failed sources: {{ brief.failed_sources|join(', ') if brief.failed_sources else 'none' }}. Model: {{ model }}. Run: {{ run_id }}.</em><br>
-{{ footer_line }}
-</p>
+<!-- BRIEFS_FOOTER -->
 </td></tr></table></body></html>

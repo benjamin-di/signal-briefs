@@ -108,6 +108,8 @@ CREATE TABLE IF NOT EXISTS runs (
     n_dropped INTEGER NOT NULL DEFAULT 0,
     source_calls INTEGER NOT NULL DEFAULT 0,
     synth_provider TEXT NOT NULL DEFAULT '',
+    producer_json TEXT,
+    footer_json TEXT,
     error TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     finished_at TEXT,
@@ -303,12 +305,17 @@ class Store:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 cols = {row[1] for row in conn.execute("PRAGMA table_info(runs)").fetchall()}
-                if "recipient_sub" not in cols:
-                    try:
-                        conn.execute("ALTER TABLE runs ADD COLUMN recipient_sub TEXT")
-                    except sqlite3.OperationalError as exc:
-                        if "duplicate column name" not in str(exc).lower():
-                            raise
+                for col_name, col_ddl in (
+                    ("recipient_sub", "ALTER TABLE runs ADD COLUMN recipient_sub TEXT"),
+                    ("producer_json", "ALTER TABLE runs ADD COLUMN producer_json TEXT"),
+                    ("footer_json", "ALTER TABLE runs ADD COLUMN footer_json TEXT"),
+                ):
+                    if col_name not in cols:
+                        try:
+                            conn.execute(col_ddl)
+                        except sqlite3.OperationalError as exc:
+                            if "duplicate column name" not in str(exc).lower():
+                                raise
                 people_cols = {
                     row[1] for row in conn.execute("PRAGMA table_info(people)").fetchall()
                 }
@@ -1134,6 +1141,8 @@ class Store:
         n_dropped: int = 0,
         source_calls: int = 0,
         synth_provider: str = "",
+        producer_json: str | None = None,
+        footer_json: str | None = None,
         error: str = "",
     ) -> None:
         now = _now_iso()
@@ -1144,7 +1153,7 @@ class Store:
                 SET state = ?, subject = ?, brief_json = ?, rendered_html = ?,
                     rendered_md = ?, gauge_state = ?, gauge_direction = ?,
                     n_new = ?, n_dropped = ?, source_calls = ?, synth_provider = ?,
-                    error = ?, finished_at = ?
+                    producer_json = ?, footer_json = ?, error = ?, finished_at = ?
                 WHERE run_id = ?
                 """,
                 (
@@ -1159,6 +1168,8 @@ class Store:
                     n_dropped,
                     source_calls,
                     synth_provider,
+                    producer_json,
+                    footer_json,
                     error[:500],
                     now,
                     run_id,
@@ -1741,6 +1752,8 @@ class Store:
         enforce_gating: bool = True,
         now_utc: datetime | None = None,
         attachments: list[MailAttachment] | None = None,
+        producer_json: str | None = None,
+        footer_json: str | None = None,
     ) -> dict[str, Any]:
         """Idempotently store a per-person external brief run and gate/enqueue mail."""
         clean_sub = person_sub.strip()
@@ -1799,8 +1812,9 @@ class Store:
                 INSERT INTO runs (
                     run_id, brief_id, slot_key, trigger, requested_by, recipient_sub,
                     state, subject, rendered_html, rendered_md,
-                    n_new, n_dropped, source_calls, synth_provider, created_at, finished_at
-                ) VALUES (?, ?, ?, 'scheduled', NULL, ?, 'completed', ?, ?, ?, ?, 0, 0, ?, ?, ?)
+                    n_new, n_dropped, source_calls, synth_provider,
+                    producer_json, footer_json, created_at, finished_at
+                ) VALUES (?, ?, ?, 'scheduled', NULL, ?, 'completed', ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -1812,6 +1826,8 @@ class Store:
                     rendered_md,
                     max(0, int(n_new)),
                     synth_provider,
+                    producer_json,
+                    footer_json,
                     now,
                     now,
                 ),
@@ -2005,7 +2021,7 @@ class Store:
             row = conn.execute(
                 """
                 SELECT d.id, d.run_id, d.person_sub, d.recipient_email, d.delivery_key,
-                       r.subject, r.rendered_html
+                       r.subject, r.rendered_html, r.producer_json, r.footer_json
                 FROM deliveries d
                 JOIN runs r ON r.run_id = d.run_id
                 WHERE d.state = 'pending' AND r.synth_provider = 'external'
@@ -2210,7 +2226,8 @@ class Store:
                    b.archetype, b.schedule_json, r.slot_key, r.trigger,
                    r.state AS run_state, r.subject, r.brief_json, r.rendered_md,
                    CASE WHEN r.rendered_html IS NOT NULL AND r.rendered_html != '' THEN 1 ELSE 0 END AS has_html,
-                   r.gauge_state, r.gauge_direction, r.n_new, r.error AS run_error,
+                   r.gauge_state, r.gauge_direction, r.n_new, r.synth_provider,
+                   r.producer_json, r.footer_json, r.error AS run_error,
                    r.created_at, r.finished_at,
                    d.state AS delivery_state, d.recipient_email, d.error AS delivery_error, d.sent_at,
                    s.enabled AS sub_enabled
@@ -2498,7 +2515,7 @@ class Store:
                 """
                 SELECT d.id, d.run_id, d.person_sub, d.recipient_email, d.delivery_key,
                        d.retry_count, r.subject, r.rendered_html, r.synth_provider,
-                       r.brief_id, r.brief_json
+                       r.brief_id, r.brief_json, r.producer_json, r.footer_json
                 FROM deliveries d
                 JOIN runs r ON r.run_id = d.run_id
                 WHERE d.state = 'failed'

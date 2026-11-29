@@ -964,7 +964,7 @@ def test_external_sample_preview_api_viewer_gating_and_fallback(tmp_path: Path) 
     viewer = alice_client.get(f"/connections/briefs/{pn.id}/sample")
     assert viewer.status_code == 200
     assert "Sample preview" in viewer.text
-    assert 'sandbox=""' in viewer.text
+    assert 'sandbox="allow-popups allow-popups-to-escape-sandbox"' in viewer.text
     assert f"/connections/briefs/{pn.id}/sample/content" in viewer.text
     content = alice_client.get(f"/connections/briefs/{pn.id}/sample/content")
     assert content.status_code == 200

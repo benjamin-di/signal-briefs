@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.21.0] - 2026-11-29
+
+### Changed
+
+- Native brief email templates (`email_topic`, `email_gauge`, `email_people`) now use the `<!-- BRIEFS_FOOTER -->` slot and omit `Failed queries: none.` noise on healthy runs.
+
+### Added
+
+- Canonical 3-band email footer composition at delivery time (`engine/footer.py`): conditional coverage caveat, action links (`View in Briefs`, `Brief settings`, optional domain links), and compact producer version + 8-char source revision + run ID.
+- Optional structured `producer` and `footer` metadata on `POST /internal/external/{slug}/publish`, persisted immutably in `runs.producer_json` and `runs.footer_json` across delivery retries.
+- Native History (`/?view=history`) and `/connections/runs/{run_id}` provenance/diagnostics chrome outside the sandboxed iframe, with expandable full 40-char source revision, diagnostics, and external links.
+- External article/source links inside the History iframe now open in new tabs (`sandbox="allow-popups allow-popups-to-escape-sandbox"` + `<base target="_blank">`) while keeping `HUB_CSP` strict.
+
+### Upgrade
+
+- Action required: None. Additive nullable `producer_json` and `footer_json` columns are added automatically on startup.
+- Rollback: Compatible with `0.20.0`; older builds ignore the two nullable `runs` columns.
+
 ## [0.20.0] - 2026-11-29
 
 ### Added

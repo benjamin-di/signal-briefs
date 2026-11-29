@@ -698,3 +698,77 @@ def subscriber_should_receive(
         return False, "weekend_paused"
 
     return True, ""
+
+
+_REV_RE = re.compile(r"^(?:[0-9a-fA-F]{7,64}|unknown)$")
+
+
+class ProducerIdentity(BaseModel):
+    """Immutable build identity of the service that composed a brief run."""
+
+    service: str = Field(..., min_length=1, max_length=80)
+    version: str = Field(..., min_length=1, max_length=40)
+    source_revision: str = Field(default="unknown", min_length=1, max_length=64)
+
+    @field_validator("service", "version")
+    @classmethod
+    def _clean_text(cls, v: str) -> str:
+        s = " ".join(v.strip().split())
+        if not s:
+            raise ValueError("must be non-empty")
+        return s
+
+    @field_validator("source_revision")
+    @classmethod
+    def _validate_rev(cls, v: str) -> str:
+        s = v.strip()
+        if not s:
+            return "unknown"
+        if not _REV_RE.fullmatch(s):
+            raise ValueError(f"invalid source_revision: {v!r}")
+        return s.lower()
+
+    @property
+    def short_revision(self) -> str:
+        return self.source_revision[:8] if self.source_revision != "unknown" else "unknown"
+
+
+class FooterLink(BaseModel):
+    """Optional domain action link rendered in the email footer and History chrome."""
+
+    label: str = Field(..., min_length=1, max_length=40)
+    url: str = Field(..., min_length=8, max_length=500)
+
+    @field_validator("label")
+    @classmethod
+    def _clean_label(cls, v: str) -> str:
+        s = " ".join(v.strip().split())
+        if not s:
+            raise ValueError("link label must be non-empty")
+        return s
+
+    @field_validator("url")
+    @classmethod
+    def _validate_url(cls, v: str) -> str:
+        raw = v.strip()
+        if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw):
+            raise ValueError("link url must not contain whitespace or control characters")
+        parsed = urlparse(raw)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("link url must be an http(s) URL")
+        return raw
+
+
+class RunFooter(BaseModel):
+    """Structured footer & diagnostics metadata attached to a brief run."""
+
+    scope_summary: str = Field(default="", max_length=200)
+    coverage_note: str = Field(default="", max_length=600)
+    model: str = Field(default="", max_length=80)
+    extra_links: list[FooterLink] = Field(default_factory=list, max_length=3)
+    diagnostics: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("scope_summary", "coverage_note", "model")
+    @classmethod
+    def _clean_opt(cls, v: str) -> str:
+        return " ".join(v.strip().split())

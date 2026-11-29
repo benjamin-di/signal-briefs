@@ -53,8 +53,5 @@
 {% for j in brief.jargon %}<li style="margin-bottom:4px;"><b>{{ j.term }}</b> — {{ j.definition }}</li>{% endfor %}
 </ul>
 {% endif %}
-<p class="muted rule" style="color:#62676f;font-size:12px;border-top:1px solid #dce1e5;padding-top:12px;margin:20px 0 0 0;">
-<em>Failed queries: {{ brief.failed_sources|join(', ') if brief.failed_sources else 'none' }}. Model: {{ model }}. Run: {{ run_id }}.</em><br>
-{{ footer_line }}
-</p>
+<!-- BRIEFS_FOOTER -->
 </td></tr></table></body></html>

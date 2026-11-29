@@ -310,7 +310,9 @@
     const receiptEl = document.getElementById("reader-receipt");
     const retryEl = document.getElementById("reader-retry");
     const errSlot = document.getElementById("reader-error-slot");
+    const caveatSlot = document.getElementById("reader-caveat-slot");
     const attSlot = document.getElementById("reader-attachments");
+    const footerSlot = document.getElementById("reader-footer-slot");
     const fullLink = document.getElementById("reader-full");
     const prevBtn = document.getElementById("reader-prev");
     const nextBtn = document.getElementById("reader-next");
@@ -424,6 +426,98 @@
             attSlot.replaceChildren();
             attSlot.hidden = true;
           }
+        }
+        const prov = data.provenance || null;
+        if (caveatSlot) {
+          if (prov?.coverage_note) {
+            const box = document.createElement("div");
+            box.className = "callout warn reader-caveat";
+            const p = document.createElement("p");
+            const strong = document.createElement("strong");
+            strong.textContent = "Coverage note: ";
+            p.append(strong, document.createTextNode(prov.coverage_note));
+            box.append(p);
+            caveatSlot.replaceChildren(box);
+          } else {
+            caveatSlot.replaceChildren();
+          }
+        }
+        if (footerSlot && prov) {
+          const wrap = document.createElement("div");
+          wrap.className = "reader-footer";
+          const left = document.createElement("div");
+          left.className = "reader-footer-left";
+          const bits = [];
+          if (prov.producer) {
+            const rev = prov.producer.short_revision;
+            const revPart = rev && rev !== "unknown" ? ` (${rev})` : "";
+            bits.push(`${prov.producer.service} ${prov.producer.version}${revPart}`);
+          }
+          if (prov.model) bits.push(prov.model);
+          if (prov.run_id) bits.push(`run ${prov.run_id}`);
+          const summaryText = bits.length ? bits.join(" · ") : "Run metadata";
+          const detailRows = [];
+          if (prov.producer?.source_revision) {
+            detailRows.push(["Source revision", prov.producer.source_revision, true]);
+          }
+          if (prov.scope_summary) {
+            detailRows.push(["Scope", prov.scope_summary, false]);
+          }
+          if (prov.diagnostics && typeof prov.diagnostics === "object") {
+            const entries = Object.entries(prov.diagnostics);
+            if (entries.length) {
+              detailRows.push([
+                "Diagnostics",
+                entries.map(([k, v]) => `${k}=${v}`).join(" · "),
+                true,
+              ]);
+            }
+          }
+          if (detailRows.length) {
+            const det = document.createElement("details");
+            det.className = "run-provenance";
+            const sum = document.createElement("summary");
+            sum.textContent = summaryText;
+            const body = document.createElement("div");
+            body.className = "run-provenance-body";
+            for (const [label, val, isCode] of detailRows) {
+              const row = document.createElement("div");
+              row.className = "prov-row";
+              const lbl = document.createElement("span");
+              lbl.textContent = label;
+              const valEl = document.createElement(isCode ? "code" : "span");
+              valEl.textContent = String(val);
+              row.append(lbl, valEl);
+              body.append(row);
+            }
+            det.append(sum, body);
+            left.append(det);
+          } else {
+            const span = document.createElement("span");
+            span.className = "muted small";
+            span.textContent = summaryText;
+            left.append(span);
+          }
+
+          const right = document.createElement("div");
+          right.className = "reader-footer-links";
+          const settingsLink = document.createElement("a");
+          settingsLink.setAttribute("href", "/?view=briefs");
+          settingsLink.textContent = "Brief settings";
+          right.append(settingsLink);
+          const extraLinks = Array.isArray(prov.extra_links) ? prov.extra_links : [];
+          for (const item of extraLinks) {
+            if (!item?.url || !item?.label) continue;
+            right.append(document.createTextNode(" · "));
+            const a = document.createElement("a");
+            a.setAttribute("href", item.url);
+            a.setAttribute("target", "_blank");
+            a.setAttribute("rel", "noopener noreferrer");
+            a.textContent = `${item.label} ↗`;
+            right.append(a);
+          }
+          wrap.append(left, right);
+          footerSlot.replaceChildren(wrap);
         }
         if (!data.has_html && frameEl && emptyEl) {
           frameEl.hidden = true;

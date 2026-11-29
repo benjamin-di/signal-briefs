@@ -27,6 +27,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from ..build_identity import BUILD
 from ..config import Settings
+from ..engine.footer import parse_footer, parse_producer, prepare_iframe_html
 from ..mcp_server import create_mcp, groups_context, person_context
 from ..models import (
     SOURCE_KIND_META,
@@ -35,6 +36,8 @@ from ..models import (
     DayPattern,
     EditorialConfig,
     MailAttachment,
+    ProducerIdentity,
+    RunFooter,
     ScheduleConfig,
     ScheduleSlot,
     SlotMode,
@@ -53,6 +56,109 @@ from .ui import (
     render_hour_select,
     render_timezone_select,
 )
+
+_BRIEF_IFRAME_SANDBOX = "allow-popups allow-popups-to-escape-sandbox"
+
+
+def _serialize_run_provenance(run: dict[str, Any]) -> dict[str, Any]:
+    producer = parse_producer(run.get("producer_json"))
+    footer = parse_footer(run.get("footer_json"))
+    raw_synth = str(run.get("synth_provider") or "").strip()
+    fallback_model = (
+        raw_synth if raw_synth not in {"", "external", "podcast-digest-passthrough"} else ""
+    )
+    return {
+        "run_id": str(run.get("run_id") or ""),
+        "producer": (
+            {
+                "service": producer.service,
+                "version": producer.version,
+                "source_revision": producer.source_revision,
+                "short_revision": producer.short_revision,
+            }
+            if producer is not None
+            else None
+        ),
+        "scope_summary": footer.scope_summary if footer else "",
+        "coverage_note": footer.coverage_note if footer else "",
+        "model": (footer.model if footer else "") or fallback_model,
+        "extra_links": (
+            [{"label": link.label, "url": link.url} for link in footer.extra_links]
+            if footer
+            else []
+        ),
+        "diagnostics": footer.diagnostics if footer else {},
+    }
+
+
+def _render_run_provenance_html(run: dict[str, Any]) -> tuple[str, str]:
+    """Return `(caveat_html, footer_chrome_html)` rendered natively outside the iframe."""
+    prov = _serialize_run_provenance(run)
+    coverage_note = str(prov["coverage_note"] or "").strip()
+    caveat_html = (
+        '<div class="callout warn reader-caveat">'
+        f"<p><strong>Coverage note:</strong> {html.escape(coverage_note)}</p></div>"
+        if coverage_note
+        else ""
+    )
+
+    summary_bits: list[str] = []
+    prod = prov["producer"]
+    if isinstance(prod, dict):
+        rev = str(prod.get("short_revision") or "")
+        rev_part = f" ({rev})" if rev and rev != "unknown" else ""
+        summary_bits.append(f"{prod['service']} {prod['version']}{rev_part}")
+    if prov["model"]:
+        summary_bits.append(str(prov["model"]))
+    if prov["run_id"]:
+        summary_bits.append(f"run {prov['run_id']}")
+
+    detail_rows: list[str] = []
+    if isinstance(prod, dict):
+        detail_rows.append(
+            f'<div class="prov-row"><span>Source revision</span>'
+            f"<code>{html.escape(str(prod['source_revision']))}</code></div>"
+        )
+    if prov["scope_summary"]:
+        detail_rows.append(
+            f'<div class="prov-row"><span>Scope</span>'
+            f"<span>{html.escape(str(prov['scope_summary']))}</span></div>"
+        )
+    diagnostics = prov.get("diagnostics")
+    if isinstance(diagnostics, dict) and diagnostics:
+        diag_text = " · ".join(f"{k}={v}" for k, v in diagnostics.items())
+        detail_rows.append(
+            f'<div class="prov-row"><span>Diagnostics</span>'
+            f"<code>{html.escape(diag_text)}</code></div>"
+        )
+
+    links_html = ['<a href="/?view=briefs">Brief settings</a>']
+    for link in prov["extra_links"]:
+        links_html.append(
+            f'<a href="{html.escape(str(link["url"]), quote=True)}" '
+            'target="_blank" rel="noopener noreferrer">'
+            f"{html.escape(str(link['label']))} ↗</a>"
+        )
+
+    summary_text = " · ".join(summary_bits) if summary_bits else "Run metadata"
+    if detail_rows:
+        left_html = (
+            '<details class="run-provenance">'
+            f"<summary>{html.escape(summary_text)}</summary>"
+            f'<div class="run-provenance-body">{"".join(detail_rows)}</div>'
+            "</details>"
+        )
+    else:
+        left_html = f'<span class="muted small">{html.escape(summary_text)}</span>'
+
+    footer_chrome = (
+        '<div class="reader-footer">'
+        f'<div class="reader-footer-left">{left_html}</div>'
+        f'<div class="reader-footer-links">{" · ".join(links_html)}</div>'
+        "</div>"
+    )
+    return caveat_html, footer_chrome
+
 
 _STATIC_ASSETS = {
     "app.css": "text/css; charset=utf-8",
@@ -1329,20 +1435,21 @@ def create_app(
 
             if selected_run.get("has_html"):
                 reader_body = (
-                    f'<iframe id="reader-frame" class="reader-frame" sandbox="" '
+                    f'<iframe id="reader-frame" class="reader-frame" sandbox="{_BRIEF_IFRAME_SANDBOX}" '
                     f'src="/connections/runs/{html.escape(s_rid, quote=True)}/content" '
                     'title="Rendered brief"></iframe>'
                     '<div id="reader-empty" class="reader-empty" hidden></div>'
                 )
             else:
                 reader_body = (
-                    '<iframe id="reader-frame" class="reader-frame" sandbox="" src="about:blank" '
+                    f'<iframe id="reader-frame" class="reader-frame" sandbox="{_BRIEF_IFRAME_SANDBOX}" src="about:blank" '
                     'title="Rendered brief" hidden></iframe>'
                     f'<div id="reader-empty" class="reader-empty"><div class="callout info">'
                     f"<p>Run <code>{html.escape(s_rid)}</code> is <b>{html.escape(str(selected_run.get('run_state') or selected_run.get('state') or ''))}</b>"
                     " and has no rendered HTML report.</p></div></div>"
                 )
 
+            s_caveat_html, s_footer_chrome = _render_run_provenance_html(selected_run)
             reader_html = (
                 f'<section class="history-reader" id="history-reader" data-active-run="{html.escape(s_rid, quote=True)}">'
                 '<div class="reader-bar">'
@@ -1360,8 +1467,10 @@ def create_app(
                 f'<a class="button secondary btn-xs" id="reader-full" href="/connections/runs/{html.escape(s_rid, quote=True)}">Full page ↗</a>'
                 "</div></div>"
                 f'<div id="reader-error-slot">{s_err_banner}</div>'
+                f'<div id="reader-caveat-slot">{s_caveat_html}</div>'
                 f"{s_att_bar}"
                 f"{reader_body}"
+                f'<div id="reader-footer-slot">{s_footer_chrome}</div>'
                 "</section>"
             )
         else:
@@ -1800,6 +1909,7 @@ def create_app(
                         }
                         for a in attachments
                     ],
+                    "provenance": _serialize_run_provenance(run),
                     "content_url": f"/connections/runs/{run['run_id']}/content",
                     "url": f"/connections/runs/{run['run_id']}",
                 }
@@ -1882,14 +1992,17 @@ def create_app(
             if err_text and receipt_tone == "bad"
             else ""
         )
+        caveat_html, footer_chrome = _render_run_provenance_html(run)
         body = (
             '<div class="run-meta-bar">'
             f'<p class="muted small">{html.escape(" · ".join(meta_bits))}</p>'
             f'<div class="run-meta-badges">{badge(receipt_label, receipt_tone)}{retry_btn}</div>'
             "</div>"
             f"{err_callout}"
+            f"{caveat_html}"
             f"{att_html}"
-            f'<iframe class="brief-frame" sandbox="" src="{content_url}" title="Rendered brief"></iframe>'
+            f'<iframe class="brief-frame" sandbox="{_BRIEF_IFRAME_SANDBOX}" src="{content_url}" title="Rendered brief"></iframe>'
+            f"{footer_chrome}"
             '<div class="actions">'
             '<a class="button secondary btn-sm" href="/?view=history">← Back to History</a>'
             f"{newer_btn}{older_btn}"
@@ -1959,7 +2072,7 @@ def create_app(
         if run is None or not run.get("rendered_html"):
             return JSONResponse({"error": "not found"}, status_code=404)
         return HTMLResponse(
-            str(run["rendered_html"]),
+            prepare_iframe_html(str(run["rendered_html"])),
             status_code=200,
             headers={
                 "Cache-Control": "no-store",
@@ -1998,7 +2111,7 @@ def create_app(
         body = (
             f'<div class="card-head">{badge("Sample preview", "info")}</div>'
             f'<p class="muted small">{html.escape(" · ".join(meta_bits))}</p>'
-            f'<iframe class="brief-frame" sandbox="" src="{content_url}" title="Sample brief preview"></iframe>'
+            f'<iframe class="brief-frame" sandbox="{_BRIEF_IFRAME_SANDBOX}" src="{content_url}" title="Sample brief preview"></iframe>'
             '<div class="actions">'
             '<a class="button secondary" href="/?view=briefs">← Back to Briefs</a>'
             "</div>"
@@ -2029,7 +2142,7 @@ def create_app(
         if sample is None or not sample.get("rendered_html"):
             return JSONResponse({"error": "not found"}, status_code=404)
         return HTMLResponse(
-            str(sample["rendered_html"]),
+            prepare_iframe_html(str(sample["rendered_html"])),
             status_code=200,
             headers={
                 "Cache-Control": "no-store",
@@ -2284,6 +2397,24 @@ def create_app(
                 parsed_attachments = [MailAttachment.model_validate(a) for a in raw_attachments]
             except ValueError as exc:
                 return JSONResponse({"error": f"invalid attachment: {exc}"}, status_code=400)
+        raw_producer = payload.get("producer")
+        producer_json: str | None = None
+        if raw_producer is not None:
+            if not isinstance(raw_producer, dict):
+                return JSONResponse({"error": "producer must be an object"}, status_code=400)
+            try:
+                producer_json = ProducerIdentity.model_validate(raw_producer).model_dump_json()
+            except ValueError as exc:
+                return JSONResponse({"error": f"invalid producer: {exc}"}, status_code=400)
+        raw_footer = payload.get("footer")
+        footer_json: str | None = None
+        if raw_footer is not None:
+            if not isinstance(raw_footer, dict):
+                return JSONResponse({"error": "footer must be an object"}, status_code=400)
+            try:
+                footer_json = RunFooter.model_validate(raw_footer).model_dump_json()
+            except ValueError as exc:
+                return JSONResponse({"error": f"invalid footer: {exc}"}, status_code=400)
         person_sub = payload["person_sub"].strip()
         item_key = payload["item_key"].strip()
         subject = payload["subject"].strip()
@@ -2319,6 +2450,8 @@ def create_app(
                 is_quiet=raw_quiet,
                 enforce_gating=True,
                 attachments=parsed_attachments,
+                producer_json=producer_json,
+                footer_json=footer_json,
             )
         except PermissionDeniedError as exc:
             return JSONResponse({"error": str(exc)}, status_code=403)

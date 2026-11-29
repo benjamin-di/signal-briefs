@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.27.0] - 2026-11-29
+
+### Added
+
+- Auto-resolve superseded run failures in `Issues` once a subsequent `completed` or `quiet` non-preview run succeeds for the same brief (preserving immutable run history in `Digests` and MCP `briefs_recent_reports(issues_only=True)`).
+- Per-user issue dismissal (`dismissed_issues` table, `POST /connections/runs/{run_id}/dismiss`, and `Dismiss` action in History split reader and full-page run view) so unresolved delivery failures or acknowledged run failures can be cleared without mutating audit history.
+- Scoped the `/?view=briefs` header `N issues →` pill to briefs the viewer is subscribed to or owns.
+- Multi-term History search (`_search_terms_sql`), `Subscribed only` History filter, grouped brief dropdown (`Subscribed` / `Other`), `#brief-<slug>` footer deep-links, and MCP `subscribed_only` parity on `briefs_recent_reports` and `briefs_search_reports`.
+
+### Upgrade
+
+- Action required: None. Additive `dismissed_issues` table is created automatically on startup via `CREATE TABLE IF NOT EXISTS`.
+- Rollback: Compatible with `0.26.0`; older versions ignore the additive `dismissed_issues` table.
+
 ## [0.26.0] - 2026-11-29
 
 ### Added

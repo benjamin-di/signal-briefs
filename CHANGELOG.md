@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.25.0] - 2026-11-29
+
+### Changed
+
+- Redesigned `/?view=briefs` into a compact 1-row Utility Bar (with Vacation pause popover and conditional issue badge) and a single-column Grouped Signal List (`Active`, `Available`, and compact `Personal` sections) with human-readable labels, effective cadence, inline gauge sparklines, and delivery/source health indicators.
+- Added atomic 1-click On/Off subscription toggles (`Store.set_subscription_enabled`) that preserve saved cadence, weekdays-only, pause, and skip-quiet settings, and batched overview queries into a single SQLite connection (`Store.brief_overview_metadata`).
+- Updated `Read latest →` and row links to activate `brief=<slug>` in History, added an active filter bar with one-click clear, scoped scope-pill counts and gauge ribbons when filtered, fixed mobile (`<=959px`) History reading via `.has-selected-run` + back-to-list navigation, restored `Run fresh preview` in the split reader bar, preserved filters across pagination/ticker/Full-page/Back-to-History links and OIDC re-login, and ignored expired pause dates via shared `is_pause_active()`.
+
+### Upgrade
+
+- Action required: None. No database schema migrations; all existing subscription and History URLs remain backward-compatible.
+- Rollback: Compatible with `0.24.0`.
+
 ## [0.24.0] - 2026-11-29
 
 ### Added

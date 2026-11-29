@@ -1,7 +1,8 @@
 """Canonical 3-band email footer composer and provenance helpers.
 
-Separates email chrome (View in Briefs, Brief settings, producer rev) from
-stored archive HTML served inside the History reader iframe.
+Separates email chrome (View in Briefs, Brief settings, producer rev, local
+generation timestamp) from stored archive HTML served inside the History
+reader iframe.
 """
 
 from __future__ import annotations
@@ -9,9 +10,12 @@ from __future__ import annotations
 import html
 import json
 import re
+from datetime import datetime, timezone, tzinfo
 from typing import Any
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from ..build_identity import BUILD
 from ..models import AnyBrief, PeopleBrief, ProducerIdentity, RunFooter
 
 FOOTER_SLOT = "<!-- BRIEFS_FOOTER -->"
@@ -111,12 +115,49 @@ def build_native_footer(
     )
 
 
+def _format_generated_at(iso_ts: str, timezone_name: str = "UTC") -> str:
+    raw = (iso_ts or "").strip()
+    if not raw:
+        return ""
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    tz: tzinfo
+    try:
+        tz = ZoneInfo((timezone_name or "UTC").strip() or "UTC")
+    except (ValueError, ZoneInfoNotFoundError):
+        tz = timezone.utc
+    local = dt.astimezone(tz)
+    tz_label = local.tzname() or "UTC"
+    return f"{local.day} {local.strftime('%b %H:%M')} {tz_label}"
+
+
+def _format_identity_span(ident: ProducerIdentity) -> str:
+    rev_label = (
+        f" ({html.escape(ident.short_revision)})"
+        if ident.source_revision and ident.source_revision != "unknown"
+        else ""
+    )
+    title_attr = html.escape(f"Source revision: {ident.source_revision}", quote=True)
+    return (
+        f'<span title="{title_attr}">'
+        f"{html.escape(ident.service)} {html.escape(ident.version)}{rev_label}</span>"
+    )
+
+
 def render_email_footer_block(
     *,
     run_id: str,
     public_url: str = "",
     producer: ProducerIdentity | None = None,
     footer: RunFooter | None = None,
+    generated_at: str = "",
+    recipient_timezone: str = "UTC",
     standalone_table: bool = False,
 ) -> str:
     """Render the inline-styled, light/dark-safe 3-band email footer block."""
@@ -170,17 +211,15 @@ def render_email_footer_block(
         prov_parts.append(html.escape(footer.scope_summary.strip()))
     if footer and footer.model.strip():
         prov_parts.append(html.escape(footer.model.strip()))
+    if footer and footer.components:
+        for comp in footer.components:
+            prov_parts.append(_format_identity_span(comp))
     if producer is not None:
-        rev_label = (
-            f" ({html.escape(producer.short_revision)})"
-            if producer.source_revision and producer.source_revision != "unknown"
-            else ""
-        )
-        title_attr = html.escape(f"Source revision: {producer.source_revision}", quote=True)
-        prov_parts.append(
-            f'<span title="{title_attr}">'
-            f"{html.escape(producer.service)} {html.escape(producer.version)}{rev_label}</span>"
-        )
+        prov_parts.append(_format_identity_span(producer))
+    eff_ts = (footer.generated_at if footer and footer.generated_at else "") or generated_at
+    ts_label = _format_generated_at(eff_ts, recipient_timezone)
+    if ts_label:
+        prov_parts.append(html.escape(ts_label))
     if run_id:
         prov_parts.append(f"run {html.escape(run_id)}")
 
@@ -195,9 +234,19 @@ def render_email_footer_block(
         return ""
 
     comment_bits: list[str] = []
+    if footer and footer.components:
+        comp_str = ",".join(
+            f"{c.service}@{c.version}"
+            + (f"@{c.short_revision}" if c.source_revision != "unknown" else "")
+            for c in footer.components
+        )
+        comment_bits.append(f"components={comp_str}")
     if producer is not None:
         comment_bits.append(f"producer={producer.service}@{producer.version}")
         comment_bits.append(f"rev={producer.source_revision}")
+    comment_bits.append(f"via={BUILD.service}@{BUILD.version}@{BUILD.short_revision}")
+    if eff_ts:
+        comment_bits.append(f"generated_at={eff_ts}")
     if run_id:
         comment_bits.append(f"run={run_id}")
     comment = f"<!-- {' '.join(comment_bits).replace('--', '- -')} -->" if comment_bits else ""
@@ -226,6 +275,8 @@ def compose_email_html(
     public_url: str = "",
     producer: ProducerIdentity | dict[str, Any] | str | None = None,
     footer: RunFooter | dict[str, Any] | str | None = None,
+    generated_at: str = "",
+    recipient_timezone: str = "UTC",
 ) -> str:
     """Attach the canonical email footer at send time without mutating stored archive HTML.
 
@@ -248,6 +299,8 @@ def compose_email_html(
         public_url=public_url,
         producer=parsed_producer,
         footer=parsed_footer,
+        generated_at=generated_at,
+        recipient_timezone=recipient_timezone,
         standalone_table=not has_slot,
     )
     if not block:

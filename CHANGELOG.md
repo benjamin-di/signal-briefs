@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.22.0] - 2026-11-29
+
+### Added
+
+- Local-timezone generation timestamp (`29 Nov 07:00 HKT`, using each recipient's Pocket ID timezone) in Band 3 of the canonical email footer, with optional `footer.generated_at` override.
+- Optional `footer.components` list (`ProducerIdentity[]`) to surface upstream engine/report pins (e.g. `portfolio-overview`, `news-digest`) alongside the composing producer in both email Band 3 and the History provenance drawer, plus `Delivered by signal-briefs` in History.
+- Structured footer metadata (`scope_summary`, `generated_at`, optional `producer`) on `podcast-episodes` passthrough runs.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `0.21.0`; no SQLite schema changes.
+
 ## [0.21.0] - 2026-11-29
 
 ### Changed

@@ -765,10 +765,12 @@ class RunFooter(BaseModel):
     scope_summary: str = Field(default="", max_length=200)
     coverage_note: str = Field(default="", max_length=600)
     model: str = Field(default="", max_length=80)
+    generated_at: str = Field(default="", max_length=64)
+    components: list[ProducerIdentity] = Field(default_factory=list, max_length=3)
     extra_links: list[FooterLink] = Field(default_factory=list, max_length=3)
     diagnostics: dict[str, Any] = Field(default_factory=dict)
 
-    @field_validator("scope_summary", "coverage_note", "model")
+    @field_validator("scope_summary", "coverage_note", "model", "generated_at")
     @classmethod
     def _clean_opt(cls, v: str) -> str:
         return " ".join(v.strip().split())

@@ -79,6 +79,27 @@ def _serialize_run_provenance(run: dict[str, Any]) -> dict[str, Any]:
             if producer is not None
             else None
         ),
+        "components": (
+            [
+                {
+                    "service": c.service,
+                    "version": c.version,
+                    "source_revision": c.source_revision,
+                    "short_revision": c.short_revision,
+                }
+                for c in footer.components
+            ]
+            if footer
+            else []
+        ),
+        "delivered_by": {
+            "service": BUILD.service,
+            "version": BUILD.version,
+            "source_revision": BUILD.source_revision,
+            "short_revision": BUILD.short_revision,
+        },
+        "generated_at": (footer.generated_at if footer and footer.generated_at else "")
+        or str(run.get("created_at") or ""),
         "scope_summary": footer.scope_summary if footer else "",
         "coverage_note": footer.coverage_note if footer else "",
         "model": (footer.model if footer else "") or fallback_model,
@@ -103,6 +124,11 @@ def _render_run_provenance_html(run: dict[str, Any]) -> tuple[str, str]:
     )
 
     summary_bits: list[str] = []
+    for comp in prov.get("components") or []:
+        if isinstance(comp, dict):
+            crev = str(comp.get("short_revision") or "")
+            crev_part = f" ({crev})" if crev and crev != "unknown" else ""
+            summary_bits.append(f"{comp['service']} {comp['version']}{crev_part}")
     prod = prov["producer"]
     if isinstance(prod, dict):
         rev = str(prod.get("short_revision") or "")
@@ -118,6 +144,30 @@ def _render_run_provenance_html(run: dict[str, Any]) -> tuple[str, str]:
         detail_rows.append(
             f'<div class="prov-row"><span>Source revision</span>'
             f"<code>{html.escape(str(prod['source_revision']))}</code></div>"
+        )
+    comps = prov.get("components") or []
+    if comps:
+        comp_labels = []
+        for comp in comps:
+            if isinstance(comp, dict):
+                crev = str(comp.get("source_revision") or "")
+                suffix = f" ({crev})" if crev and crev != "unknown" else ""
+                comp_labels.append(f"{comp['service']} {comp['version']}{suffix}")
+        if comp_labels:
+            detail_rows.append(
+                f'<div class="prov-row"><span>Components</span>'
+                f"<code>{html.escape(' · '.join(comp_labels))}</code></div>"
+            )
+    deliv_by = prov.get("delivered_by")
+    if isinstance(deliv_by, dict) and (
+        not isinstance(prod, dict) or prod.get("service") != deliv_by.get("service")
+    ):
+        drev = str(deliv_by.get("short_revision") or "")
+        dsuf = f" ({drev})" if drev and drev != "unknown" else ""
+        deliv_text = f"{deliv_by['service']} {deliv_by['version']}{dsuf}"
+        detail_rows.append(
+            f'<div class="prov-row"><span>Delivered by</span>'
+            f"<span>{html.escape(deliv_text)}</span></div>"
         )
     if prov["scope_summary"]:
         detail_rows.append(

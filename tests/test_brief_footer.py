@@ -96,6 +96,14 @@ def test_compose_email_html_three_band_degraded_and_healthy() -> None:
         scope_summary="36 companies · 65 new → 3 stories",
         coverage_note="FT session unavailable; partial search issues (Bloomberg, FT)",
         model="claude",
+        generated_at="2026-11-28T23:00:00+00:00",
+        components=[
+            ProducerIdentity(
+                service="portfolio-overview",
+                version="9a4c1e2",
+                source_revision="unknown",
+            )
+        ],
         extra_links=[
             FooterLink(
                 label="Tracked companies", url="https://earnings.example.test/?view=companies"
@@ -110,6 +118,7 @@ def test_compose_email_html_three_band_degraded_and_healthy() -> None:
         public_url="https://briefs.example.test",
         producer=producer,
         footer=degraded_footer,
+        recipient_timezone="Asia/Hong_Kong",
     )
     assert FOOTER_SLOT not in out
     assert "Coverage note:" in out
@@ -117,10 +126,13 @@ def test_compose_email_html_three_band_degraded_and_healthy() -> None:
     assert "https://briefs.example.test/connections/runs/60f30a4c54b9" in out
     assert "https://briefs.example.test/?view=briefs" in out
     assert "Tracked companies" in out
+    assert "portfolio-overview 9a4c1e2" in out
     assert "portfolio-news 0.4.12 (7f2c9a1b)" in out
+    assert "29 Nov 07:00 HKT" in out
     assert f"Source revision: {full_sha}" in out
     assert "run 60f30a4c54b9" in out
     assert f"rev={full_sha}" in out
+    assert "via=signal-briefs@" in out
     # Diagnostics stay out of email body prose.
     assert "3559" not in out
 

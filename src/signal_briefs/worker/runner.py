@@ -43,6 +43,8 @@ from ..models import (
     GaugeReading,
     MailAttachment,
     PeopleBrief,
+    ProducerIdentity,
+    RunFooter,
     SourceSpec,
     TopicBrief,
 )
@@ -176,11 +178,16 @@ class BriefWorker:
         now_utc: datetime,
         is_quiet: bool,
         attachments: list[MailAttachment] | None = None,
+        producer: ProducerIdentity | dict[str, Any] | str | None = None,
+        footer: RunFooter | dict[str, Any] | str | None = None,
+        generated_at: str = "",
     ) -> None:
         subscribers = self.store.active_subscribers(brief.id)
+        eff_gen = generated_at or now_utc.isoformat()
         for sub in subscribers:
             person_sub = str(sub["person_sub"])
             recipient = str(sub["email"])
+            recipient_tz = str(sub.get("timezone") or "UTC")
             delivery_key = f"{run_id}:{person_sub}"
             should_send, reason = subscriber_should_receive(
                 sub,
@@ -210,10 +217,19 @@ class BriefWorker:
             ):
                 continue
 
+            composed_html = compose_email_html(
+                html_body,
+                run_id=run_id,
+                public_url=self.settings.serve.public_url,
+                producer=producer,
+                footer=footer,
+                generated_at=eff_gen,
+                recipient_timezone=recipient_tz,
+            )
             send_kwargs: dict[str, Any] = {
                 "to": recipient,
                 "subject": subject,
-                "html_body": html_body,
+                "html_body": composed_html,
                 "delivery_key": delivery_key,
             }
             if attachments:
@@ -308,6 +324,11 @@ class BriefWorker:
                 "url": env["url"],
             }
         )
+        ep_producer = env.get("producer") if isinstance(env.get("producer"), dict) else None
+        ep_footer = RunFooter(
+            scope_summary=str(env.get("show") or "").strip(),
+            generated_at=now_utc.isoformat(),
+        )
         self.store.finish_run(
             run_id,
             state="completed",
@@ -319,6 +340,8 @@ class BriefWorker:
             n_dropped=0,
             source_calls=1,
             synth_provider="podcast-digest-passthrough",
+            producer_json=json.dumps(ep_producer) if ep_producer else None,
+            footer_json=ep_footer.model_dump_json(),
         )
         if not preview:
             self.store.record_seen_keys(brief.id, [newest["item_key"]])
@@ -331,6 +354,9 @@ class BriefWorker:
                 now_utc=now_utc,
                 is_quiet=False,
                 attachments=env["attachments"] if brief.schedule.attach_transcript else None,
+                producer=ep_producer,
+                footer=ep_footer,
+                generated_at=now_utc.isoformat(),
             )
         return {"run_id": run_id, "state": "completed", "subject": env["subject"]}
 
@@ -400,6 +426,11 @@ class BriefWorker:
                         "url": env["url"],
                     }
                 )
+                ep_producer = env.get("producer") if isinstance(env.get("producer"), dict) else None
+                ep_footer = RunFooter(
+                    scope_summary=str(env.get("show") or "").strip(),
+                    generated_at=now_utc.isoformat(),
+                )
                 self.store.finish_run(
                     run_id,
                     state="completed",
@@ -411,6 +442,8 @@ class BriefWorker:
                     n_dropped=0,
                     source_calls=1,
                     synth_provider="podcast-digest-passthrough",
+                    producer_json=json.dumps(ep_producer) if ep_producer else None,
+                    footer_json=ep_footer.model_dump_json(),
                 )
                 self.store.record_seen_keys(brief.id, [ep["item_key"]])
                 ep_attachments = env["attachments"] if brief.schedule.attach_transcript else None
@@ -433,6 +466,9 @@ class BriefWorker:
                     now_utc=now_utc,
                     is_quiet=False,
                     attachments=ep_attachments,
+                    producer=ep_producer,
+                    footer=ep_footer,
+                    generated_at=now_utc.isoformat(),
                 )
                 delivered += 1
             except Exception as exc:  # noqa: BLE001
@@ -613,23 +649,18 @@ class BriefWorker:
         if filtered.new_item_keys:
             self.store.record_seen_keys(brief.id, filtered.new_item_keys)
 
-        email_html = compose_email_html(
-            html_body,
-            run_id=run_id,
-            public_url=self.settings.serve.public_url,
-            producer=native_producer,
-            footer=native_footer,
-        )
-
         # Fan out email to all eligible subscribers with durable send-intent per subscriber.
         await self._deliver_to_subscribers(
             brief,
             run_id=run_id,
             subject=subject,
-            html_body=email_html,
+            html_body=html_body,
             slot_key_name=slot_key_name,
             now_utc=now_utc,
             is_quiet=is_quiet,
+            producer=native_producer,
+            footer=native_footer,
+            generated_at=now_utc.isoformat(),
         )
 
         if brief.archive_target and self.settings.archive_root:
@@ -864,6 +895,8 @@ class BriefWorker:
                     public_url=self.settings.serve.public_url,
                     producer=run.get("producer_json"),
                     footer=run.get("footer_json"),
+                    generated_at=str(run.get("created_at") or ""),
+                    recipient_timezone=str(row.get("timezone") or "UTC"),
                 ),
                 "delivery_key": delivery_key,
             }
@@ -953,6 +986,8 @@ class BriefWorker:
                 public_url=self.settings.serve.public_url,
                 producer=row.get("producer_json"),
                 footer=row.get("footer_json"),
+                generated_at=str(row.get("created_at") or ""),
+                recipient_timezone=str(row.get("recipient_timezone") or "UTC"),
             ),
             "delivery_key": delivery_key,
         }
@@ -1037,6 +1072,8 @@ class BriefWorker:
                 public_url=self.settings.serve.public_url,
                 producer=row.get("producer_json"),
                 footer=row.get("footer_json"),
+                generated_at=str(row.get("created_at") or ""),
+                recipient_timezone=str(row.get("recipient_timezone") or "UTC"),
             ),
             "delivery_key": delivery_key,
         }

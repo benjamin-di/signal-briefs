@@ -448,6 +448,13 @@
           const left = document.createElement("div");
           left.className = "reader-footer-left";
           const bits = [];
+          const comps = Array.isArray(prov.components) ? prov.components : [];
+          for (const c of comps) {
+            if (!c?.service || !c?.version) continue;
+            const crev = c.short_revision;
+            const crevPart = crev && crev !== "unknown" ? ` (${crev})` : "";
+            bits.push(`${c.service} ${c.version}${crevPart}`);
+          }
           if (prov.producer) {
             const rev = prov.producer.short_revision;
             const revPart = rev && rev !== "unknown" ? ` (${rev})` : "";
@@ -459,6 +466,30 @@
           const detailRows = [];
           if (prov.producer?.source_revision) {
             detailRows.push(["Source revision", prov.producer.source_revision, true]);
+          }
+          if (comps.length) {
+            detailRows.push([
+              "Components",
+              comps
+                .map((c) => {
+                  const s = c.source_revision && c.source_revision !== "unknown" ? ` (${c.source_revision})` : "";
+                  return `${c.service} ${c.version}${s}`;
+                })
+                .join(" · "),
+              true,
+            ]);
+          }
+          if (
+            prov.delivered_by?.service &&
+            (!prov.producer || prov.producer.service !== prov.delivered_by.service)
+          ) {
+            const drev = prov.delivered_by.short_revision;
+            const dsuf = drev && drev !== "unknown" ? ` (${drev})` : "";
+            detailRows.push([
+              "Delivered by",
+              `${prov.delivered_by.service} ${prov.delivered_by.version}${dsuf}`,
+              false,
+            ]);
           }
           if (prov.scope_summary) {
             detailRows.push(["Scope", prov.scope_summary, false]);

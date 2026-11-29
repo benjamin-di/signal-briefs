@@ -2021,9 +2021,11 @@ class Store:
             row = conn.execute(
                 """
                 SELECT d.id, d.run_id, d.person_sub, d.recipient_email, d.delivery_key,
-                       r.subject, r.rendered_html, r.producer_json, r.footer_json
+                       r.subject, r.rendered_html, r.producer_json, r.footer_json, r.created_at,
+                       COALESCE(p.timezone, 'UTC') AS recipient_timezone
                 FROM deliveries d
                 JOIN runs r ON r.run_id = d.run_id
+                LEFT JOIN people p ON p.subject = d.person_sub
                 WHERE d.state = 'pending' AND r.synth_provider = 'external'
                 ORDER BY d.created_at ASC
                 LIMIT 1
@@ -2515,9 +2517,11 @@ class Store:
                 """
                 SELECT d.id, d.run_id, d.person_sub, d.recipient_email, d.delivery_key,
                        d.retry_count, r.subject, r.rendered_html, r.synth_provider,
-                       r.brief_id, r.brief_json, r.producer_json, r.footer_json
+                       r.brief_id, r.brief_json, r.producer_json, r.footer_json, r.created_at,
+                       COALESCE(p.timezone, 'UTC') AS recipient_timezone
                 FROM deliveries d
                 JOIN runs r ON r.run_id = d.run_id
+                LEFT JOIN people p ON p.subject = d.person_sub
                 WHERE d.state = 'failed'
                   AND d.retryable = 1
                   AND d.retry_count < ?

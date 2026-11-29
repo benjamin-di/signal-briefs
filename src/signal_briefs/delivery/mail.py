@@ -78,6 +78,7 @@ class DeliverySink(Protocol):
         html_body: str,
         delivery_key: str,
         attachments: list[MailAttachment] | None = None,
+        text_body: str = "",
     ) -> str | None: ...
 
 
@@ -95,6 +96,7 @@ class NoopSink:
         html_body: str,
         delivery_key: str,
         attachments: list[MailAttachment] | None = None,
+        text_body: str = "",
     ) -> str | None:
         msg_id = f"noop-{uuid.uuid4().hex[:10]}"
         safe = _validate_attachments(attachments)
@@ -103,6 +105,7 @@ class NoopSink:
                 "to": to,
                 "subject": subject,
                 "html_body": html_body,
+                "text_body": text_body,
                 "delivery_key": delivery_key,
                 "mail_id": msg_id,
                 "attachments": [att.filename for att, _ in safe],
@@ -125,13 +128,16 @@ class SMTPSink:
         html_body: str,
         delivery_key: str,
         attachments: list[MailAttachment] | None = None,
+        text_body: str = "",
     ) -> str:
         msg = EmailMessage()
         msg["From"] = self._settings.from_address
         msg["To"] = to
         msg["Subject"] = subject
         msg["X-Signal-Briefs-Delivery-Key"] = delivery_key
-        msg.set_content("This email requires an HTML-capable mail client.")
+        msg.set_content(
+            text_body.strip() or "This email requires an HTML-capable mail client."
+        )
         msg.add_alternative(html_body, subtype="html")
         for att, raw in _validate_attachments(attachments):
             maintype, _, subtype = att.content_type.split(";", 1)[0].strip().partition("/")
@@ -162,6 +168,7 @@ class SMTPSink:
         html_body: str,
         delivery_key: str,
         attachments: list[MailAttachment] | None = None,
+        text_body: str = "",
     ) -> str | None:
         return await asyncio.to_thread(
             self._send_sync,
@@ -170,6 +177,7 @@ class SMTPSink:
             html_body=html_body,
             delivery_key=delivery_key,
             attachments=attachments,
+            text_body=text_body,
         )
 
 
@@ -220,6 +228,7 @@ class MCPMailSink:
         html_body: str,
         delivery_key: str,
         attachments: list[MailAttachment] | None = None,
+        text_body: str = "",
     ) -> str | None:
         wire_key = self._wire_delivery_key(delivery_key)
         headers = {

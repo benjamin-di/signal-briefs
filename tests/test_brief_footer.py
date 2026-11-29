@@ -161,7 +161,7 @@ def test_compose_email_html_legacy_passthrough_and_fallback_table() -> None:
         == legacy_html
     )
 
-    # Structured metadata without slot -> centered 640px table before </body>.
+    # Structured metadata without slot -> centered 680px table before </body>.
     prod = ProducerIdentity(service="earnings-watch", version="1.2.0", source_revision="a" * 40)
     with_fallback = compose_email_html(
         legacy_html,
@@ -169,7 +169,7 @@ def test_compose_email_html_legacy_passthrough_and_fallback_table() -> None:
         public_url="https://briefs.example.test",
         producer=prod,
     )
-    assert "max-width:640px" in with_fallback
+    assert "max-width:680px" in with_fallback
     assert with_fallback.endswith("</body></html>")
     assert "earnings-watch 1.2.0 (aaaaaaaa)" in with_fallback
 

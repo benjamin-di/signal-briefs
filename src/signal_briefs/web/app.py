@@ -28,6 +28,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from ..build_identity import BUILD
 from ..config import Settings
 from ..engine.footer import parse_footer, parse_producer, prepare_iframe_html
+from ..engine.render import render_external_shell
 from ..mcp_server import create_mcp, groups_context, person_context
 from ..models import (
     SOURCE_KIND_META,
@@ -35,6 +36,7 @@ from ..models import (
     BriefDefinition,
     DayPattern,
     EditorialConfig,
+    ExternalEmailHeader,
     MailAttachment,
     ProducerIdentity,
     RunFooter,
@@ -2419,12 +2421,27 @@ def create_app(
             return JSONResponse({"error": "invalid JSON"}, status_code=400)
         if not isinstance(payload, dict):
             return JSONResponse({"error": "payload must be a JSON object"}, status_code=400)
-        for req_field in ("person_sub", "item_key", "subject", "rendered_html"):
+        for req_field in ("person_sub", "item_key", "subject"):
             if not isinstance(payload.get(req_field), str):
                 return JSONResponse(
                     {"error": f"{req_field} must be a non-empty string"},
                     status_code=400,
                 )
+        raw_rendered_html = payload.get("rendered_html")
+        raw_body_html = payload.get("body_html")
+        if raw_rendered_html is not None and not isinstance(raw_rendered_html, str):
+            return JSONResponse({"error": "rendered_html must be a string"}, status_code=400)
+        if raw_body_html is not None and not isinstance(raw_body_html, str):
+            return JSONResponse({"error": "body_html must be a string"}, status_code=400)
+        raw_header = payload.get("header")
+        parsed_header: ExternalEmailHeader | None = None
+        if raw_header is not None:
+            if not isinstance(raw_header, dict):
+                return JSONResponse({"error": "header must be an object"}, status_code=400)
+            try:
+                parsed_header = ExternalEmailHeader.model_validate(raw_header)
+            except ValueError as exc:
+                return JSONResponse({"error": f"invalid header: {exc}"}, status_code=400)
         if "rendered_md" in payload and not isinstance(payload["rendered_md"], str):
             return JSONResponse({"error": "rendered_md must be a string"}, status_code=400)
         if "recipient_email" in payload and not isinstance(payload["recipient_email"], str):
@@ -2468,7 +2485,19 @@ def create_app(
         person_sub = payload["person_sub"].strip()
         item_key = payload["item_key"].strip()
         subject = payload["subject"].strip()
-        rendered_html = payload["rendered_html"]
+        if raw_rendered_html and raw_rendered_html.strip():
+            rendered_html = raw_rendered_html
+        elif raw_body_html and raw_body_html.strip():
+            try:
+                rendered_html = render_external_shell(
+                    title=subject,
+                    body_html=raw_body_html,
+                    header=parsed_header,
+                )
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
+        else:
+            rendered_html = ""
         rendered_md = str(payload.get("rendered_md", ""))
         recipient_email = str(payload.get("recipient_email", "")).strip()
         if recipient_email and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", recipient_email):
@@ -2480,7 +2509,9 @@ def create_app(
             return JSONResponse({"error": "n_new must be an integer"}, status_code=400)
         if not person_sub or not item_key or not subject or not rendered_html:
             return JSONResponse(
-                {"error": "person_sub, item_key, subject, and rendered_html are required"},
+                {
+                    "error": "person_sub, item_key, subject, and rendered_html or body_html are required"
+                },
                 status_code=400,
             )
         if len(item_key) > 160 or len(person_sub) > 200:
@@ -2534,17 +2565,43 @@ def create_app(
             return JSONResponse({"error": "invalid JSON"}, status_code=400)
         if not isinstance(payload, dict):
             return JSONResponse({"error": "payload must be a JSON object"}, status_code=400)
-        for req_field in ("subject", "rendered_html"):
-            if not isinstance(payload.get(req_field), str):
-                return JSONResponse(
-                    {"error": f"{req_field} must be a non-empty string"},
-                    status_code=400,
-                )
+        if not isinstance(payload.get("subject"), str):
+            return JSONResponse(
+                {"error": "subject must be a non-empty string"},
+                status_code=400,
+            )
+        raw_rendered_html = payload.get("rendered_html")
+        raw_body_html = payload.get("body_html")
+        if raw_rendered_html is not None and not isinstance(raw_rendered_html, str):
+            return JSONResponse({"error": "rendered_html must be a string"}, status_code=400)
+        if raw_body_html is not None and not isinstance(raw_body_html, str):
+            return JSONResponse({"error": "body_html must be a string"}, status_code=400)
+        raw_header = payload.get("header")
+        parsed_header: ExternalEmailHeader | None = None
+        if raw_header is not None:
+            if not isinstance(raw_header, dict):
+                return JSONResponse({"error": "header must be an object"}, status_code=400)
+            try:
+                parsed_header = ExternalEmailHeader.model_validate(raw_header)
+            except ValueError as exc:
+                return JSONResponse({"error": f"invalid header: {exc}"}, status_code=400)
         subject = payload["subject"].strip()
-        rendered_html = payload["rendered_html"]
+        if raw_rendered_html and raw_rendered_html.strip():
+            rendered_html = raw_rendered_html
+        elif raw_body_html and raw_body_html.strip():
+            try:
+                rendered_html = render_external_shell(
+                    title=subject,
+                    body_html=raw_body_html,
+                    header=parsed_header,
+                )
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
+        else:
+            rendered_html = ""
         if not subject or not rendered_html.strip():
             return JSONResponse(
-                {"error": "subject and rendered_html are required"},
+                {"error": "subject and rendered_html or body_html are required"},
                 status_code=400,
             )
         try:

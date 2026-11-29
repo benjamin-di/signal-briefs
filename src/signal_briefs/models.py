@@ -774,3 +774,27 @@ class RunFooter(BaseModel):
     @classmethod
     def _clean_opt(cls, v: str) -> str:
         return " ".join(v.strip().split())
+
+
+class ExternalEmailHeader(BaseModel):
+    """Optional structured header for Fragment-in-Shell external brief publishes."""
+
+    kicker: str = Field(default="", max_length=160)
+    summary_line: str = Field(default="", max_length=240)
+    preheader: str = Field(default="", max_length=240)
+    pills: list[str] = Field(default_factory=list, max_length=24)
+
+    @field_validator("kicker", "summary_line", "preheader")
+    @classmethod
+    def _clean_header_text(cls, v: str) -> str:
+        return " ".join(v.strip().split())
+
+    @field_validator("pills")
+    @classmethod
+    def _clean_pills(cls, v: list[str]) -> list[str]:
+        out: list[str] = []
+        for raw in v:
+            cleaned = " ".join(str(raw).strip().split())
+            if cleaned:
+                out.append(cleaned[:40])
+        return out

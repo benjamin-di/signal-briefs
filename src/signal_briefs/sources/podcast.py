@@ -288,6 +288,8 @@ class PodcastAdapter:
             "duration_seconds": body.get("duration_seconds"),
             "subject": str(body.get("subject") or ""),
             "body_html": str(body.get("body_html") or ""),
+            "summary_html": str(body.get("summary_html") or ""),
             "summary_text": str(body.get("summary_text") or ""),
             "attachments": attachments,
+            "producer": body.get("producer") if isinstance(body.get("producer"), dict) else None,
         }

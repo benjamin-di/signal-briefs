@@ -1,0 +1,24 @@
+{% macro section_heading(title) %}
+<h2 class="rule" style="margin:22px 0 10px 0;font-size:13px;font-weight:700;letter-spacing:0.07em;text-transform:uppercase;border-bottom:1px solid {{ tokens.rule_light }};padding-bottom:5px;">{{ title }}</h2>
+{% endmacro %}
+
+{% macro signal_card(ts) %}
+<div class="card" style="background:{{ tokens.card_bg_light }};border:1px solid {{ tokens.card_border_light }};border-radius:8px;padding:13px 15px;margin-bottom:10px;">
+  <div style="font-weight:700;font-size:15px;line-height:1.4;margin-bottom:5px;">{{ ts.headline }} <span class="muted" style="font-weight:600;color:{{ tokens.muted_light }};">{{ tone_mark(ts.citation.tone) }}</span>{% if ts.citation.unverified %} <span class="warn" style="color:#b3261e;font-size:12px;font-weight:600;">[unverified]</span>{% endif %}</div>
+  <div class="secondary" style="color:{{ tokens.secondary_light }};margin-bottom:6px;">{{ ts.rationale }}</div>
+  <div class="muted" style="font-size:12.5px;color:{{ tokens.muted_light }};"><a href="{{ ts.citation.url }}" style="color:{{ tokens.link_light }};text-decoration:none;font-weight:500;">{{ format_author(ts.citation) }}</a> ↗</div>
+</div>
+{% endmacro %}
+
+{% macro bullet_item(item) %}
+<li style="margin-bottom:7px;">{{ item.bullet }} <span class="muted" style="color:{{ tokens.muted_light }};">{{ tone_mark(item.citation.tone) }}</span> <a href="{{ item.citation.url }}" style="color:{{ tokens.link_light }};text-decoration:none;font-size:13px;">{{ format_author(item.citation) }}</a> ↗</li>
+{% endmacro %}
+
+{% macro jargon_section(jargon) %}
+{% if jargon %}
+{{ section_heading('Jargon') }}
+<ul style="margin:0 0 16px 18px;padding:0;">
+{% for j in jargon %}<li style="margin-bottom:4px;"><b>{{ j.term }}</b> — {{ j.definition }}</li>{% endfor %}
+</ul>
+{% endif %}
+{% endmacro %}

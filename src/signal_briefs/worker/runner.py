@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import logging
 import signal
@@ -26,6 +27,7 @@ from ..engine import (
     build_synthesis_prompts,
     render_archive_markdown,
     render_email_html,
+    render_external_shell,
     render_subject,
     verify_citations,
 )
@@ -38,11 +40,13 @@ from ..models import (
     BriefDefinition,
     BuilderDraft,
     DateWindow,
+    ExternalEmailHeader,
     FilteredSources,
     GaugeBrief,
     GaugeReading,
     MailAttachment,
     PeopleBrief,
+    is_safe_http_url,
     ProducerIdentity,
     RunFooter,
     SourceSpec,
@@ -137,6 +141,49 @@ def _has_verified_content(brief: AnyBrief) -> bool:
     return bool(
         brief.top_signal or brief.developments or brief.episode_guides or brief.notable_takes
     )
+
+
+def _render_podcast_episode_html(env: dict[str, Any]) -> str:
+    """Wrap sanitized podcast summary_html in the canonical shell when available."""
+    summary_html = str(env.get("summary_html") or "").strip()
+    if not summary_html:
+        return str(env.get("body_html") or "")
+    show = str(env.get("show") or "Podcast").strip()
+    title = str(env.get("title") or "").strip()
+    meta_bits: list[str] = []
+    pub = str(env.get("published_at") or "").strip()
+    if pub:
+        meta_bits.append(f"Released {pub[:10]}")
+    dur = env.get("duration_seconds")
+    if isinstance(dur, (int, float)) and dur > 0:
+        mins = int(round(dur / 60))
+        meta_bits.append(f"{mins // 60}h {mins % 60}m" if mins >= 60 else f"{mins}m")
+    summary_text = " ".join(str(env.get("summary_text") or "").split())
+    preheader = summary_text[:160] if summary_text else title[:160]
+    parts: list[str] = []
+    if title:
+        parts.append(f'<h1 style="margin:0 0 14px 0;font-size:20px;line-height:1.3;">{html.escape(title)}</h1>')
+    parts.append(summary_html)
+    ep_url = str(env.get("url") or "").strip()
+    if is_safe_http_url(ep_url):
+        parts.append(
+            '<p style="margin:18px 0 0 0;">'
+            f'<a href="{html.escape(ep_url, quote=True)}" '
+            'style="color:#1a73e8;text-decoration:none;font-weight:600;">'
+            "Listen to the episode ↗</a></p>"
+        )
+    try:
+        return render_external_shell(
+            title=str(env.get("subject") or title or show),
+            body_html="\n".join(parts),
+            header=ExternalEmailHeader(
+                kicker=f"Podcast · {show}",
+                summary_line=" · ".join(meta_bits),
+                preheader=preheader,
+            ),
+        )
+    except ValueError:
+        return str(env.get("body_html") or "")
 
 
 class BriefWorker:
@@ -324,6 +371,7 @@ class BriefWorker:
                 "url": env["url"],
             }
         )
+        ep_html = _render_podcast_episode_html(env)
         ep_producer = env.get("producer") if isinstance(env.get("producer"), dict) else None
         ep_footer = RunFooter(
             scope_summary=str(env.get("show") or "").strip(),
@@ -334,7 +382,7 @@ class BriefWorker:
             state="completed",
             subject=env["subject"],
             brief_json=meta_json,
-            rendered_html=env["body_html"],
+            rendered_html=ep_html,
             rendered_md=env["summary_text"],
             n_new=1,
             n_dropped=0,
@@ -349,7 +397,7 @@ class BriefWorker:
                 brief,
                 run_id=run_id,
                 subject=env["subject"],
-                html_body=env["body_html"],
+                html_body=ep_html,
                 slot_key_name="all",
                 now_utc=now_utc,
                 is_quiet=False,
@@ -426,6 +474,7 @@ class BriefWorker:
                         "url": env["url"],
                     }
                 )
+                ep_html = _render_podcast_episode_html(env)
                 ep_producer = env.get("producer") if isinstance(env.get("producer"), dict) else None
                 ep_footer = RunFooter(
                     scope_summary=str(env.get("show") or "").strip(),
@@ -436,7 +485,7 @@ class BriefWorker:
                     state="completed",
                     subject=env["subject"],
                     brief_json=meta_json,
-                    rendered_html=env["body_html"],
+                    rendered_html=ep_html,
                     rendered_md=env["summary_text"],
                     n_new=1,
                     n_dropped=0,
@@ -461,7 +510,7 @@ class BriefWorker:
                     brief,
                     run_id=run_id,
                     subject=env["subject"],
-                    html_body=env["body_html"],
+                    html_body=ep_html,
                     slot_key_name="all",
                     now_utc=now_utc,
                     is_quiet=False,

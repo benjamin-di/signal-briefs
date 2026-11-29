@@ -6,7 +6,12 @@ from .prompts import (
     build_builder_prompts,
     build_synthesis_prompts,
 )
-from .render import render_archive_markdown, render_email_html, render_subject
+from .render import (
+    render_archive_markdown,
+    render_email_html,
+    render_external_shell,
+    render_subject,
+)
 from .verify import verify_citations
 
 __all__ = [
@@ -16,6 +21,7 @@ __all__ = [
     "extract_legacy_seen_keys",
     "render_archive_markdown",
     "render_email_html",
+    "render_external_shell",
     "render_subject",
     "verify_citations",
 ]

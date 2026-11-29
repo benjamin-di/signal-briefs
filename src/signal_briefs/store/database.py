@@ -171,6 +171,7 @@ CREATE TABLE IF NOT EXISTS builder_jobs (
     person_sub TEXT NOT NULL,
     prompt TEXT NOT NULL,
     seed_handles_json TEXT NOT NULL DEFAULT '[]',
+    preferred_sources_json TEXT NOT NULL DEFAULT '[]',
     state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'completed', 'failed')),
     draft_json TEXT,
     error TEXT NOT NULL DEFAULT '',
@@ -352,6 +353,17 @@ class Store:
                         except sqlite3.OperationalError as exc:
                             if "duplicate column name" not in str(exc).lower():
                                 raise
+                builder_cols = {
+                    row[1] for row in conn.execute("PRAGMA table_info(builder_jobs)").fetchall()
+                }
+                if "preferred_sources_json" not in builder_cols:
+                    try:
+                        conn.execute(
+                            "ALTER TABLE builder_jobs ADD COLUMN preferred_sources_json TEXT NOT NULL DEFAULT '[]'"
+                        )
+                    except sqlite3.OperationalError as exc:
+                        if "duplicate column name" not in str(exc).lower():
+                            raise
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_runs_recipient_created "
                     "ON runs (recipient_sub, created_at DESC)"
@@ -2353,11 +2365,15 @@ class Store:
         prompt: str,
         *,
         seed_handles: list[str] | None = None,
+        preferred_sources: list[str] | None = None,
         drafts_per_hour: int = 12,
     ) -> str:
         one_hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
         job_id = f"bld_{uuid.uuid4().hex[:12]}"
         now = _now_iso()
+        clean_preferred = [
+            s.strip() for s in (preferred_sources or []) if isinstance(s, str) and s.strip()
+        ]
         with self.connect(immediate=True) as conn:
             cnt = conn.execute(
                 """
@@ -2372,10 +2388,17 @@ class Store:
             conn.execute(
                 """
                 INSERT INTO builder_jobs (
-                    job_id, person_sub, prompt, seed_handles_json, state, created_at
-                ) VALUES (?, ?, ?, ?, 'queued', ?)
+                    job_id, person_sub, prompt, seed_handles_json, preferred_sources_json, state, created_at
+                ) VALUES (?, ?, ?, ?, ?, 'queued', ?)
                 """,
-                (job_id, person_sub, prompt.strip(), json.dumps(seed_handles or []), now),
+                (
+                    job_id,
+                    person_sub,
+                    prompt.strip(),
+                    json.dumps(seed_handles or []),
+                    json.dumps(clean_preferred),
+                    now,
+                ),
             )
             return job_id
 

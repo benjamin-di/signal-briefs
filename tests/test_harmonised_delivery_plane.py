@@ -363,7 +363,7 @@ async def test_mcp_parity_and_ui_source_fields(tmp_path: Path) -> None:
     finally:
         person_context.reset(tok)
 
-    # Web UI editor renders data-source-field attributes for progressive visibility
+    # Web UI editor renders multi-source composer tiles for all personal adapters
     app = create_app(
         settings,
         store,
@@ -372,9 +372,12 @@ async def test_mcp_parity_and_ui_source_fields(tmp_path: Path) -> None:
     web = TestClient(app, base_url="https://briefs.example.test")
     editor = web.get("/?view=new")
     assert editor.status_code == 200
-    assert 'data-source-field="handles"' in editor.text
-    assert 'data-source-field="providers"' in editor.text
-    assert 'data-source-field="shows"' in editor.text
+    assert 'data-source-tile="newsclip"' in editor.text
+    assert 'data-source-tile="xai_web"' in editor.text
+    assert 'data-source-tile="podcast"' in editor.text
+    assert 'data-source-tile="x_topics"' in editor.text
+    assert 'data-source-tile="x_handles"' in editor.text
+    assert "data-composer-config=" in editor.text
 
 
 @pytest.mark.asyncio

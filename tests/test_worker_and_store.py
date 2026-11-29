@@ -383,7 +383,74 @@ async def test_builder_job_produces_validated_draft(tmp_path: Path) -> None:
     assert job["state"] == "completed"
     draft = json.loads(job["draft_json"])
     assert draft["archetype"] == "gauge"
-    assert any(q["is_counter_evidence"] for q in draft["sources"]["queries"])
+    assert isinstance(draft["sources"], list) and len(draft["sources"]) == 1
+    assert any(q["is_counter_evidence"] for q in draft["sources"][0]["queries"])
+
+
+@pytest.mark.asyncio
+async def test_builder_job_supports_multi_source_and_preferred_sources(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    store = Store(settings.db_path)
+    store.upsert_person("sub-alice", email="alice@example.com")
+    job_id = store.enqueue_builder_job(
+        "sub-alice",
+        "Track semiconductor export controls and TSMC capex",
+        preferred_sources=["newsclip", "xai_web"],
+    )
+    captured_prompts: list[dict[str, object]] = []
+
+    def builder_handler(req: httpx.Request) -> httpx.Response:
+        captured_prompts.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "output_text": json.dumps(
+                    {
+                        "title": "Semis & Export Controls",
+                        "description": "Financial press and open web synthesis on chip capex.",
+                        "archetype": "topic",
+                        "sources": [
+                            {
+                                "kind": "newsclip",
+                                "providers": ["ft", "wsj", "reuters"],
+                                "queries": [
+                                    {"key": "tsmc", "query": "TSMC Arizona capex"},
+                                    {"key": "exports", "query": "semiconductor export controls"},
+                                ],
+                            },
+                            {
+                                "kind": "xai_web",
+                                "queries": [
+                                    {
+                                        "key": "cowos",
+                                        "query": "Primary-source updates on CoWoS packaging capacity",
+                                    }
+                                ],
+                            },
+                        ],
+                        "editorial": {"focus": "Concrete capex figures and export rules."},
+                        "suggested_day_pattern": "weekdays",
+                        "suggested_lookback_days": 3,
+                    }
+                )
+            },
+        )
+
+    worker = BriefWorker(
+        settings,
+        store,
+        llm=LLMClient(settings.llm, transport=httpx.MockTransport(builder_handler)),
+    )
+    assert await worker.process_one_builder_job() is True
+    job = store.get_builder_job(job_id, viewer_sub="sub-alice")
+    assert job is not None and job["state"] == "completed"
+    draft = json.loads(job["draft_json"])
+    assert [s["kind"] for s in draft["sources"]] == ["newsclip", "xai_web"]
+    assert draft["suggested_lookback_days"] == 3
+    assert captured_prompts
+    raw_req = json.dumps(captured_prompts[0])
+    assert "newsclip" in raw_req and "xai_web" in raw_req
+    assert "preferred_sources" in raw_req
 
 
 @pytest.mark.asyncio

@@ -585,51 +585,104 @@ class BuilderDraft(BaseModel):
     title: str = Field(..., min_length=2, max_length=100)
     description: str = Field(default="", max_length=300)
     archetype: Archetype
-    sources: SourceSpec
+    sources: list[SourceSpec] = Field(..., min_length=1, max_length=5)
     editorial: EditorialConfig
     suggested_day_pattern: DayPattern = DayPattern.DAILY
+    suggested_lookback_days: int = Field(default=2, ge=1, le=14)
+
+    @field_validator("sources", mode="before")
+    @classmethod
+    def _coerce_sources_list(cls, v: object) -> object:
+        if isinstance(v, (SourceSpec, dict)):
+            return [v]
+        return v
 
 
 # ---------- Static per-source field table (shared by Web UI & MCP) --------
 
+NEWSCLIP_PROVIDER_GROUPS: dict[str, tuple[tuple[str, str], ...]] = {
+    "paywalled": (
+        ("ft", "FT"),
+        ("wsj", "WSJ"),
+        ("bloomberg", "Bloomberg"),
+        ("economist", "Economist"),
+        ("nyt", "NYT"),
+    ),
+    "open": (
+        ("reuters", "Reuters"),
+        ("cnbc", "CNBC"),
+        ("ap", "AP"),
+        ("guardian", "Guardian"),
+        ("axios", "Axios"),
+    ),
+}
+
+NEWSCLIP_PROVIDER_KEYS: tuple[str, ...] = tuple(
+    key for group in NEWSCLIP_PROVIDER_GROUPS.values() for key, _label in group
+)
+
 SOURCE_KIND_META: dict[str, dict[str, Any]] = {
-    "x_handles": {
-        "label": "X Handles (one search per handle)",
-        "fields": ("handles", "query_template"),
-        "delivery_modes": ("slots",),
-        "personal_allowed": True,
-        "supports_live_preview": True,
-    },
-    "x_topics": {
-        "label": "X Topic Queries (open firehose)",
-        "fields": ("queries", "excluded_handles"),
+    "newsclip": {
+        "label": "Newsclip (financial & wire press)",
+        "short_label": "Newsclip",
+        "description": "FT, WSJ, Reuters & 7 more",
+        "query_hint": "Short 2–5 word keyword queries work best for publisher search.",
+        "default_lookback_days": 2,
+        "fields": ("queries", "providers"),
         "delivery_modes": ("slots",),
         "personal_allowed": True,
         "supports_live_preview": True,
     },
     "xai_web": {
         "label": "Web Search Queries",
+        "short_label": "Web Search",
+        "description": "Open web research",
+        "query_hint": "Natural-language research questions or topics.",
+        "default_lookback_days": 2,
         "fields": ("queries",),
-        "delivery_modes": ("slots",),
-        "personal_allowed": True,
-        "supports_live_preview": True,
-    },
-    "newsclip": {
-        "label": "Newsclip (your news subscriptions)",
-        "fields": ("queries", "providers"),
         "delivery_modes": ("slots",),
         "personal_allowed": True,
         "supports_live_preview": True,
     },
     "podcast": {
         "label": "Podcast Digest (recent episode summaries)",
+        "short_label": "Podcasts",
+        "description": "Transcribed episodes",
+        "query_hint": "Optional 1–2 word keyword filter (all words must match; leave blank for all episodes).",
+        "default_lookback_days": 7,
         "fields": ("shows", "queries", "delivery_mode", "attach_transcript"),
         "delivery_modes": ("slots", "immediate"),
         "personal_allowed": True,
         "supports_live_preview": True,
     },
+    "x_topics": {
+        "label": "X Topic Queries (open firehose)",
+        "short_label": "X Topics",
+        "description": "Open X firehose",
+        "query_hint": "Natural-language X search prompts (firsthand specifics work best).",
+        "default_lookback_days": 2,
+        "fields": ("queries", "excluded_handles"),
+        "delivery_modes": ("slots",),
+        "personal_allowed": True,
+        "supports_live_preview": True,
+    },
+    "x_handles": {
+        "label": "X Handles (one search per handle)",
+        "short_label": "X Accounts",
+        "description": "Follow @handles",
+        "query_hint": "One @handle per line (each handle counts as 1 call/run).",
+        "default_lookback_days": 2,
+        "fields": ("handles", "query_template"),
+        "delivery_modes": ("slots",),
+        "personal_allowed": True,
+        "supports_live_preview": True,
+    },
     "external": {
         "label": "External Publisher (curated passthrough)",
+        "short_label": "External",
+        "description": "Curated passthrough",
+        "query_hint": "",
+        "default_lookback_days": 2,
         "fields": (),
         "delivery_modes": ("slots", "immediate"),
         "personal_allowed": False,

@@ -204,6 +204,7 @@ def build_builder_prompts(
     user_goal: str,
     *,
     seed_handles: list[str] | None = None,
+    preferred_sources: list[str] | None = None,
 ) -> tuple[str, str]:
     """Return `(system_prompt, user_prompt)` for the AI Brief Builder."""
     sys_prompt = """# Signal Brief Builder
@@ -212,30 +213,34 @@ Convert a user's plain-English monitoring goal into a high-signal, well-structur
 
 ## Design principles
 - Choose `archetype`:
-  - `people_themes` if the user wants to follow specific X handles (`sources.kind = "x_handles"`).
-  - `gauge` if the user wants to track a shifting market/supply/sentiment condition (`sources.kind = "x_topics"` with 2-4 queries, ALWAYS including one `is_counter_evidence: true` query to prevent framing bias).
-  - `topic` for general news/topic monitoring (`sources.kind = "x_topics"`, `"xai_web"`, `"newsclip"`, or `"podcast"`).
-- Choose `sources.kind`:
-  - `"newsclip"` when the user wants paywalled/financial news publications (set optional `providers`, e.g. `["ft", "wsj", "bloomberg"]`, and 1-3 focused `queries`).
-  - `"podcast"` when the user wants summaries across podcast/YouTube episodes (set optional `shows` list and optional `queries`).
-  - `"x_handles"`, `"x_topics"`, or `"xai_web"` for X/Twitter or open-web tracking.
-- Always exclude `"grok"` in `excluded_handles` for `x_topics`.
-- Keep queries concrete, firsthand-oriented, and noise-resistant.
+  - `topic` for general news, press, podcast, or multi-source topic monitoring (default).
+  - `gauge` if the user wants to track a shifting market/supply/sentiment condition across `newsclip`, `xai_web`, or `x_topics` (ALWAYS include at least one `is_counter_evidence: true` query to prevent framing bias).
+  - `people_themes` if the user primarily wants to follow specific X handles (`x_handles`).
+- Choose `sources` (an array of 1 to 3 complementary SourceSpec objects; stay within <= 5 total queries across all sources combined):
+  - If `preferred_sources` is non-empty, use ONLY those source kinds.
+  - `"newsclip"`: financial/wire press. Built-in providers — paywalled: `ft`, `wsj`, `bloomberg`, `economist`, `nyt`; open wire/press: `reuters`, `cnbc`, `ap`, `guardian`, `axios`. Leave `providers: []` for all connected, or pick relevant keys. **CRITICAL:** Newsclip queries hit publisher search boxes — write SHORT 2–5 word keyword queries (e.g. `"TSMC Arizona capex"`), NEVER long sentences.
+  - `"xai_web"`: open-web research. Write concise natural-language research prompts.
+  - `"podcast"`: transcribed podcast/YouTube episodes. Set optional `shows` (substring match, e.g. `["Acquired", "BG2"]`, or `[]` for all shows). **CRITICAL:** Podcast `queries` splits on whitespace and requires EVERY word to match — leave `queries: []` by default, or use at most 1–2 word keyword filters.
+  - `"x_topics"`: open X search. Write concrete, firsthand-oriented natural-language prompts and always include `"grok"` in `excluded_handles`.
+  - `"x_handles"`: follow specific X accounts (populate `handles` and `query_template`).
+- Set `suggested_lookback_days` to `7` if any source is `"podcast"`, otherwise `2`–`3`.
 - Output ONLY a single JSON object matching:
 {
   "title": "2-60 chars",
   "description": "1 concise sentence",
   "archetype": "people_themes|gauge|topic",
-  "sources": {
-    "kind": "x_handles|x_topics|xai_web|newsclip|podcast",
-    "handles": ["..."],
-    "query_template": "latest substantive posts from @{handle} on ...",
-    "queries": [{"key": "slug", "query": "...", "is_counter_evidence": false}],
-    "excluded_handles": ["grok"],
-    "providers": ["..."],
-    "shows": ["..."],
-    "enable_image_understanding": true
-  },
+  "sources": [
+    {
+      "kind": "newsclip|xai_web|podcast|x_topics|x_handles",
+      "handles": ["..."],
+      "query_template": "latest substantive posts from @{handle} on ...",
+      "queries": [{"key": "slug", "query": "...", "is_counter_evidence": false}],
+      "excluded_handles": ["grok"],
+      "providers": ["..."],
+      "shows": ["..."],
+      "enable_image_understanding": true
+    }
+  ],
   "editorial": {
     "focus": "...",
     "signal_bar": "...",
@@ -245,13 +250,15 @@ Convert a user's plain-English monitoring goal into a high-signal, well-structur
     "gauge_direction_labels": ["tightening", "stable", "easing"],
     "gauge_rules": "..."
   },
-  "suggested_day_pattern": "daily|weekdays|market_week"
+  "suggested_day_pattern": "daily|weekdays|market_week",
+  "suggested_lookback_days": 2
 }
 """
     user_prompt = json.dumps(
         {
             "goal": user_goal.strip(),
             "seed_handles": seed_handles or [],
+            "preferred_sources": preferred_sources or [],
         },
         indent=2,
     )

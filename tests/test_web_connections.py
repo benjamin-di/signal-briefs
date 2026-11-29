@@ -1204,3 +1204,114 @@ def test_external_archive_only_attachments_preview_prune_and_history_days_filter
     assert deleted == 1
     assert store.get_run(old_prev) is None
     assert store.get_run(old_rid) is not None
+
+
+def test_new_brief_multi_source_composer_and_run_preview(tmp_path: Path) -> None:
+    client, store, _curated = _make_client(tmp_path)
+    alice_headers = {
+        "X-Test-Sub": "alice",
+        "Origin": "https://briefs.example.com",
+        "Accept": "application/json",
+    }
+
+    # 1. GET /?view=new renders all 5 source tiles, Newsclip paywalled/open chips,
+    #    starter recipes, source-neutral Topic default, and missing person_id warning.
+    new_page = client.get("/?view=new", headers={"X-Test-Sub": "alice"})
+    assert new_page.status_code == 200
+    for token in (
+        'data-source-tile="newsclip"',
+        'data-source-tile="xai_web"',
+        'data-source-tile="podcast"',
+        'data-source-tile="x_topics"',
+        'data-source-tile="x_handles"',
+        'data-recipe="financial_press"',
+        'data-builder-source="newsclip"',
+        'name="sources_json"',
+        'name="lookback_days"',
+        "Paywalled",
+        "Open wire",
+        "person_id",
+    ):
+        assert token in new_page.text, f"missing {token!r} on /?view=new"
+
+    # 2. Multi-source create via sources_json + lookback_days + run_preview=1.
+    sources_payload = [
+        {
+            "kind": "newsclip",
+            "providers": ["ft", "reuters"],
+            "queries": [{"key": "tsmc", "query": "TSMC Arizona capex"}],
+        },
+        {
+            "kind": "xai_web",
+            "queries": [{"key": "cowos", "query": "CoWoS packaging supply updates"}],
+        },
+    ]
+    created = client.post(
+        "/connections/briefs",
+        headers=alice_headers,
+        data={
+            "title": "Semis Multi-Source",
+            "description": "Press + web",
+            "archetype": "topic",
+            "sources_json": json.dumps(sources_payload),
+            "lookback_days": "4",
+            "schedule_timezone": "Asia/Hong_Kong",
+            "slot_a_hour": "8",
+            "day_pattern": "weekdays",
+            "run_preview": "1",
+        },
+    )
+    assert created.status_code == 200
+    body = created.json()
+    assert body["ok"] is True
+    assert body.get("preview_run_id")
+    saved = store.get_brief(body["id"], viewer_sub="alice")
+    assert saved is not None
+    assert [s.kind for s in saved.sources] == ["newsclip", "xai_web"]
+    assert saved.sources[0].providers == ["ft", "reuters"]
+    assert saved.lookback_days == 4
+    assert store.get_run(body["preview_run_id"], viewer_sub="alice") is not None
+
+    # 3. GET /?view=edit hydrates both sources into editable state.
+    edit_page = client.get(f"/?view=edit&id={saved.id}", headers={"X-Test-Sub": "alice"})
+    assert edit_page.status_code == 200
+    assert "TSMC Arizona capex" in edit_page.text
+    assert "CoWoS packaging supply updates" in edit_page.text
+
+    # 4. Combined query quota (>5 total across sources) is rejected with 429.
+    too_many_queries = [
+        {
+            "kind": "newsclip",
+            "queries": [{"key": f"n{i}", "query": f"chip news {i}"} for i in range(3)],
+        },
+        {
+            "kind": "xai_web",
+            "queries": [{"key": f"w{i}", "query": f"web chip news {i}"} for i in range(3)],
+        },
+    ]
+    over_quota = client.post(
+        "/connections/briefs",
+        headers=alice_headers,
+        data={
+            "title": "Too Many Queries",
+            "archetype": "topic",
+            "sources_json": json.dumps(too_many_queries),
+            "schedule_timezone": "UTC",
+            "slot_a_hour": "8",
+        },
+    )
+    assert over_quota.status_code == 429
+
+    # 5. AI Brief Builder accepts preferred_sources.
+    bld = client.post(
+        "/connections/builder",
+        headers=alice_headers,
+        data={
+            "goal": "Monitor European bank regulation across financial press and web",
+            "preferred_sources": ["newsclip", "xai_web"],
+        },
+    )
+    assert bld.status_code == 200
+    job = store.get_builder_job(bld.json()["job_id"], viewer_sub="alice")
+    assert job is not None
+    assert json.loads(job["preferred_sources_json"]) == ["newsclip", "xai_web"]

@@ -17,6 +17,9 @@ from pydantic import Field
 from .build_identity import BUILD
 from .config import Settings
 from .models import (
+    NEWSCLIP_PROVIDER_GROUPS,
+    NEWSCLIP_PROVIDER_KEYS,
+    SOURCE_KIND_META,
     Archetype,
     BriefDefinition,
     DayPattern,
@@ -37,6 +40,12 @@ groups_context: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
     "signal_briefs_groups", default=frozenset()
 )
 _NULL_BRANCH = {"type": "null"}
+_PERSONAL_SOURCE_KINDS = ", ".join(
+    k for k, m in SOURCE_KIND_META.items() if m.get("personal_allowed")
+)
+_PAYWALLED_PROVIDERS = ", ".join(k for k, _ in NEWSCLIP_PROVIDER_GROUPS["paywalled"])
+_OPEN_PROVIDERS = ", ".join(k for k, _ in NEWSCLIP_PROVIDER_GROUPS["open"])
+_ALL_NEWSCLIP_PROVIDERS = ", ".join(NEWSCLIP_PROVIDER_KEYS)
 
 
 def _strip_titles(node: Any, *, preserve_keys: bool = False) -> Any:
@@ -492,7 +501,11 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
 
     @server.tool(
         name="briefs_create",
-        description="Create a new personal scheduled brief (supports single or multi-source specs across x_handles, x_topics, xai_web, newsclip, podcast).",
+        description=(
+            f"Create a new personal scheduled brief (supports 1-5 sources across {_PERSONAL_SOURCE_KINDS}). "
+            "Query style: newsclip uses short 2-5 word keyword queries; podcast queries are optional AND-matched "
+            "keywords (leave empty for all episodes); x_topics/xai_web take natural-language prompts."
+        ),
         annotations={"openWorldHint": False},
     )
     def briefs_create(
@@ -507,24 +520,26 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         sources: Annotated[
             list[dict[str, Any]] | None,
             Field(
-                description="Optional list of 1-5 SourceSpec objects for multi-source briefs (overrides flat source_kind/handles/queries)"
+                description=f"Optional list of 1-5 SourceSpec objects ({_PERSONAL_SOURCE_KINDS}) for multi-source briefs (overrides flat source_kind/handles/queries). Query cap applies across all sources combined."
             ),
         ] = None,
         handles: Annotated[list[str] | None, Field(description="X handles (for x_handles)")] = None,
         queries: Annotated[
             list[dict[str, Any]] | None,
             Field(
-                description="List of {key, query, is_counter_evidence?} (for x_topics / xai_web / newsclip; optional topic filter for podcast)"
+                description="List of {key, query, is_counter_evidence?} (newsclip: 2-5 word keywords; x_topics/xai_web: research prompts; podcast: optional AND-matched keywords)"
             ),
         ] = None,
         providers: Annotated[
             list[str] | None,
-            Field(description="Optional Newsclip provider keys (e.g. ['ft', 'wsj', 'bloomberg'])"),
+            Field(
+                description=f"Optional Newsclip provider keys — paywalled: [{_PAYWALLED_PROVIDERS}]; open wire/press: [{_OPEN_PROVIDERS}]. Empty = all connected ({_ALL_NEWSCLIP_PROVIDERS})."
+            ),
         ] = None,
         shows: Annotated[
             list[str] | None,
             Field(
-                description="Optional Podcast show names (for podcast source; empty = all shows)"
+                description="Optional Podcast show substring filters (e.g. ['Acquired', 'BG2']; empty = all shows)"
             ),
         ] = None,
         description: Annotated[str, Field(max_length=400)] = "",
@@ -561,6 +576,12 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         attach_transcript: Annotated[
             bool, Field(description="Attach cleaned transcript for immediate podcast briefs")
         ] = True,
+        run_preview: Annotated[
+            bool,
+            Field(
+                description="If True, immediately enqueue a live dry-run preview after creation and return preview_run_id"
+            ),
+        ] = False,
     ) -> dict[str, Any]:
         sub = _caller()
         try:
@@ -668,7 +689,21 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
             QuotaExceededError,
         ) as exc:
             raise ToolError(str(exc)) from exc
-        return {"ok": True, "brief": created.model_dump(mode="json")}
+        result: dict[str, Any] = {"ok": True, "brief": created.model_dump(mode="json")}
+        if run_preview:
+            try:
+                preview_run_id = store.enqueue_preview_run(
+                    created.id,
+                    sub,
+                    previews_per_hour=settings.quotas.previews_per_hour,
+                    daily_source_call_budget=settings.quotas.daily_source_call_budget,
+                    viewer_groups=groups_context.get(),
+                )
+                result["preview_run_id"] = preview_run_id
+                result["next"] = f"Poll with briefs_read_report(run_id={preview_run_id!r})."
+            except (PermissionDeniedError, QuotaExceededError, StoreError) as exc:
+                result["preview_error"] = str(exc)
+        return result
 
     @server.tool(
         name="briefs_update",
@@ -973,9 +1008,16 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         out: dict[str, Any] = {
             "email": str(person.get("email") or ""),
             "timezone": str(person.get("timezone") or "UTC"),
+            "person_id_present": bool(str(person.get("person_id") or "").strip()),
             "global_pause_until": str(person.get("global_pause_until") or ""),
             "daily_source_calls_used": store.daily_source_calls_used(sub),
             "daily_source_call_budget": settings.quotas.daily_source_call_budget,
+            "quotas": {
+                "max_personal_briefs": settings.quotas.max_personal_briefs,
+                "max_handles_per_brief": settings.quotas.max_handles_per_brief,
+                "max_queries_per_brief": settings.quotas.max_queries_per_brief,
+                "daily_source_call_budget": settings.quotas.daily_source_call_budget,
+            },
             "revision": int(person.get("revision") or 1),
         }
         if include_deliveries:

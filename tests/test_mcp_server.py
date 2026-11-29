@@ -492,3 +492,80 @@ async def test_mcp_multisource_and_empty_email_warning(tmp_path: Path) -> None:
                 await client.call_tool("briefs_settings", {"timezone_name": "Asia/Hong_Kong"})
     finally:
         person_context.reset(tok)
+
+
+@pytest.mark.asyncio
+async def test_mcp_and_web_source_parity(tmp_path: Path) -> None:
+    from signal_briefs.models import NEWSCLIP_PROVIDER_GROUPS, SOURCE_KIND_META
+
+    settings, store, _curated = _seed_store(tmp_path)
+    mcp = create_mcp(settings, store)
+    app = create_app(
+        settings,
+        store,
+        identity_override=lambda req: (
+            {
+                "sub": req.headers.get("X-Test-Sub") or "alice",
+                "email": "alice@example.com",
+                "label": "Alice",
+            }
+            if req.headers.get("X-Test-Sub")
+            else None
+        ),
+    )
+    web_client = TestClient(app)
+
+    tok = person_context.set("alice")
+    try:
+        async with Client(mcp) as client:
+            # 1. briefs_settings exposes quotas & person_id_present for pre-flight checks.
+            st = json.loads((await client.call_tool("briefs_settings", {})).content[0].text)
+            assert st["quotas"]["max_queries_per_brief"] == settings.quotas.max_queries_per_brief
+            assert st["quotas"]["max_handles_per_brief"] == settings.quotas.max_handles_per_brief
+            assert st["person_id_present"] is False
+
+            # 2. briefs_create supports run_preview=True and returns preview_run_id.
+            created = json.loads(
+                (
+                    await client.call_tool(
+                        "briefs_create",
+                        {
+                            "title": "MCP Parity Multi",
+                            "archetype": "topic",
+                            "sources": [
+                                {
+                                    "kind": "newsclip",
+                                    "providers": ["ft", "reuters"],
+                                    "queries": [{"key": "q1", "query": "TSMC capex"}],
+                                },
+                                {
+                                    "kind": "xai_web",
+                                    "queries": [{"key": "q2", "query": "CoWoS supply"}],
+                                },
+                            ],
+                            "run_preview": True,
+                        },
+                    )
+                )
+                .content[0]
+                .text
+            )
+            assert created["ok"] is True
+            assert created.get("preview_run_id")
+            assert store.get_run(created["preview_run_id"], viewer_sub="alice") is not None
+
+            # 3. Every personal_allowed source kind in SOURCE_KIND_META is advertised on
+            #    both /?view=new and briefs_create tool schema, and all Newsclip providers match.
+            new_html = web_client.get("/?view=new", headers={"X-Test-Sub": "alice"}).text
+            tools = {t.name: t for t in await client.list_tools()}
+            create_schema_str = json.dumps(tools["briefs_create"].input_schema)
+            for kind, meta in SOURCE_KIND_META.items():
+                if meta.get("personal_allowed"):
+                    assert f'data-source-tile="{kind}"' in new_html
+                    assert kind in create_schema_str
+            for group_providers in NEWSCLIP_PROVIDER_GROUPS.values():
+                for key, _label in group_providers:
+                    assert f'data-newsclip-provider="{key}"' in new_html
+                    assert key in create_schema_str
+    finally:
+        person_context.reset(tok)

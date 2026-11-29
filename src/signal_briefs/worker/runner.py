@@ -779,8 +779,11 @@ class BriefWorker:
             return False
         try:
             seed_handles = json.loads(job["seed_handles_json"] or "[]")
+            preferred_sources = json.loads(job.get("preferred_sources_json") or "[]")
             sys_prompt, user_prompt = build_builder_prompts(
-                job["prompt"], seed_handles=seed_handles
+                job["prompt"],
+                seed_handles=seed_handles,
+                preferred_sources=preferred_sources,
             )
             draft, _model, _repaired = await self.llm.complete_json(
                 system_prompt=sys_prompt,

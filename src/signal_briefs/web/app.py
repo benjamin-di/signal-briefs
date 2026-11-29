@@ -31,6 +31,7 @@ from ..engine.footer import parse_footer, parse_producer, prepare_iframe_html
 from ..engine.render import render_external_shell
 from ..mcp_server import create_mcp, groups_context, person_context
 from ..models import (
+    NEWSCLIP_PROVIDER_GROUPS,
     SOURCE_KIND_META,
     Archetype,
     BriefDefinition,
@@ -938,31 +939,20 @@ def create_app(
         preview_modal = '<div id="preview-output" class="panel" hidden></div>'
         return hero + curated_section + personal_section + preview_modal
 
-    def _render_editor_view(person: dict[str, Any], brief: BriefDefinition | None) -> str:
+    def _render_editor_view(
+        person: dict[str, Any],
+        brief: BriefDefinition | None,
+        *,
+        current_suite: Suite | None = None,
+    ) -> str:
         is_edit = brief is not None
+        sub = str(person["subject"])
         tz = brief.schedule.timezone if brief else str(person["timezone"] or "UTC")
         title_val = brief.title if brief else ""
         desc_val = brief.description if brief else ""
-        arch_val = brief.archetype.value if brief else Archetype.PEOPLE_THEMES.value
-        primary_src = brief.primary_source if brief else None
-        extra_sources = brief.sources[1:] if brief and len(brief.sources) > 1 else []
-        kind_val = primary_src.kind if primary_src else "x_handles"
-        handles_val = "\n".join(primary_src.handles) if primary_src else ""
-        tmpl_val = (
-            primary_src.query_template if primary_src else "latest substantive posts from @{handle}"
-        )
-        excl_val = ", ".join(primary_src.excluded_handles) if primary_src else "grok"
-        providers_val = ", ".join(primary_src.providers) if primary_src else ""
-        shows_val = "\n".join(primary_src.shows) if primary_src else ""
-        queries_val = (
-            "\n".join(
-                f"{q.key} | {'counter' if q.is_counter_evidence else 'main'} | {q.query}"
-                for q in primary_src.queries
-            )
-            if primary_src
-            else ""
-        )
+        arch_val = brief.archetype.value if brief else Archetype.TOPIC.value
         ed = brief.editorial if brief else EditorialConfig()
+        lookback_val = brief.lookback_days if brief else 2
         slot_a_hour = (
             brief.schedule.slots[0].hour if brief and len(brief.schedule.slots) >= 1 else 8
         )
@@ -970,6 +960,37 @@ def create_app(
             brief.schedule.slots[1].hour if brief and len(brief.schedule.slots) >= 2 else None
         )
         day_pattern = brief.schedule.day_pattern.value if brief else DayPattern.DAILY.value
+        delivery_mode_val = brief.schedule.mode if brief else "slots"
+        attach_transcript_val = brief.schedule.attach_transcript if brief else True
+        has_person_id = bool(str(person.get("person_id") or "").strip())
+        used_calls = store.daily_source_calls_used(sub)
+        daily_budget = settings.quotas.daily_source_call_budget
+
+        newsclip_connect_url = ""
+        if current_suite is not None:
+            for link in current_suite.links:
+                if "newsclip" in link.label.lower() or "newsclip" in link.url.lower():
+                    newsclip_connect_url = link.url
+                    break
+
+        personal_kinds = [k for k, m in SOURCE_KIND_META.items() if m.get("personal_allowed")]
+        initial_sources: list[dict[str, Any]] = (
+            [s.model_dump(mode="json") for s in brief.sources]
+            if brief is not None
+            else [
+                {
+                    "kind": "newsclip",
+                    "handles": [],
+                    "query_template": "latest substantive posts from @{handle}",
+                    "queries": [{"key": "q1", "query": "", "is_counter_evidence": False}],
+                    "excluded_handles": ["grok"],
+                    "providers": [],
+                    "shows": [],
+                    "enable_image_understanding": True,
+                }
+            ]
+        )
+        active_kinds = {str(s.get("kind") or "") for s in initial_sources}
 
         health_html = ""
         if brief is not None:
@@ -990,28 +1011,183 @@ def create_app(
                 health_html = f'<div class="panel"><h3>Source Health</h3><div class="chips">{chips}</div></div>'
 
         extra_sources_note = ""
-        if extra_sources:
-            extra_labels = ", ".join(html.escape(s.kind) for s in extra_sources)
+        if brief is not None and len(brief.sources) > 1:
+            extra_labels = ", ".join(html.escape(s.kind) for s in brief.sources[1:])
             extra_sources_note = (
                 '<div class="callout info">'
-                f"<p>This brief also includes {len(extra_sources)} additional source(s) "
-                f"(<b>{extra_labels}</b>) configured via MCP/TOML. Saving changes below edits "
-                "the primary source and preserves those additional sources intact.</p></div>"
+                f"<p>Multi-source brief: 1 primary + {len(brief.sources) - 1} additional source(s) "
+                f"(<b>{extra_labels}</b>) — edit or remove any source card below.</p></div>"
+            )
+
+        def _render_newsclip_chips(selected: set[str]) -> str:
+            paywalled_btns = "".join(
+                f'<button type="button" class="pill-btn{" active" if key in selected else ""}" '
+                f'data-newsclip-provider="{html.escape(key, quote=True)}" '
+                f'aria-pressed="{"true" if key in selected else "false"}">{html.escape(lbl)}</button>'
+                for key, lbl in NEWSCLIP_PROVIDER_GROUPS["paywalled"]
+            )
+            open_btns = "".join(
+                f'<button type="button" class="pill-btn{" active" if key in selected else ""}" '
+                f'data-newsclip-provider="{html.escape(key, quote=True)}" '
+                f'aria-pressed="{"true" if key in selected else "false"}">{html.escape(lbl)}</button>'
+                for key, lbl in NEWSCLIP_PROVIDER_GROUPS["open"]
+            )
+            nc_link = (
+                f' · <a href="{html.escape(newsclip_connect_url, quote=True)}" target="_blank" rel="noopener noreferrer">Manage Newsclip logins ↗</a>'
+                if newsclip_connect_url
+                else ""
+            )
+            pid_warn = (
+                '<div class="callout warn small"><p><b>Newsclip requires <code>person_id</code> on your profile.</b> '
+                '<a href="/connections/login">Sign in again</a> via Pocket ID if Newsclip searches fail.</p></div>'
+                if not has_person_id
+                else ""
+            )
+            return (
+                f"{pid_warn}"
+                '<div class="nc-group"><div class="group-lbl">Paywalled (uses your Newsclip login)'
+                f'{nc_link}</div><div class="pill-row">{paywalled_btns}</div></div>'
+                '<div class="nc-group"><div class="group-lbl">Open wire &amp; press</div>'
+                f'<div class="pill-row">{open_btns}</div></div>'
+                '<p class="muted small">Leave all unchecked to search every connected Newsclip provider.</p>'
+            )
+
+        def _render_query_rows(queries_list: list[dict[str, Any]], *, kind: str) -> str:
+            placeholder_map = {
+                "newsclip": "e.g. TSMC Arizona capex",
+                "xai_web": "e.g. Primary-source announcements on CoWoS capacity and HBM4 supply",
+                "x_topics": "e.g. Firsthand GPU rental pricing and lead-time reports",
+                "podcast": "Optional 1–2 word keyword (e.g. Nvidia) — leave blank for all episodes",
+            }
+            ph = placeholder_map.get(kind, "Search query")
+            rows_src = queries_list or (
+                [{"key": "q1", "query": "", "is_counter_evidence": False}]
+                if kind != "podcast"
+                else []
+            )
+            rows_html = []
+            for idx, q in enumerate(rows_src, start=1):
+                qkey = str(q.get("key") or f"q{idx}")
+                qtext = str(q.get("query") or "")
+                is_cnt = bool(q.get("is_counter_evidence"))
+                rows_html.append(
+                    '<div class="query-row" data-query-row="true">'
+                    f'<input type="hidden" data-q-key value="{html.escape(qkey, quote=True)}">'
+                    f'<input type="text" data-q-text value="{html.escape(qtext, quote=True)}" placeholder="{html.escape(ph, quote=True)}">'
+                    '<label class="check counter-check" data-gauge-only'
+                    + (" hidden" if arch_val != "gauge" else "")
+                    + '><input type="checkbox" data-q-counter'
+                    + (" checked" if is_cnt else "")
+                    + "> Counter</label>"
+                    '<button type="button" class="button secondary btn-xs" data-remove-query aria-label="Remove query">×</button>'
+                    "</div>"
+                )
+            return (
+                '<div class="query-list" data-query-list>'
+                + "".join(rows_html)
+                + '</div><div><button type="button" class="button secondary btn-xs" data-add-query>+ Add query</button></div>'
+            )
+
+        def _render_source_card(src: dict[str, Any]) -> str:
+            kind = str(src.get("kind") or "newsclip")
+            meta = SOURCE_KIND_META.get(kind, SOURCE_KIND_META["newsclip"])
+            short_lbl = str(meta.get("short_label") or kind)
+            hint = str(meta.get("query_hint") or "")
+            body_parts: list[str] = []
+            if kind == "newsclip":
+                sel_provs = {str(p).lower() for p in (src.get("providers") or [])}
+                body_parts.append(_render_newsclip_chips(sel_provs))
+                body_parts.append(
+                    f'<div class="group-lbl">Search queries <span class="hint-inline">— {html.escape(hint)}</span></div>'
+                )
+                body_parts.append(_render_query_rows(list(src.get("queries") or []), kind=kind))
+            elif kind in {"xai_web", "x_topics"}:
+                body_parts.append(
+                    f'<div class="group-lbl">Research queries <span class="hint-inline">— {html.escape(hint)}</span></div>'
+                )
+                body_parts.append(_render_query_rows(list(src.get("queries") or []), kind=kind))
+                if kind == "x_topics":
+                    excl = ", ".join(src.get("excluded_handles") or ["grok"])
+                    body_parts.append(
+                        '<details class="card-advanced"><summary>Excluded handles</summary>'
+                        f'<div class="field"><input type="text" data-src-excluded value="{html.escape(excl, quote=True)}" placeholder="grok"></div></details>'
+                    )
+            elif kind == "podcast":
+                shows_txt = "\n".join(src.get("shows") or [])
+                body_parts.append(
+                    '<div class="field"><label>Podcast shows (optional)</label>'
+                    f'<textarea rows="2" data-src-shows placeholder="Leave blank for all shows — partial names match (e.g. Acquired, BG2)">{html.escape(shows_txt)}</textarea></div>'
+                )
+                body_parts.append(
+                    f'<div class="group-lbl">Keyword filter (optional) <span class="hint-inline">— {html.escape(hint)}</span></div>'
+                )
+                body_parts.append(_render_query_rows(list(src.get("queries") or []), kind=kind))
+                body_parts.append(
+                    '<div class="row-2">'
+                    '<div class="field"><label>Podcast delivery mode</label>'
+                    "<select data-src-delivery-mode>"
+                    f'<option value="slots"{" selected" if delivery_mode_val == "slots" else ""}>Scheduled digest (AM/PM slots)</option>'
+                    f'<option value="immediate"{" selected" if delivery_mode_val == "immediate" else ""}>Per-episode as ready (sole podcast source)</option>'
+                    "</select></div>"
+                    '<label class="check"><input type="checkbox" data-src-attach-transcript'
+                    + (" checked" if attach_transcript_val else "")
+                    + "> Attach cleaned transcript (per-episode mode)</label>"
+                    "</div>"
+                )
+            elif kind == "x_handles":
+                handles_txt = "\n".join(src.get("handles") or [])
+                tmpl = str(src.get("query_template") or "latest substantive posts from @{handle}")
+                body_parts.append(
+                    f'<div class="field"><label>X Handles <span class="hint-inline">— {html.escape(hint)}</span></label>'
+                    f'<textarea rows="4" data-src-handles placeholder="handle1&#10;handle2">{html.escape(handles_txt)}</textarea></div>'
+                )
+                body_parts.append(
+                    '<details class="card-advanced"><summary>Per-handle query template</summary>'
+                    f'<div class="field"><input type="text" data-src-template value="{html.escape(tmpl, quote=True)}"></div></details>'
+                )
+            return (
+                f'<div class="source-card" data-source-card="{html.escape(kind, quote=True)}">'
+                '<div class="source-card-head">'
+                f'<div class="source-card-title"><h3>{html.escape(short_lbl)}</h3>'
+                '<span class="meta-tag" data-source-count></span></div>'
+                '<button type="button" class="button secondary btn-xs" data-remove-source>Remove</button>'
+                "</div>" + "".join(body_parts) + "</div>"
             )
 
         builder_panel = ""
         if not is_edit:
+            builder_source_pills = (
+                '<button type="button" class="pill-btn active" data-builder-source="auto" aria-pressed="true">Auto</button>'
+                + "".join(
+                    f'<button type="button" class="pill-btn" data-builder-source="{html.escape(k, quote=True)}" aria-pressed="false">'
+                    f"{html.escape(str(SOURCE_KIND_META[k]['short_label']))}</button>"
+                    for k in personal_kinds
+                )
+            )
+            recipe_pills = "".join(
+                f'<button type="button" class="pill-btn recipe" data-recipe="{key}">{html.escape(lbl)}</button>'
+                for key, lbl in (
+                    ("financial_press", "Financial Press Watch"),
+                    ("podcast_digest", "Podcast Digest"),
+                    ("signal_gauge", "Signal Gauge"),
+                    ("x_accounts", "X Accounts"),
+                )
+            )
             builder_panel = (
                 '<article class="panel builder-panel">'
-                f'<div class="card-head"><h2>AI Brief Builder</h2>{badge("Recommended", "info")}</div>'
-                '<p class="muted small">Describe what you want to monitor in 1–2 sentences. '
-                "We will draft balanced queries (including counter-evidence for gauges) and fill the form below.</p>"
+                f'<div class="card-head"><h2>AI Brief Builder</h2>{badge("Multi-source", "info")}</div>'
+                '<p class="muted small">Describe what you want to track and optionally pick which sources to use — or click a starter recipe to pre-fill the composer below.</p>'
                 '<form id="builder-form" method="post" action="/connections/builder">'
                 '<div class="stack">'
-                '<div class="field"><label for="builder-goal">What do you want to track?</label>'
-                '<textarea id="builder-goal" name="goal" rows="2" placeholder="e.g. Track whether datacenter GPU rental scarcity is easing or tightening"></textarea></div>'
-                '<div class="field"><label for="builder-handles">Optional seed handles (comma-separated)</label>'
-                '<input id="builder-handles" name="seed_handles" type="text" placeholder="@handle1, @handle2"></div>'
+                '<div class="field"><label for="builder-goal">What do you want to monitor?</label>'
+                '<textarea id="builder-goal" name="goal" rows="2" placeholder="e.g. Semiconductor export controls and TSMC capex across financial press and podcasts"></textarea></div>'
+                '<div class="builder-row"><span class="group-lbl">Sources</span>'
+                f'<div class="pill-row" role="group" aria-label="Preferred sources">{builder_source_pills}</div></div>'
+                '<div id="builder-preferred-inputs"></div>'
+                '<div class="builder-row"><span class="group-lbl">Starters</span>'
+                f'<div class="pill-row" role="group" aria-label="Starter recipes">{recipe_pills}</div></div>'
+                '<details class="card-advanced"><summary>Optional seeds (@handles, publications, or shows)</summary>'
+                '<div class="field"><input id="builder-handles" name="seed_handles" type="text" placeholder="e.g. @SemiAnalysis_, Acquired, FT"></div></details>'
                 '<div class="form-error" role="alert"></div>'
                 '<div class="actions"><button type="submit" class="button">Draft brief with AI</button>'
                 '<span id="builder-status" class="muted small"></span></div>'
@@ -1032,20 +1208,25 @@ def create_app(
             else ""
         )
 
-        arch_opts = "".join(
-            f'<option value="{v}"' + (" selected" if arch_val == v else "") + f">{lbl}</option>"
-            for v, lbl in [
-                ("people_themes", "People & Themes (follow accounts)"),
-                ("gauge", "Signal Gauge (3-state dial + counter-evidence)"),
-                ("topic", "Topic Digest (general developments)"),
-            ]
+        source_tiles_html = "".join(
+            f'<button type="button" class="src-tile{" selected" if k in active_kinds else ""}" '
+            f'data-source-tile="{html.escape(k, quote=True)}" '
+            f'aria-pressed="{"true" if k in active_kinds else "false"}">'
+            f"<b>{html.escape(str(SOURCE_KIND_META[k]['short_label']))}</b>"
+            f"<span>{html.escape(str(SOURCE_KIND_META[k]['description']))}</span></button>"
+            for k in personal_kinds
         )
-        kind_opts = "".join(
-            f'<option value="{v}"'
-            + (" selected" if kind_val == v else "")
-            + f">{html.escape(str(meta['label']))}</option>"
-            for v, meta in SOURCE_KIND_META.items()
-            if meta.get("personal_allowed")
+        source_cards_html = "".join(_render_source_card(s) for s in initial_sources)
+
+        arch_cards = "".join(
+            f'<button type="button" class="arch-card{" active" if arch_val == v else ""}" '
+            f'data-arch-card="{v}" aria-pressed="{"true" if arch_val == v else "false"}">'
+            f"<b>{html.escape(lbl)}</b><span>{html.escape(sub_lbl)}</span></button>"
+            for v, lbl, sub_lbl in (
+                ("topic", "Topic Digest", "Executive summary, key themes & notable takes"),
+                ("gauge", "Signal Gauge", "3-state dial + explicit counter-evidence"),
+                ("people_themes", "People & Themes", "Per-account digest (best for X Accounts)"),
+            )
         )
         day_opts = "".join(
             f'<option value="{v}"' + (" selected" if day_pattern == v else "") + f">{lbl}</option>"
@@ -1055,61 +1236,111 @@ def create_app(
                 ("market_week", "Market week (Sun PM – Fri PM)"),
             ]
         )
-        delivery_mode_val = brief.schedule.mode if brief else "slots"
-        attach_transcript_val = brief.schedule.attach_transcript if brief else True
-        delivery_mode_opts = "".join(
-            f'<option value="{v}"'
-            + (" selected" if delivery_mode_val == v else "")
-            + f">{lbl}</option>"
-            for v, lbl in [
-                ("slots", "Scheduled digest (AM/PM slots)"),
-                ("immediate", "Per-episode as ready (Podcast Digest only)"),
-            ]
+        g_high, g_mid, g_low = ed.gauge_labels
+        composer_meta = json.dumps(
+            {
+                "maxQueries": settings.quotas.max_queries_per_brief,
+                "maxHandles": settings.quotas.max_handles_per_brief,
+                "dailyUsed": used_calls,
+                "dailyBudget": daily_budget,
+                "hasPersonId": has_person_id,
+                "newsclipConnectUrl": newsclip_connect_url,
+                "newsclipGroups": {
+                    grp: [{"key": k, "label": lbl} for k, lbl in items]
+                    for grp, items in NEWSCLIP_PROVIDER_GROUPS.items()
+                },
+                "sourceMeta": {
+                    k: {
+                        "shortLabel": SOURCE_KIND_META[k]["short_label"],
+                        "queryHint": SOURCE_KIND_META[k]["query_hint"],
+                        "defaultLookback": SOURCE_KIND_META[k]["default_lookback_days"],
+                    }
+                    for k in personal_kinds
+                },
+            }
+        )
+        submit_actions = (
+            '<button type="submit" class="button">Save changes</button>'
+            '<a class="button secondary" href="/?view=briefs">Cancel</a>'
+            if is_edit
+            else (
+                '<button type="submit" name="run_preview" value="1" class="button">Create &amp; run preview</button>'
+                '<button type="submit" class="button secondary">Create brief</button>'
+                '<a class="button quiet" href="/?view=briefs">Cancel</a>'
+            )
         )
 
         form_html = (
-            f'<article class="panel"><form id="brief-editor-form" method="post" action="{action}">'
+            f'<form id="brief-editor-form" method="post" action="{action}" '
+            f'data-composer-config="{html.escape(composer_meta, quote=True)}" '
+            f'data-initial-sources="{html.escape(json.dumps(initial_sources), quote=True)}">'
+            f'<input type="hidden" id="b-sources-json" name="sources_json" value="">'
+            f'<input type="hidden" id="b-arch" name="archetype" value="{html.escape(arch_val, quote=True)}">'
+            f'<input type="hidden" id="b-dmode" name="delivery_mode" value="{html.escape(delivery_mode_val, quote=True)}">'
+            f'<input type="hidden" id="b-attach" name="attach_transcript" value="{"on" if attach_transcript_val else ""}">'
             '<div class="stack">'
-            f'<div class="field"><label for="b-title">Title</label><input id="b-title" name="title" required value="{html.escape(title_val, quote=True)}"></div>'
-            f'<div class="field"><label for="b-desc">Short description</label><input id="b-desc" name="description" value="{html.escape(desc_val, quote=True)}"></div>'
-            '<div class="row-2">'
-            f'<div class="field"><label for="b-arch">Report archetype</label><select id="b-arch" name="archetype">{arch_opts}</select></div>'
-            f'<div class="field"><label for="b-kind">Source adapter</label><select id="b-kind" name="source_kind">{kind_opts}</select></div>'
+            # Step 1: Sources
+            '<article class="panel">'
+            '<div class="card-head"><h2>1. Sources</h2>'
+            f'<span id="source-count-badge" class="muted small">{len(initial_sources)} of 5 sources</span></div>'
+            f'<div class="source-picker" role="group" aria-label="Select sources">{source_tiles_html}</div>'
+            f"{extra_sources_note}"
+            f'<div id="source-cards" class="stack">{source_cards_html}</div>'
+            '<div id="composer-quota" class="quota-bar">'
+            f'<span>Queries: <b id="q-used">0</b> / {settings.quotas.max_queries_per_brief} · '
+            f'Handles: <b id="h-used">0</b> / {settings.quotas.max_handles_per_brief}</span>'
+            f'<span>Est. <b id="c-used">0</b> calls/run · Today: {used_calls} / {daily_budget}</span>'
             "</div>"
-            '<div class="field" data-source-field="handles"><label for="b-handles">X Handles (one per line or comma-separated, for x_handles)</label>'
-            f'<textarea id="b-handles" name="handles" rows="4" placeholder="handle1&#10;handle2">{html.escape(handles_val)}</textarea></div>'
-            f'<div class="field" data-source-field="query_template"><label for="b-qtmpl">Per-handle query template</label><input id="b-qtmpl" name="query_template" value="{html.escape(tmpl_val, quote=True)}"></div>'
-            '<div class="field" data-source-field="queries"><label for="b-queries">Topic queries (one per line: <code>key | main|counter | query text</code>)</label>'
-            f'<textarea id="b-queries" name="queries" rows="5" placeholder="procurement | main | Firsthand GPU rental reports...&#10;easing | counter | Evidence scarcity is easing...">{html.escape(queries_val)}</textarea></div>'
-            f'<div class="field" data-source-field="excluded_handles"><label for="b-excl">Excluded handles</label><input id="b-excl" name="excluded_handles" value="{html.escape(excl_val, quote=True)}"></div>'
-            '<div class="row-2">'
-            f'<div class="field" data-source-field="providers"><label for="b-providers">Newsclip providers (comma-separated, optional)</label><input id="b-providers" name="providers" placeholder="ft, wsj, bloomberg" value="{html.escape(providers_val, quote=True)}"></div>'
-            f'<div class="field" data-source-field="shows"><label for="b-shows">Podcast shows (one per line or comma-separated, optional)</label><textarea id="b-shows" name="shows" rows="2" placeholder="All shows if blank">{html.escape(shows_val)}</textarea></div>'
-            "</div>"
-            + extra_sources_note
-            + '<div class="field"><label for="b-focus">Editorial focus</label>'
+            "</article>"
+            # Step 2: Format & Editorial
+            '<article class="panel">'
+            "<h2>2. Format &amp; Editorial</h2>"
+            f'<div class="arch-grid" role="group" aria-label="Report archetype">{arch_cards}</div>'
+            '<div id="people-warn" class="callout info small" hidden>'
+            "<p><b>Tip:</b> People &amp; Themes works best with X Accounts. For Newsclip, Web Search, or Podcasts, Topic Digest usually reads cleaner.</p></div>"
+            f'<div class="field"><label for="b-title">Title</label><input id="b-title" name="title" required value="{html.escape(title_val, quote=True)}" placeholder="e.g. Semis &amp; Export Controls Brief"></div>'
+            f'<div class="field"><label for="b-desc">Short description</label><input id="b-desc" name="description" value="{html.escape(desc_val, quote=True)}" placeholder="One-line summary shown on your Briefs list"></div>'
+            '<div class="field"><label for="b-focus">Editorial focus</label>'
             f'<textarea id="b-focus" name="focus" rows="2">{html.escape(ed.focus)}</textarea></div>'
+            f'<div id="gauge-fields" class="stack"{" hidden" if arch_val != "gauge" else ""}>'
+            '<div class="row-3">'
+            f'<div class="field"><label for="b-gl-high">Gauge high label</label><input id="b-gl-high" name="gauge_label_high" value="{html.escape(g_high, quote=True)}"></div>'
+            f'<div class="field"><label for="b-gl-mid">Gauge mid label</label><input id="b-gl-mid" name="gauge_label_mid" value="{html.escape(g_mid, quote=True)}"></div>'
+            f'<div class="field"><label for="b-gl-low">Gauge low label</label><input id="b-gl-low" name="gauge_label_low" value="{html.escape(g_low, quote=True)}"></div>'
+            "</div>"
+            '<div class="field"><label for="b-grules">Gauge evidence rules</label>'
+            f'<textarea id="b-grules" name="gauge_rules" rows="2">{html.escape(ed.gauge_rules)}</textarea></div>'
+            "</div>"
+            '<details class="card-advanced"><summary>Advanced editorial (signal bar, noise filter, jargon audience)</summary>'
+            '<div class="stack">'
             '<div class="row-2">'
             f'<div class="field"><label for="b-signal">Top-signal bar</label><input id="b-signal" name="signal_bar" value="{html.escape(ed.signal_bar, quote=True)}"></div>'
             f'<div class="field"><label for="b-noise">Noise filter</label><input id="b-noise" name="noise_filter" value="{html.escape(ed.noise_filter, quote=True)}"></div>'
             "</div>"
+            f'<div class="field"><label for="b-jargon">Jargon audience</label><input id="b-jargon" name="jargon_audience" value="{html.escape(ed.jargon_audience, quote=True)}"></div>'
+            "</div></details>"
+            "</article>"
+            # Step 3: Schedule & Lookback
+            '<article class="panel">'
+            "<h2>3. Schedule &amp; Lookback</h2>"
+            f'<div id="immediate-schedule-note" class="callout info small"{" hidden" if delivery_mode_val != "immediate" else ""}>'
+            "<p>Delivered immediately as each matching podcast episode finishes processing.</p></div>"
+            f'<div id="slot-schedule-fields" class="stack"{" hidden" if delivery_mode_val == "immediate" else ""}>'
             '<div class="row-3">'
             f'<div class="field"><label for="b-tz">Schedule timezone</label>{render_timezone_select(tz, field_id="b-tz", name="schedule_timezone")}</div>'
             f'<div class="field"><label for="b-h1">Primary fire hour</label>{render_hour_select(slot_a_hour, field_id="b-h1", name="slot_a_hour")}</div>'
             f'<div class="field"><label for="b-h2">Second fire hour (optional)</label>{render_hour_select(slot_b_hour, field_id="b-h2", name="slot_b_hour", allow_empty=True)}</div>'
             "</div>"
             '<div class="row-2">'
-            f'<div class="field" data-source-field="delivery_mode"><label for="b-dmode">Delivery mode</label><select id="b-dmode" name="delivery_mode">{delivery_mode_opts}</select></div>'
             f'<div class="field"><label for="b-days">Day pattern</label><select id="b-days" name="day_pattern">{day_opts}</select></div>'
+            f'<div class="field"><label for="b-lookback">Lookback window (days)</label><input id="b-lookback" type="number" name="lookback_days" min="1" max="14" value="{lookback_val}"></div>'
             "</div>"
-            '<label class="check" data-source-field="attach_transcript"><input type="checkbox" name="attach_transcript"'
-            + (" checked" if attach_transcript_val else "")
-            + "> Attach cleaned transcript (for per-episode podcast briefs)</label>"
+            "</div>"
             '<div class="form-error" role="alert"></div>'
-            '<div class="actions">'
-            f'<button type="submit" class="button">{"Save changes" if is_edit else "Create brief"}</button>'
-            '<a class="button secondary" href="/?view=briefs">Cancel</a>'
-            "</div></div></form>" + delete_block + "</article>"
+            f'<div class="actions">{submit_actions}</div>'
+            f"{delete_block}"
+            "</article>"
+            "</div></form>"
         )
         return builder_panel + health_html + form_html
 
@@ -1577,8 +1808,8 @@ def create_app(
                 _hub_html(
                     hub_page(
                         "New Brief",
-                        _render_editor_view(person, None),
-                        intro="Use the AI Brief Builder or configure sources and schedule directly.",
+                        _render_editor_view(person, None, current_suite=current_suite),
+                        intro="Combine Newsclip, Web Search, Podcasts, and X — or let the AI Builder draft one for you.",
                         active_view="new",
                         account_label=account_label,
                         suite=current_suite,
@@ -1621,7 +1852,7 @@ def create_app(
                 _hub_html(
                     hub_page(
                         f"Edit {brief.title}",
-                        _render_editor_view(person, brief),
+                        _render_editor_view(person, brief, current_suite=current_suite),
                         active_view="briefs",
                         account_label=account_label,
                         suite=current_suite,
@@ -1705,52 +1936,81 @@ def create_app(
     ) -> BriefDefinition:
         title = str(form.get("title") or "").strip()
         desc = str(form.get("description") or "").strip()
-        archetype = Archetype(str(form.get("archetype") or "people_themes"))
-        kind = str(form.get("source_kind") or "x_handles")
-        raw_handles = re.split(r"[\n,]+", str(form.get("handles") or ""))
-        handles = [h.strip().lstrip("@") for h in raw_handles if h.strip()]
-        raw_excl = re.split(r"[\n,]+", str(form.get("excluded_handles") or "grok"))
-        excluded = [h.strip().lstrip("@") for h in raw_excl if h.strip()]
-        raw_providers = re.split(r"[\n,]+", str(form.get("providers") or ""))
-        providers = [p.strip() for p in raw_providers if p.strip()]
-        raw_shows = re.split(r"[\n,]+", str(form.get("shows") or ""))
-        shows = [s.strip() for s in raw_shows if s.strip()]
+        archetype = Archetype(str(form.get("archetype") or "topic"))
 
-        queries: list[TopicQuerySpec] = []
-        for idx, line in enumerate(str(form.get("queries") or "").splitlines(), start=1):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            parts = [p.strip() for p in stripped.split("|", 2)]
-            if len(parts) == 3:
-                qkey, qmode, qtext = parts
-                queries.append(
-                    TopicQuerySpec(
-                        key=qkey,
-                        query=qtext,
-                        is_counter_evidence=qmode.lower().startswith("counter"),
+        raw_sources_json = str(form.get("sources_json") or "").strip()
+        if raw_sources_json:
+            try:
+                parsed_raw = json.loads(raw_sources_json)
+            except json.JSONDecodeError as exc:
+                raise ValueError("invalid sources_json payload") from exc
+            if not isinstance(parsed_raw, list) or not (1 <= len(parsed_raw) <= 5):
+                raise ValueError("brief must configure between 1 and 5 sources")
+            all_sources = [SourceSpec.model_validate(item) for item in parsed_raw]
+            for sp in all_sources:
+                if not SOURCE_KIND_META.get(sp.kind, {}).get("personal_allowed"):
+                    raise ValueError(f"source kind {sp.kind!r} is not allowed on personal briefs")
+        else:
+            kind = str(form.get("source_kind") or "x_handles")
+            raw_handles = re.split(r"[\n,]+", str(form.get("handles") or ""))
+            handles = [h.strip().lstrip("@") for h in raw_handles if h.strip()]
+            raw_excl = re.split(r"[\n,]+", str(form.get("excluded_handles") or "grok"))
+            excluded = [h.strip().lstrip("@") for h in raw_excl if h.strip()]
+            raw_providers = re.split(r"[\n,]+", str(form.get("providers") or ""))
+            providers = [p.strip() for p in raw_providers if p.strip()]
+            raw_shows = re.split(r"[\n,]+", str(form.get("shows") or ""))
+            shows = [s.strip() for s in raw_shows if s.strip()]
+
+            queries: list[TopicQuerySpec] = []
+            for idx, line in enumerate(str(form.get("queries") or "").splitlines(), start=1):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                parts = [p.strip() for p in stripped.split("|", 2)]
+                if len(parts) == 3:
+                    qkey, qmode, qtext = parts
+                    queries.append(
+                        TopicQuerySpec(
+                            key=qkey,
+                            query=qtext,
+                            is_counter_evidence=qmode.lower().startswith("counter"),
+                        )
                     )
-                )
-            else:
-                queries.append(TopicQuerySpec(key=f"q{idx}", query=stripped))
+                else:
+                    queries.append(TopicQuerySpec(key=f"q{idx}", query=stripped))
 
-        primary_source = SourceSpec(
-            kind=kind,  # type: ignore[arg-type]
-            handles=handles,
-            query_template=str(
-                form.get("query_template") or "latest substantive posts from @{handle}"
+            primary_source = SourceSpec(
+                kind=kind,  # type: ignore[arg-type]
+                handles=handles,
+                query_template=str(
+                    form.get("query_template") or "latest substantive posts from @{handle}"
+                ).strip(),
+                queries=queries,
+                excluded_handles=excluded,
+                providers=providers,
+                shows=shows,
+            )
+            all_sources = [primary_source, *(extra_sources or [])]
+
+        ed_defaults = EditorialConfig()
+        ed_kwargs: dict[str, Any] = {
+            "focus": str(form.get("focus") or ed_defaults.focus).strip(),
+            "signal_bar": str(form.get("signal_bar") or ed_defaults.signal_bar).strip(),
+            "noise_filter": str(form.get("noise_filter") or ed_defaults.noise_filter).strip(),
+            "jargon_audience": str(
+                form.get("jargon_audience") or ed_defaults.jargon_audience
             ).strip(),
-            queries=queries,
-            excluded_handles=excluded,
-            providers=providers,
-            shows=shows,
-        )
-        all_sources = [primary_source, *(extra_sources or [])]
-        editorial = EditorialConfig(
-            focus=str(form.get("focus") or EditorialConfig().focus).strip(),
-            signal_bar=str(form.get("signal_bar") or EditorialConfig().signal_bar).strip(),
-            noise_filter=str(form.get("noise_filter") or EditorialConfig().noise_filter).strip(),
-        )
+        }
+        g_high = str(form.get("gauge_label_high") or "").strip()
+        g_mid = str(form.get("gauge_label_mid") or "").strip()
+        g_low = str(form.get("gauge_label_low") or "").strip()
+        if g_high and g_mid and g_low:
+            ed_kwargs["gauge_labels"] = (g_high, g_mid, g_low)
+        g_rules = str(form.get("gauge_rules") or "").strip()
+        if g_rules:
+            ed_kwargs["gauge_rules"] = g_rules
+        editorial = EditorialConfig(**ed_kwargs)
+
         sched_tz = str(form.get("schedule_timezone") or "UTC").strip()
         try:
             ZoneInfo(sched_tz)
@@ -1765,12 +2025,21 @@ def create_app(
                 slots.append(
                     ScheduleSlot(key="slot_b", hour=h2, minute=0, label="PM" if h2 >= 12 else "AM")
                 )
+        is_sole_podcast = len(all_sources) == 1 and all_sources[0].kind == "podcast"
         delivery_mode = (
-            str(form.get("delivery_mode") or "slots").strip() if kind == "podcast" else "slots"
+            str(form.get("delivery_mode") or "slots").strip() if is_sole_podcast else "slots"
         )
         if delivery_mode not in {"slots", "immediate"}:
             raise ValueError(f"invalid delivery_mode: {delivery_mode}")
-        attach_transcript = form.get("attach_transcript") is not None
+        raw_attach = form.get("attach_transcript")
+        attach_transcript = raw_attach is not None and str(raw_attach).strip().lower() not in {
+            "",
+            "0",
+            "false",
+            "off",
+        }
+        raw_lookback = str(form.get("lookback_days") or "").strip()
+        lookback_days = int(raw_lookback) if raw_lookback else 2
         schedule = ScheduleConfig(
             timezone=sched_tz,
             mode=delivery_mode,  # type: ignore[arg-type]
@@ -1788,6 +2057,7 @@ def create_app(
             sources=all_sources,
             editorial=editorial,
             schedule=schedule,
+            lookback_days=lookback_days,
         )
 
     async def create_brief(request: Request) -> Response:
@@ -1796,7 +2066,8 @@ def create_app(
         res = _require_auth(request)
         if isinstance(res, Response):
             return res
-        _ident, person = res
+        ident, person = res
+        viewer_groups = _extract_groups(ident)
         form = await request.form()
         try:
             brief = _parse_brief_form(form, owner_sub=str(person["subject"]))
@@ -1821,8 +2092,31 @@ def create_app(
                 ),
                 status_code=status,
             )
+        run_preview = str(form.get("run_preview") or "").strip().lower() in {
+            "1",
+            "true",
+            "on",
+            "yes",
+        }
+        preview_run_id: str | None = None
+        if run_preview:
+            try:
+                preview_run_id = store.enqueue_preview_run(
+                    created.id,
+                    str(person["subject"]),
+                    previews_per_hour=settings.quotas.previews_per_hour,
+                    daily_source_call_budget=settings.quotas.daily_source_call_budget,
+                    viewer_groups=viewer_groups,
+                )
+            except (PermissionDeniedError, StoreError, QuotaExceededError):
+                preview_run_id = None
         if _wants_json(request):
-            return JSONResponse({"ok": True, "id": created.id})
+            payload: dict[str, Any] = {"ok": True, "id": created.id}
+            if preview_run_id:
+                payload["preview_run_id"] = preview_run_id
+            return JSONResponse(payload)
+        if preview_run_id:
+            return RedirectResponse(f"/connections/runs/{preview_run_id}", status_code=303)
         return RedirectResponse("/?view=briefs", status_code=303)
 
     async def update_brief(request: Request) -> Response:
@@ -2220,11 +2514,18 @@ def create_app(
             )
         seed_raw = re.split(r"[\n,]+", str(form.get("seed_handles") or ""))
         seeds = [h.strip().lstrip("@") for h in seed_raw if h.strip()]
+        allowed_kinds = {k for k, m in SOURCE_KIND_META.items() if m.get("personal_allowed")}
+        preferred_sources = [
+            str(s).strip()
+            for s in form.getlist("preferred_sources")
+            if str(s).strip() in allowed_kinds
+        ]
         try:
             job_id = store.enqueue_builder_job(
                 str(person["subject"]),
                 goal,
                 seed_handles=seeds,
+                preferred_sources=preferred_sources,
                 drafts_per_hour=settings.quotas.builder_drafts_per_hour,
             )
         except QuotaExceededError as exc:

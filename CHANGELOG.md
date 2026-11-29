@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.26.0] - 2026-11-29
+
+### Added
+
+- Full field-level MCP parity with the Web UI brief editor: added optional `jargon_audience` on `briefs_create` and `briefs_update`, plus optional `description` and `archetype` on `briefs_update`, locked down by `test_mcp_and_web_source_parity`.
+
+### Upgrade
+
+- Action required: None. Additive optional MCP tool parameters only.
+- Rollback: Compatible with `0.25.1`; no SQLite schema changes.
+
 ## [0.25.1] - 2026-11-29
 
 ### Fixed

@@ -305,7 +305,6 @@ def hub_page(
     effective_suite = suite if show_nav else None
     tabs = [
         ("briefs", "Briefs"),
-        ("new", "New Brief"),
         ("history", "History"),
     ]
     nav_links = "".join(

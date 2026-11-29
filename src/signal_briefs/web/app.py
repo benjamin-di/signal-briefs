@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from importlib import resources
 from typing import Any, Callable
-from urllib.parse import urlencode, urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from signin_window.connections import Suite, SuiteDirectory, badge
@@ -47,6 +47,7 @@ from ..models import (
     SourceSpec,
     TopicQuerySpec,
     Visibility,
+    is_pause_active,
 )
 from ..store import PermissionDeniedError, QuotaExceededError, Store, StoreError
 from .ui import (
@@ -230,10 +231,44 @@ _BRIEF_CONTENT_CSP = (
 _SAFE_RETURN_PATH_RE = re.compile(
     r"^(/connections/runs/[A-Za-z0-9_-]{1,64}|/connections/briefs/[A-Za-z0-9_-]{1,64}/sample|/\?view=(briefs|new|history))$"
 )
+_SAFE_SLUG_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
+_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 def _safe_return_path(raw: str | None) -> str | None:
-    if not raw or not _SAFE_RETURN_PATH_RE.fullmatch(raw):
+    if not raw or len(raw) > 512:
+        return None
+    if _SAFE_RETURN_PATH_RE.fullmatch(raw):
+        return raw
+    if not raw.startswith("/?"):
+        return None
+    parsed = urlparse(raw)
+    if parsed.scheme or parsed.netloc or parsed.path != "/" or parsed.fragment:
+        return None
+    pairs = parse_qsl(parsed.query, keep_blank_values=False)
+    params = dict(pairs)
+    if params.get("view") != "history":
+        return None
+    allowed_keys = {"view", "scope", "brief", "run", "days", "q", "offset"}
+    if not set(params).issubset(allowed_keys):
+        return None
+    scope = params.get("scope", "")
+    if scope and scope not in {"digests", "previews", "issues", "emailed"}:
+        return None
+    brief = params.get("brief", "")
+    if brief and not _SAFE_SLUG_RE.fullmatch(brief):
+        return None
+    run = params.get("run", "")
+    if run and not _SAFE_RUN_ID_RE.fullmatch(run):
+        return None
+    days = params.get("days", "")
+    if days and days not in {"7", "30", "90"}:
+        return None
+    offset = params.get("offset", "")
+    if offset and (not offset.isdigit() or int(offset) > 10000):
+        return None
+    q = params.get("q", "")
+    if len(q) > 120:
         return None
     return raw
 
@@ -662,101 +697,228 @@ def create_app(
 
     # ---------- View renderers --------------------------------------------
 
+    def _human_source_chip(b: BriefDefinition) -> str:
+        is_external = b.is_external()
+        is_immediate = b.schedule.mode == "immediate"
+        if b.archetype == Archetype.GAUGE:
+            return "Gauge"
+        if is_external:
+            return "Alerts" if is_immediate else ""
+        primary = b.primary_source
+        if primary.kind == "podcast":
+            return "Per-episode" if is_immediate else "Podcast"
+        if primary.kind == "x_handles":
+            n = len(primary.handles)
+            return f"X · {n} accounts" if n else "X"
+        if primary.kind == "x_topics":
+            return "X topics"
+        if primary.kind == "newsclip":
+            return "News"
+        if primary.kind == "xai_web":
+            return "Web"
+        return ""
+
+    def _effective_cadence_label(b: BriefDefinition, item: dict[str, Any], tz: str) -> str:
+        is_external = b.is_external()
+        is_immediate = b.schedule.mode == "immediate"
+        slot_mode = str(item.get("slot_mode") or "all")
+        parts: list[str] = []
+        if b.schedule.cadence_labels and slot_mode in b.schedule.cadence_labels:
+            if slot_mode == "all" and b.schedule.schedule_label:
+                parts.append(b.schedule.schedule_label)
+            else:
+                parts.append(b.schedule.cadence_labels[slot_mode])
+        elif b.schedule.schedule_label:
+            parts.append(b.schedule.schedule_label)
+        elif is_external and is_immediate:
+            parts.append("Event-driven")
+        elif is_immediate:
+            parts.append(f"As episodes finish (every {b.schedule.poll_interval_minutes} min)")
+        else:
+            active_slots = b.schedule.slots
+            if slot_mode == "slot_a" and len(active_slots) >= 1:
+                active_slots = [active_slots[0]]
+            elif slot_mode == "slot_b" and len(active_slots) >= 2:
+                active_slots = [active_slots[1]]
+            formatted = [format_slot_local(s, b.schedule.timezone, tz) for s in active_slots]
+            if len(formatted) >= 2:
+                # Avoid repeating timezone suffix across both slots when identical.
+                tz_parts = [f.rsplit(" ", 1) for f in formatted]
+                if all(len(p) == 2 for p in tz_parts) and len({p[1] for p in tz_parts}) == 1:
+                    times = ", ".join(p[0] for p in tz_parts)
+                    parts.append(f"{times} {tz_parts[0][1]}")
+                else:
+                    parts.append(", ".join(formatted))
+            elif formatted:
+                parts.append(formatted[0])
+        if item.get("weekdays_only") and b.schedule.show_weekdays_only:
+            parts.append("Weekdays")
+        return " · ".join(p for p in parts if p)
+
     def _render_briefs_view(person: dict[str, Any], viewer_groups: frozenset[str]) -> str:
         sub = str(person["subject"])
         tz = str(person["timezone"] or "UTC")
         raw_email = str(person["email"] or "").strip()
         entries = store.list_briefs_for_person(sub, viewer_groups=viewer_groups)
 
+        brief_ids = [item["brief"].id for item in entries]
+        gauge_ids = [
+            item["brief"].id for item in entries if item["brief"].archetype == Archetype.GAUGE
+        ]
+        overview = store.brief_overview_metadata(
+            sub,
+            brief_ids,
+            gauge_brief_ids=gauge_ids,
+            viewer_groups=viewer_groups,
+        )
+        sample_brief_ids = store.brief_ids_with_samples()
+
+        def _is_brief_paused(item: dict[str, Any]) -> bool:
+            return is_pause_active(item.get("pause_until"), tz)
+
         active_count = sum(
             1
             for item in entries
-            if item["subscribed"] and item["sub_enabled"] and not item["pause_until"]
+            if item["subscribed"] and item["sub_enabled"] and not _is_brief_paused(item)
         )
         paused_count = sum(
             1
             for item in entries
-            if item["subscribed"] and item["sub_enabled"] and item["pause_until"]
+            if item["subscribed"] and item["sub_enabled"] and _is_brief_paused(item)
         )
-        hero_badge = (
-            badge(f"{active_count} active", "ok")
-            if active_count
-            else badge(f"{paused_count} paused", "warn")
-            if paused_count
-            else badge("No active briefs", "neutral")
+        total_issues = sum(
+            int(overview.get(item["brief"].id, {}).get("issue_count") or 0) for item in entries
         )
         used_calls = store.daily_source_calls_used(sub)
         budget = settings.quotas.daily_source_call_budget
         global_pause = str(person.get("global_pause_until") or "").strip()
-        hero_badges = (
-            badge(f"Vacation pause until {global_pause}", "warn") if global_pause else ""
-        ) + hero_badge
-        if raw_email:
-            hero_copy = (
-                f"<p>Delivering scheduled briefs to <b>{html.escape(raw_email)}</b> "
-                f"({html.escape(tz)} · from Pocket ID).</p>"
-            )
-        else:
-            hero_copy = (
-                '<div class="callout warn"><p><b>Email not loaded from Pocket ID yet.</b> '
-                '<a href="/connections/login">Sign in again</a> to refresh your email from Pocket ID.</p></div>'
-            )
+        global_pause_active = is_pause_active(global_pause, tz)
         rev = int(person["revision"])
+
+        status_pills: list[str] = []
+        if active_count:
+            status_pills.append(badge(f"{active_count} active", "ok"))
+        elif paused_count:
+            status_pills.append(badge(f"{paused_count} paused", "warn"))
+        else:
+            status_pills.append(badge("No active briefs", "neutral"))
+        if paused_count and active_count:
+            status_pills.append(badge(f"{paused_count} paused", "warn"))
+        if total_issues > 0:
+            lbl = "1 issue" if total_issues == 1 else f"{total_issues} issues"
+            status_pills.append(
+                f'<a class="badge bad badge-link" href="/?view=history&amp;scope=issues">{html.escape(lbl)} →</a>'
+            )
+
         clear_pause_form = (
             '<form class="inline-form" method="post" action="/connections/settings" data-async="reload">'
             f'<input type="hidden" name="revision" value="{rev}">'
             '<input type="hidden" name="global_pause_until" value="">'
-            '<button type="submit" class="button secondary btn-sm">Clear pause</button>'
+            '<button type="submit" class="button secondary btn-xs">Clear pause</button>'
             "</form>"
-            if global_pause
+            if global_pause_active
             else ""
         )
-        pause_details = (
-            '<details class="hero-pause">'
-            "<summary>Vacation pause (all briefs)</summary>"
-            '<div class="pause-controls">'
+        global_pause_banner = (
+            '<div class="callout warn briefs-pause-banner">'
+            f"<p><b>Vacation pause until {html.escape(global_pause)}</b> — all scheduled email deliveries are paused.</p>"
+            f"{clear_pause_form}"
+            "</div>"
+            if global_pause_active
+            else ""
+        )
+        email_warn = (
+            '<div class="callout warn"><p><b>Email not loaded from Pocket ID yet.</b> '
+            '<a href="/connections/login">Sign in again</a> to refresh your email from Pocket ID.</p></div>'
+            if not raw_email
+            else ""
+        )
+        meta_bits: list[str] = []
+        if raw_email:
+            meta_bits.append(f"<b>{html.escape(raw_email)}</b>")
+            meta_bits.append(f"{html.escape(tz)} · from Pocket ID")
+        else:
+            meta_bits.append(f"{html.escape(tz)} · from Pocket ID")
+        meta_bits.append(f"Daily source calls: {used_calls} / {budget}")
+
+        pause_popover = (
+            '<details class="pause-popover">'
+            '<summary class="button secondary btn-sm">Vacation pause</summary>'
+            '<div class="pause-popover-panel">'
             '<form method="post" action="/connections/settings" data-async="reload">'
             f'<input type="hidden" name="revision" value="{rev}">'
-            '<div class="pause-row">'
+            '<div class="stack">'
             '<div class="field"><label for="global-pause">Pause all briefs until</label>'
-            f'<input id="global-pause" type="date" name="global_pause_until" value="{html.escape(global_pause, quote=True)}"></div>'
-            '<button type="submit" class="button btn-sm">Save pause</button>'
-            "</div>"
+            f'<input id="global-pause" type="date" name="global_pause_until" value="{html.escape(global_pause if global_pause_active else "", quote=True)}"></div>'
             '<div class="form-error" role="alert"></div>'
-            "</form>"
+            '<div class="actions"><button type="submit" class="button btn-sm">Save pause</button></div>'
+            "</div></form>"
             f"{clear_pause_form}"
             "</div></details>"
         )
-        hero = (
-            '<article class="panel hero">'
-            f'<div class="card-head"><h2>Delivery overview</h2><div class="hero-badges">{hero_badges}</div></div>'
-            f"{hero_copy}"
-            f'<p class="muted small">Daily source calls: {used_calls} / {budget}</p>'
-            '<div class="actions">'
-            '<a class="button" href="/?view=new">+ New brief</a>'
+
+        utility_bar = (
+            '<header class="briefs-bar">'
+            '<div class="briefs-bar-left">'
+            '<div class="briefs-bar-title">'
+            "<h1>Briefs</h1>"
+            f'<div class="briefs-bar-pills">{"".join(status_pills)}</div>'
             "</div>"
-            f"{pause_details}</article>"
+            f'<p class="briefs-bar-meta muted small">{" · ".join(meta_bits)}</p>'
+            "</div>"
+            '<div class="briefs-bar-actions">'
+            f"{pause_popover}"
+            '<a class="button btn-sm" href="/?view=new">+ New brief</a>'
+            "</div>"
+            "</header>"
+            f"{global_pause_banner}"
+            f"{email_warn}"
         )
 
-        curated_cards: list[str] = []
-        personal_cards: list[str] = []
-        sample_brief_ids = store.brief_ids_with_samples()
-
-        for item in entries:
+        def _render_brief_row(item: dict[str, Any], *, is_off_group: bool = False) -> str:
             b: BriefDefinition = item["brief"]
-            latest = store.latest_run_for_brief(b.id, viewer_sub=sub, viewer_groups=viewer_groups)
-            latest_rendered = store.latest_rendered_run_for_brief(
-                b.id, viewer_sub=sub, viewer_groups=viewer_groups
-            )
-            if not item["subscribed"] or not item["sub_enabled"]:
-                pill = badge("Off", "neutral")
-            elif item["pause_until"]:
-                pill = badge(f"Paused until {item['pause_until']}", "warn")
-            else:
-                pill = badge("Active", "ok")
+            bmeta = overview.get(b.id) or {}
+            latest = bmeta.get("latest_run")
+            latest_rendered = bmeta.get("latest_rendered")
+            sh_map: dict[str, dict[str, Any]] = bmeta.get("source_health") or {}
+            gauge_pts: list[dict[str, Any]] = bmeta.get("gauge_points") or []
 
             is_external = b.is_external()
             is_immediate = b.schedule.mode == "immediate"
+            sub_enabled = bool(item["sub_enabled"])
+            paused_active = sub_enabled and _is_brief_paused(item)
+
+            latest_failed = bool(latest and str(latest.get("state") or "") == "failed")
+            deliv_failed = bool(
+                latest and str(latest.get("delivery_state") or "") in {"failed", "possibly_sent"}
+            )
+            failing_sources = [
+                k for k, v in sh_map.items() if int(v.get("consecutive_errors") or 0) >= 2
+            ]
+            degraded_sources = [
+                k
+                for k, v in sh_map.items()
+                if int(v.get("consecutive_errors") or 0) >= 1
+                or int(v.get("consecutive_quiet") or 0) >= 6
+            ]
+
+            if not sub_enabled:
+                dot_tone = "neutral"
+                dot_title = "Off"
+            elif latest_failed or deliv_failed:
+                dot_tone = "bad"
+                dot_title = "Delivery failed" if deliv_failed else "Latest run failed"
+            elif paused_active or failing_sources:
+                dot_tone = "warn"
+                dot_title = (
+                    f"Paused until {item['pause_until']}"
+                    if paused_active
+                    else f"{len(failing_sources)} failing source(s)"
+                )
+            else:
+                dot_tone = "ok"
+                dot_title = "Active"
+
             slots_str = (
                 ""
                 if is_immediate
@@ -765,28 +927,6 @@ def create_app(
                     for s in b.schedule.slots
                 )
             )
-            if b.schedule.schedule_label:
-                schedule_line = f"Schedule: {b.schedule.schedule_label}"
-            elif is_external and is_immediate:
-                schedule_line = "Schedule: Event-driven alerts"
-            elif is_immediate:
-                schedule_line = (
-                    f"Schedule: As episodes finish (every {b.schedule.poll_interval_minutes} min)"
-                )
-            else:
-                schedule_line = f"Schedule ({tz}): {slots_str}"
-            last_meta = "No runs yet"
-            if latest:
-                if latest.get("gauge_state"):
-                    last_meta = (
-                        f"Last: {latest['gauge_state'].upper()} ({latest['gauge_direction']}) · "
-                        f"{latest['n_new']} new"
-                    )
-                elif (is_immediate or is_external) and latest.get("subject"):
-                    last_meta = f"Last: {latest['subject']}"
-                else:
-                    last_meta = f"Last: {latest['n_new']} new items ({latest['state']})"
-
             slot_radios = ""
             opts: list[tuple[str, str]]
             if b.schedule.cadence_labels:
@@ -811,11 +951,6 @@ def create_app(
                     + "</fieldset>"
                 )
 
-            edit_link = (
-                f'<a class="button secondary btn-sm" href="/?view=edit&id={html.escape(b.id, quote=True)}">Edit brief</a>'
-                if b.visibility == Visibility.PERSONAL
-                else ""
-            )
             enable_label = (
                 f"Subscribe — email to {html.escape(raw_email)}"
                 if raw_email
@@ -838,106 +973,250 @@ def create_app(
                     + '<span class="muted small">(skip empty emails on quiet windows)</span></label>'
                 )
             )
-            mode_tag = (
-                '<span class="meta-tag">alerts</span>'
-                if is_external and is_immediate
-                else '<span class="meta-tag">per-episode</span>'
-                if is_immediate
-                else f'<span class="meta-tag">{html.escape(b.archetype.value)}</span>'
-            )
-            latest_link = ""
+
+            source_chip = _human_source_chip(b)
+            cadence_str = _effective_cadence_label(b, item, tz)
+            att_count = int((latest_rendered or {}).get("attachment_count") or 0)
+
+            top_badges: list[str] = []
+            if source_chip:
+                top_badges.append(f'<span class="meta-tag">{html.escape(source_chip)}</span>')
+            if paused_active:
+                top_badges.append(badge(f"Paused until {item['pause_until']}", "warn"))
+            if deliv_failed:
+                top_badges.append(badge("Delivery failed", "bad"))
+            elif latest_failed:
+                top_badges.append(badge("Latest run failed", "bad"))
+            elif failing_sources:
+                n_fail = len(failing_sources)
+                top_badges.append(
+                    badge(f"{n_fail} failing source" + ("s" if n_fail != 1 else ""), "warn")
+                )
+
+            lr_href = ""
+            lr_age = ""
+            lr_local = ""
+            headline_html = ""
             if latest_rendered:
                 lr_id = str(latest_rendered["run_id"])
                 lr_href = _history_url(
                     scope="previews" if latest_rendered.get("trigger") == "preview" else "digests",
+                    brief=b.slug,
                     run=lr_id,
                 )
-                preview_action = f'<a class="button btn-sm" href="{html.escape(lr_href, quote=True)}">Read latest →</a>'
                 _, _, lr_local = format_local_datetime(
                     str(latest_rendered.get("created_at") or ""), tz
                 )
-                lr_lead = _strip_subject_prefix(str(latest_rendered.get("subject") or ""), b.title)
-                if lr_lead:
-                    latest_link = (
-                        f'<p class="card-latest small"><a href="{html.escape(lr_href, quote=True)}">'
-                        f"{html.escape(lr_lead)}</a>"
-                        + (
-                            f' <span class="muted">· {html.escape(lr_local)}</span>'
-                            if lr_local
-                            else ""
+                lr_age = format_relative_age(str(latest_rendered.get("created_at") or ""))
+                preview_row = {
+                    **latest_rendered,
+                    "brief_title": b.title,
+                    "archetype": b.archetype.value,
+                    "run_state": latest_rendered.get("state"),
+                }
+                lead, _, _ = _extract_run_preview(preview_row)
+                if b.archetype == Archetype.GAUGE and latest_rendered.get("gauge_state"):
+                    g_state = str(latest_rendered["gauge_state"])
+                    g_dir = str(latest_rendered.get("gauge_direction") or "")
+                    g_tone = _gauge_tone(g_state, b.editorial.gauge_labels)
+                    g_arrow = _gauge_arrow(g_dir, b.editorial.gauge_direction_labels)
+                    g_badge_tone = {"high": "bad", "low": "ok", "mid": "warn"}[g_tone]
+                    spark_html = ""
+                    if gauge_pts:
+                        bars = "".join(
+                            f'<span class="spark-bar spark-{_gauge_tone(str(p.get("gauge_state") or ""), b.editorial.gauge_labels)}" aria-hidden="true"></span>'
+                            for p in gauge_pts[-10:]
                         )
-                        + "</p>"
+                        spark_html = f'<span class="row-spark" aria-hidden="true">{bars}</span>'
+                    clean_lead = lead
+                    if clean_lead.upper().startswith(f"{g_state.upper()} · "):
+                        clean_lead = clean_lead[len(g_state) + 3 :].strip()
+                    headline_html = (
+                        '<div class="signal-headline signal-gauge-line">'
+                        f"{badge(f'{g_state.upper()} {g_arrow}', g_badge_tone)}"
+                        f"{spark_html}"
+                        f'<span class="signal-lead-text">{html.escape(clean_lead)}</span>'
+                        "</div>"
                     )
-            elif is_external and b.id in sample_brief_ids:
-                preview_action = f'<a class="button secondary btn-sm" href="/connections/briefs/{html.escape(b.id, quote=True)}/sample">Preview</a>'
-            elif is_external:
-                preview_action = ""
+                else:
+                    headline_html = (
+                        f'<p class="signal-headline">{html.escape(lead or b.description)}</p>'
+                    )
+                if is_off_group and b.description:
+                    headline_html += (
+                        f'<p class="signal-desc muted small">{html.escape(b.description)}</p>'
+                    )
             else:
-                preview_action = f'<button type="button" class="button secondary btn-sm" data-preview-brief="{html.escape(b.id, quote=True)}">Preview</button>'
+                desc_text = b.description or b.editorial.focus or "No runs yet."
+                headline_html = f'<p class="signal-desc muted small">{html.escape(desc_text)}</p>'
 
-            card = (
-                '<article class="panel brief-card">'
-                f'<div class="card-head"><div><h2>{html.escape(b.title)}</h2>'
-                '<div class="meta-tags">'
-                f"{mode_tag}"
-                f'<span class="meta-tag">{html.escape(" + ".join(b.source_kinds()))}</span>'
-                f"</div></div>{pill}</div>"
-                f'<p class="muted small">{html.escape(b.description or b.editorial.focus)}</p>'
-                f'<p class="muted small">{html.escape(schedule_line)}'
-                + ("" if latest_link else f" · {html.escape(last_meta)}")
-                + "</p>"
-                f"{latest_link}"
-                '<div class="actions card-primary-actions">'
-                + preview_action
-                + edit_link
-                + "</div>"
-                + '<div class="preview-slot" aria-live="polite" hidden></div>'
-                + '<details class="card-options">'
-                + "<summary>Delivery options</summary>"
-                + '<form method="post" action="/connections/subscription" data-async="reload">'
-                + f'<input type="hidden" name="brief_id" value="{html.escape(b.id, quote=True)}">'
-                + '<div class="stack">'
-                + '<label class="check"><input type="checkbox" name="enabled"'
-                + (" checked" if item["sub_enabled"] else "")
+            att_html = (
+                f'<span class="item-att" title="{att_count} attachment(s)">📎</span>'
+                if att_count > 0
+                else ""
+            )
+            cadence_html = (
+                f'<span class="signal-cadence muted small">{html.escape(cadence_str)}</span>'
+                if cadence_str
+                else ""
+            )
+            top_line = (
+                '<div class="signal-top">'
+                f'<i class="status-dot dot-{dot_tone}" title="{html.escape(dot_title, quote=True)}"></i>'
+                f'<span class="signal-title">{html.escape(b.title)}</span>'
+                f"{''.join(top_badges)}"
+                f"{att_html}"
+                f"{cadence_html}"
+                "</div>"
+            )
+            if lr_href:
+                main_block = (
+                    f'<a class="signal-main" href="{html.escape(lr_href, quote=True)}">'
+                    f"{top_line}{headline_html}</a>"
+                )
+            else:
+                main_block = f'<div class="signal-main">{top_line}{headline_html}</div>'
+
+            aside_bits: list[str] = []
+            if lr_age:
+                aside_bits.append(
+                    f'<span class="signal-age muted small" title="{html.escape(lr_local, quote=True)}">{html.escape(lr_age)}</span>'
+                )
+            elif not latest_rendered:
+                aside_bits.append('<span class="signal-age muted small">No runs yet</span>')
+            if lr_href:
+                aside_bits.append(
+                    f'<a class="button quiet btn-xs signal-read-link" href="{html.escape(lr_href, quote=True)}">Read latest →</a>'
+                )
+            elif is_external and b.id in sample_brief_ids:
+                aside_bits.append(
+                    f'<a class="button secondary btn-xs" href="/connections/briefs/{html.escape(b.id, quote=True)}/sample">Preview</a>'
+                )
+            elif not is_external:
+                aside_bits.append(
+                    f'<button type="button" class="button secondary btn-xs" data-preview-brief="{html.escape(b.id, quote=True)}">Preview</button>'
+                )
+            if b.visibility == Visibility.PERSONAL:
+                aside_bits.append(
+                    f'<a class="button secondary btn-xs" href="/?view=edit&amp;id={html.escape(b.id, quote=True)}">Edit</a>'
+                )
+
+            next_enabled = "0" if sub_enabled else "1"
+            toggle_label = f"Turn off {b.title}" if sub_enabled else f"Turn on {b.title}"
+            aside_bits.append(
+                '<form class="inline-form" method="post" action="/connections/subscription" data-async="reload">'
+                f'<input type="hidden" name="brief_id" value="{html.escape(b.id, quote=True)}">'
+                '<input type="hidden" name="mode" value="toggle">'
+                f'<input type="hidden" name="enabled" value="{next_enabled}">'
+                f'<button type="submit" class="toggle-switch{" is-on" if sub_enabled else ""}" '
+                f'role="switch" aria-checked="{"true" if sub_enabled else "false"}" '
+                f'aria-label="{html.escape(toggle_label, quote=True)}" '
+                f'title="{html.escape(toggle_label, quote=True)}">'
+                '<span class="toggle-thumb" aria-hidden="true"></span>'
+                "</button></form>"
+            )
+
+            health_block = ""
+            if degraded_sources:
+                chips = "".join(
+                    f'<span class="chip">{html.escape(k)} {_health_pill(sh_map.get(k))}</span>'
+                    for k in degraded_sources[:12]
+                )
+                health_block = f'<div class="row-health"><span class="muted small">Source health:</span><div class="chips">{chips}</div></div>'
+
+            desc_in_opts = (
+                f'<p class="muted small row-opts-desc">{html.escape(b.description)}</p>'
+                if b.description
+                else ""
+            )
+            history_in_opts = f'<a class="button secondary btn-sm" href="{html.escape(_history_url(brief=b.slug), quote=True)}">All history</a>'
+            options_drawer = (
+                '<details class="card-options row-options">'
+                "<summary>Delivery options</summary>"
+                '<div class="row-options-body">'
+                f"{desc_in_opts}"
+                f"{health_block}"
+                '<form method="post" action="/connections/subscription" data-async="reload">'
+                f'<input type="hidden" name="brief_id" value="{html.escape(b.id, quote=True)}">'
+                '<div class="stack">'
+                '<label class="check"><input type="checkbox" name="enabled"'
+                + (" checked" if sub_enabled else "")
                 + f"> <b>{enable_label}</b></label>"
                 + slot_radios
                 + weekdays_control
                 + skip_quiet_control
                 + '<div class="field"><label>Pause until (optional)</label>'
-                + f'<input type="date" name="pause_until" value="{html.escape(item["pause_until"], quote=True)}"></div>'
+                + f'<input type="date" name="pause_until" value="{html.escape(item["pause_until"] if paused_active else "", quote=True)}"></div>'
                 + '<div class="form-error" role="alert"></div>'
                 + '<div class="actions">'
                 + '<button type="submit" class="button btn-sm">Save</button>'
+                + history_in_opts
                 + "</div>"
-                + "</div></form></details></article>"
+                + "</div></form></div></details>"
             )
-            if b.visibility == Visibility.CURATED:
-                curated_cards.append(card)
-            else:
-                personal_cards.append(card)
 
-        curated_section = (
-            '<section class="section"><div class="section-head"><h2>Curated Briefs</h2></div>'
-            + (
-                f'<div class="cards-grid">{"".join(curated_cards)}</div>'
-                if curated_cards
-                else '<p class="muted small">No curated briefs configured.</p>'
+            return (
+                f'<article class="signal-row{" is-off" if is_off_group else ""}" id="brief-{html.escape(b.slug, quote=True)}">'
+                '<div class="signal-row-head">'
+                f"{main_block}"
+                f'<div class="signal-aside">{"".join(aside_bits)}</div>'
+                "</div>"
+                '<div class="preview-slot" aria-live="polite" hidden></div>'
+                f"{options_drawer}"
+                "</article>"
             )
-            + "</section>"
-        )
-        personal_section = (
-            '<section class="section">'
-            '<div class="section-head"><h2>Your Personal Briefs</h2>'
-            '<a class="button secondary btn-sm" href="/?view=new">+ New brief</a></div>'
-            + (
-                f'<div class="cards-grid">{"".join(personal_cards)}</div>'
-                if personal_cards
-                else '<p class="muted small">You have no personal briefs yet. Create one with the AI Brief Builder.</p>'
+
+        curated_active: list[str] = []
+        curated_off: list[str] = []
+        personal_rows: list[str] = []
+        for item in entries:
+            b = item["brief"]
+            if b.visibility == Visibility.CURATED:
+                if item["sub_enabled"]:
+                    curated_active.append(_render_brief_row(item, is_off_group=False))
+                else:
+                    curated_off.append(_render_brief_row(item, is_off_group=True))
+            else:
+                personal_rows.append(_render_brief_row(item, is_off_group=not item["sub_enabled"]))
+
+        sections: list[str] = []
+        if curated_active:
+            sections.append(
+                '<section class="section">'
+                f'<div class="section-head"><h2>Active <span class="section-count">{len(curated_active)}</span></h2></div>'
+                f'<div class="panel signal-list">{"".join(curated_active)}</div>'
+                "</section>"
             )
-            + "</section>"
-        )
+        if curated_off:
+            sections.append(
+                '<section class="section">'
+                f'<div class="section-head"><h2>Available <span class="section-count">{len(curated_off)}</span></h2></div>'
+                f'<div class="panel signal-list signal-list-muted">{"".join(curated_off)}</div>'
+                "</section>"
+            )
+        if not curated_active and not curated_off:
+            sections.append(
+                '<section class="section"><div class="section-head"><h2>Curated Briefs</h2></div>'
+                '<p class="muted small">No curated briefs configured.</p></section>'
+            )
+
+        if personal_rows:
+            sections.append(
+                '<section class="section">'
+                f'<div class="section-head"><h2>Personal Briefs <span class="section-count">{len(personal_rows)}</span></h2></div>'
+                f'<div class="panel signal-list">{"".join(personal_rows)}</div>'
+                "</section>"
+            )
+        else:
+            sections.append(
+                '<div class="personal-empty muted small">'
+                "<span>Personal briefs: none yet.</span>"
+                '<a href="/?view=new">Draft one with the AI Brief Builder →</a>'
+                "</div>"
+            )
+
         preview_modal = '<div id="preview-output" class="panel" hidden></div>'
-        return hero + curated_section + personal_section + preview_modal
+        return utility_bar + "".join(sections) + preview_modal
 
     def _render_editor_view(
         person: dict[str, Any],
@@ -1372,7 +1651,14 @@ def create_app(
             offset = 0
 
         entries = store.list_briefs_for_person(sub, viewer_groups=viewer_groups)
-        counts = store.count_history_scopes(sub, viewer_groups=viewer_groups)
+        counts = store.count_history_scopes(
+            sub,
+            brief_slug=brief_filter or None,
+            since=since_iso,
+            viewer_groups=viewer_groups,
+        )
+        brief_by_slug = {item["brief"].slug: item["brief"] for item in entries}
+        brief_by_id = {item["brief"].id: item["brief"] for item in entries}
 
         if raw_scope in {"digests", "previews", "issues", "emailed"}:
             scope = raw_scope
@@ -1383,11 +1669,13 @@ def create_app(
         else:
             scope = "digests"
 
-        # 1. Compact Gauge Ribbon(s) for any Gauge briefs visible to the user.
+        # 1. Compact Gauge Ribbon(s) for any Gauge briefs visible to the user (scoped when brief_filter is active).
         gauge_cards: list[str] = []
         for item in entries:
             b: BriefDefinition = item["brief"]
             if b.archetype != Archetype.GAUGE:
+                continue
+            if brief_filter and b.slug != brief_filter:
                 continue
             pts = store.gauge_history(b.id, viewer_sub=sub, viewer_groups=viewer_groups, limit=30)
             if not pts:
@@ -1421,13 +1709,15 @@ def create_app(
                 plabel = f"{pdate} · {str(p.get('gauge_state') or '').upper()} ({p.get('gauge_direction') or ''})"
                 spark_parts.append(
                     f'<a class="spark-bar spark-{ptone}" '
-                    f'href="{html.escape(_history_url(scope=scope, brief=brief_filter, q=search_q, run=prid), quote=True)}" '
+                    f'href="{html.escape(_history_url(scope=scope, brief=brief_filter, q=search_q, days=days_filter, run=prid), quote=True)}" '
                     f'data-run-select="{html.escape(prid, quote=True)}" '
                     f'aria-label="{html.escape(b.title + ": " + plabel, quote=True)}" '
                     f'title="{html.escape(plocal + " · " + plabel, quote=True)}"></a>'
                 )
             latest_rid = str(latest["run_id"])
-            latest_href = _history_url(scope=scope, brief=brief_filter, q=search_q, run=latest_rid)
+            latest_href = _history_url(
+                scope=scope, brief=brief_filter, q=search_q, days=days_filter, run=latest_rid
+            )
             gauge_cards.append(
                 '<div class="gauge-ribbon">'
                 '<div class="gauge-ribbon-left">'
@@ -1574,14 +1864,17 @@ def create_app(
             ticker_html = ""
             if tickers:
                 tk_links = "".join(
-                    f'<a class="ticker-chip" href="{html.escape(_history_url(scope=scope, brief=brief_filter, q=tk), quote=True)}">'
+                    f'<a class="ticker-chip" href="{html.escape(_history_url(scope=scope, brief=brief_filter, q=tk, days=days_filter), quote=True)}">'
                     f"{html.escape(tk)}</a>"
                     for tk in tickers
                 )
                 ticker_html = f'<div class="ticker-row">{tk_links}</div>'
+            item_href = _history_url(
+                scope=scope, brief=brief_filter, q=search_q, days=days_filter, run=rid
+            )
             return (
                 f'<div class="history-item{" is-selected" if is_sel else ""}" data-run-id="{html.escape(rid, quote=True)}">'
-                f'<a class="history-item-link" href="/connections/runs/{html.escape(rid, quote=True)}" '
+                f'<a class="history-item-link" href="{html.escape(item_href, quote=True)}" '
                 f'data-run-select="{html.escape(rid, quote=True)}"'
                 + (' aria-current="true"' if is_sel else "")
                 + ">"
@@ -1664,12 +1957,12 @@ def create_app(
         pager_html = ""
         if offset > 0 or has_more:
             prev_link = (
-                f'<a class="button secondary btn-sm" href="{html.escape(_history_url(scope=scope, brief=brief_filter, q=search_q, offset=max(0, offset - page_size)), quote=True)}">← Newer</a>'
+                f'<a class="button secondary btn-sm" href="{html.escape(_history_url(scope=scope, brief=brief_filter, q=search_q, days=days_filter, offset=max(0, offset - page_size)), quote=True)}">← Newer</a>'
                 if offset > 0
                 else ""
             )
             next_link = (
-                f'<a class="button secondary btn-sm" href="{html.escape(_history_url(scope=scope, brief=brief_filter, q=search_q, offset=offset + page_size), quote=True)}">Older reports →</a>'
+                f'<a class="button secondary btn-sm" href="{html.escape(_history_url(scope=scope, brief=brief_filter, q=search_q, days=days_filter, offset=offset + page_size), quote=True)}">Older reports →</a>'
                 if has_more
                 else ""
             )
@@ -1733,10 +2026,36 @@ def create_app(
                 )
 
             s_caveat_html, s_footer_chrome = _render_run_provenance_html(selected_run)
+            s_brief_id = str(selected_run.get("brief_id") or "")
+            s_brief_def = brief_by_id.get(s_brief_id)
+            s_can_preview = s_brief_def is not None and not s_brief_def.is_external()
+            s_fresh_btn = (
+                f'<button type="button" class="button secondary btn-xs" id="reader-fresh-preview" '
+                f'data-preview-brief="{html.escape(s_brief_id, quote=True)}">Run fresh preview</button>'
+                if s_can_preview
+                else '<button type="button" class="button secondary btn-xs" id="reader-fresh-preview" hidden>Run fresh preview</button>'
+            )
+            full_params: list[tuple[str, str]] = []
+            if scope and scope != "digests":
+                full_params.append(("scope", scope))
+            if brief_filter:
+                full_params.append(("brief", brief_filter))
+            if search_q:
+                full_params.append(("q", search_q))
+            if days_filter in {7, 30, 90}:
+                full_params.append(("days", str(days_filter)))
+            full_qs = ("?" + urlencode(full_params)) if full_params else ""
+            full_href = f"/connections/runs/{s_rid}{full_qs}"
+            mobile_list_href = _history_url(
+                scope=scope, brief=brief_filter, q=search_q, days=days_filter
+            )
+            filtered_brief = brief_by_slug.get(brief_filter) if brief_filter else None
+            mobile_back_label = f"← {filtered_brief.title}" if filtered_brief else "← All reports"
             reader_html = (
                 f'<section class="history-reader" id="history-reader" data-active-run="{html.escape(s_rid, quote=True)}">'
                 '<div class="reader-bar">'
                 '<div class="reader-meta">'
+                f'<a class="button secondary btn-xs mobile-back-list" href="{html.escape(mobile_list_href, quote=True)}">{html.escape(mobile_back_label)}</a>'
                 f'<b id="reader-title">{html.escape(str(selected_run["brief_title"]))}</b>'
                 f'<span id="reader-time" class="muted small">{html.escape(s_local)}'
                 + (f" ({html.escape(s_age)})" if s_age else "")
@@ -1745,10 +2064,12 @@ def create_app(
                 f'<span id="reader-retry">{s_retry_html}</span>'
                 "</div>"
                 '<div class="reader-actions">'
+                f"{s_fresh_btn}"
                 '<button type="button" class="button secondary btn-xs" id="reader-prev" title="Newer report (k)">← Prev</button>'
                 '<button type="button" class="button secondary btn-xs" id="reader-next" title="Older report (j)">Next →</button>'
-                f'<a class="button secondary btn-xs" id="reader-full" href="/connections/runs/{html.escape(s_rid, quote=True)}">Full page ↗</a>'
+                f'<a class="button secondary btn-xs" id="reader-full" href="{html.escape(full_href, quote=True)}">Full page ↗</a>'
                 "</div></div>"
+                '<div id="preview-output" class="preview-slot reader-preview-slot" aria-live="polite" hidden></div>'
                 f'<div id="reader-error-slot">{s_err_banner}</div>'
                 f'<div id="reader-caveat-slot">{s_caveat_html}</div>'
                 f"{s_att_bar}"
@@ -1763,18 +2084,31 @@ def create_app(
                 "</section>"
             )
 
+        filtered_brief_obj = brief_by_slug.get(brief_filter) if brief_filter else None
+        if filtered_brief_obj is not None:
+            clear_brief_href = _history_url(scope=scope, q=search_q, days=days_filter)
+            subtitle_html = (
+                '<div class="history-filter-bar">'
+                f'<span class="muted small">Showing: <b>{html.escape(filtered_brief_obj.title)}</b></span>'
+                f'<a class="filter-clear-pill" href="{html.escape(clear_brief_href, quote=True)}">× All briefs</a>'
+                f'<a class="small" href="/?view=briefs#brief-{html.escape(filtered_brief_obj.slug, quote=True)}">Brief settings ↗</a>'
+                "</div>"
+            )
+        else:
+            subtitle_html = '<p class="muted small">All reports across your briefs, delivery status, and gauge trends.</p>'
+
         page_head = (
             '<div class="history-head">'
-            "<div><h1>History &amp; Gauges</h1>"
-            '<p class="muted small">All reports across your briefs, delivery status, and gauge trends.</p></div>'
+            f"<div><h1>History &amp; Gauges</h1>{subtitle_html}</div>"
             f'<span class="tz-pill">Times in {html.escape(tz)}</span>'
             "</div>"
         )
-        return (
-            page_head
-            + gauges_html
-            + f'<div class="history-workspace">{rail_html}{reader_html}</div>'
+        ws_cls = (
+            "history-workspace has-selected-run"
+            if (requested_run and selected_run is not None)
+            else "history-workspace"
         )
+        return page_head + gauges_html + f'<div class="{ws_cls}">{rail_html}{reader_html}</div>'
 
     # ---------- HTTP handlers ---------------------------------------------
 
@@ -1884,11 +2218,11 @@ def create_app(
                 hub_page(
                     "Briefs",
                     _render_briefs_view(person, viewer_groups),
-                    intro="Subscribe to curated digests or manage your personal scheduled briefs.",
                     active_view="briefs",
                     account_label=account_label,
                     suite=current_suite,
                     show_endpoint=True,
+                    hide_page_top=True,
                 )
             )
         )
@@ -1903,20 +2237,31 @@ def create_app(
         viewer_groups = _extract_groups(ident)
         form = await request.form()
         brief_id = str(form.get("brief_id") or "")
-        enabled = form.get("enabled") is not None
-        slot_mode_raw = str(form.get("slot_mode") or "all")
+        mode = str(form.get("mode") or "").strip().lower()
         try:
-            slot_mode = SlotMode(slot_mode_raw)
-            store.upsert_subscription(
-                brief_id,
-                str(person["subject"]),
-                enabled=enabled,
-                slot_mode=slot_mode,
-                weekdays_only=form.get("weekdays_only") is not None,
-                pause_until=str(form.get("pause_until") or "").strip(),
-                skip_quiet=form.get("skip_quiet") is not None,
-                viewer_groups=viewer_groups,
-            )
+            if mode == "toggle":
+                raw_en = str(form.get("enabled") or "").strip().lower()
+                enabled = raw_en in {"1", "true", "on", "yes"}
+                store.set_subscription_enabled(
+                    brief_id,
+                    str(person["subject"]),
+                    enabled=enabled,
+                    viewer_groups=viewer_groups,
+                )
+            else:
+                enabled = form.get("enabled") is not None
+                slot_mode_raw = str(form.get("slot_mode") or "all")
+                slot_mode = SlotMode(slot_mode_raw)
+                store.upsert_subscription(
+                    brief_id,
+                    str(person["subject"]),
+                    enabled=enabled,
+                    slot_mode=slot_mode,
+                    weekdays_only=form.get("weekdays_only") is not None,
+                    pause_until=str(form.get("pause_until") or "").strip(),
+                    skip_quiet=form.get("skip_quiet") is not None,
+                    viewer_groups=viewer_groups,
+                )
         except PermissionDeniedError as exc:
             return JSONResponse({"error": str(exc)}, status_code=403)
         except (ValueError, StoreError) as exc:
@@ -2230,11 +2575,18 @@ def create_app(
         can_retry = bool(deliv and str(deliv.get("state") or "") == "failed")
         err_text = str((deliv.get("error") if deliv else "") or run.get("error") or "")
 
+        brief_id = str(run["brief_id"])
+        brief_def = store.get_brief(brief_id, viewer_sub=sub, viewer_groups=viewer_groups)
+        can_preview = brief_def is not None and not brief_def.is_external()
+
         if _wants_json(request):
             return JSONResponse(
                 {
                     "run_id": run["run_id"],
+                    "brief_id": brief_id,
+                    "brief_slug": brief_def.slug if brief_def is not None else "",
                     "brief_title": run["brief_title"],
+                    "can_preview": can_preview,
                     "state": run["state"],
                     "subject": run["subject"],
                     "n_new": run["n_new"],
@@ -2260,6 +2612,22 @@ def create_app(
                     "url": f"/connections/runs/{run['run_id']}",
                 }
             )
+        ret_scope = str(request.query_params.get("scope") or "").strip().lower()
+        ret_brief = str(request.query_params.get("brief") or "").strip().lower()
+        ret_q = str(request.query_params.get("q") or "").strip()
+        try:
+            ret_days_raw = int(str(request.query_params.get("days") or "0"))
+        except ValueError:
+            ret_days_raw = 0
+        ret_days = ret_days_raw if ret_days_raw in {7, 30, 90} else 0
+        back_history_href = _history_url(
+            scope=ret_scope
+            if ret_scope in {"digests", "previews", "issues", "emailed"}
+            else "digests",
+            brief=ret_brief if _SAFE_SLUG_RE.fullmatch(ret_brief) else "",
+            q=ret_q[:120],
+            days=ret_days,
+        )
         if not run.get("rendered_html"):
             err_block = (
                 f'<div class="callout bad"><p>{html.escape(err_text)}</p></div>'
@@ -2275,7 +2643,7 @@ def create_app(
                     + (f" · {html.escape(local_label)}" if local_label else "")
                     + ".</p>"
                     f"{err_block}"
-                    '<div class="actions"><a class="button secondary" href="/?view=history">← Back to History</a></div>'
+                    f'<div class="actions"><a class="button secondary" href="{html.escape(back_history_href, quote=True)}">← Back to History</a></div>'
                     "</article>",
                     active_view="history",
                     account_label=account_label,
@@ -2286,9 +2654,6 @@ def create_app(
         # endpoint with its own CSP allowing inline email styles (srcdoc inherits HUB_CSP
         # which strips inline/<style> rules and breaks dark-mode colors).
         content_url = f"/connections/runs/{html.escape(run_id, quote=True)}/content"
-        brief_id = str(run["brief_id"])
-        brief_def = store.get_brief(brief_id, viewer_sub=sub, viewer_groups=viewer_groups)
-        can_preview = brief_def is not None and not brief_def.is_external()
         trigger_label = str(run.get("trigger") or "run").capitalize()
         meta_bits = [
             bit
@@ -2350,7 +2715,7 @@ def create_app(
             f'<iframe class="brief-frame" sandbox="{_BRIEF_IFRAME_SANDBOX}" src="{content_url}" title="Rendered brief"></iframe>'
             f"{footer_chrome}"
             '<div class="actions">'
-            '<a class="button secondary btn-sm" href="/?view=history">← Back to History</a>'
+            f'<a class="button secondary btn-sm" href="{html.escape(back_history_href, quote=True)}">← Back to History</a>'
             f"{newer_btn}{older_btn}"
             '<a class="button secondary btn-sm" href="/?view=briefs">Briefs</a>'
             f"{fresh_btn}"

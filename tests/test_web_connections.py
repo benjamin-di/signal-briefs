@@ -779,10 +779,10 @@ def test_instant_preview_card_cta_and_viewer_regenerate_controls(tmp_path: Path)
     )
     alice_after_preview = client.get("/", headers=alice)
     assert (
-        f'href="/?view=history&amp;scope=previews&amp;run={alice_preview}">Read latest →</a>'
+        f'href="/?view=history&amp;scope=previews&amp;brief={curated.slug}&amp;run={alice_preview}">Read latest →</a>'
         in alice_after_preview.text
     )
-    assert 'class="card-options"' in alice_after_preview.text
+    assert 'class="card-options' in alice_after_preview.text
     assert f'data-preview-brief="{curated.id}"' not in alice_after_preview.text
 
     bob_after_alice_preview = client.get("/", headers=bob)
@@ -804,7 +804,10 @@ def test_instant_preview_card_cta_and_viewer_regenerate_controls(tmp_path: Path)
     store.finish_run(sched_fail, state="failed", error="upstream timeout")
 
     bob_after_fail = client.get("/", headers=bob)
-    assert f'href="/?view=history&amp;run={sched_ok}">Read latest →</a>' in bob_after_fail.text
+    assert (
+        f'href="/?view=history&amp;brief={curated.slug}&amp;run={sched_ok}">Read latest →</a>'
+        in bob_after_fail.text
+    )
     assert f"run={sched_fail}" not in bob_after_fail.text
 
     # 4. Run viewer shows Run fresh preview + #preview-output for non-external briefs.
@@ -828,7 +831,10 @@ def test_instant_preview_card_cta_and_viewer_regenerate_controls(tmp_path: Path)
     )
     ext_run = ext_res["run_id"]
     alice_ext = client.get("/", headers=alice)
-    assert f'href="/?view=history&amp;run={ext_run}">Read latest →</a>' in alice_ext.text
+    assert (
+        f'href="/?view=history&amp;brief={external.slug}&amp;run={ext_run}">Read latest →</a>'
+        in alice_ext.text
+    )
     bob_ext = client.get("/", headers=bob)
     assert f"run={ext_run}" not in bob_ext.text
     ext_viewer = client.get(f"/connections/runs/{ext_run}", headers=alice)
@@ -1315,3 +1321,156 @@ def test_new_brief_multi_source_composer_and_run_preview(tmp_path: Path) -> None
     job = store.get_builder_job(bld.json()["job_id"], viewer_sub="alice")
     assert job is not None
     assert json.loads(job["preferred_sources_json"]) == ["newsclip", "xai_web"]
+
+
+def test_signal_list_toggle_preserves_options_and_expired_pause_ignored(tmp_path: Path) -> None:
+    """1-click toggle preserves slot_mode/weekdays/pause/skip_quiet, and expired pauses don't show."""
+    from datetime import datetime, timedelta, timezone
+
+    client, store, curated = _make_client(tmp_path)
+    alice = {"X-Test-Sub": "alice"}
+    origin = {"Origin": "https://briefs.example.com", "Accept": "application/json", **alice}
+
+    # Save custom delivery options with a future pause date.
+    future_date = (datetime.now(timezone.utc) + timedelta(days=10)).date().isoformat()
+    r = client.post(
+        "/connections/subscription",
+        data={
+            "brief_id": curated.id,
+            "enabled": "on",
+            "slot_mode": "slot_b",
+            "weekdays_only": "on",
+            "pause_until": future_date,
+            "skip_quiet": "on",
+        },
+        headers=origin,
+    )
+    assert r.status_code == 200
+
+    # Toggle OFF via mode=toggle -> must preserve slot_mode, weekdays_only, pause_until, skip_quiet.
+    r_off = client.post(
+        "/connections/subscription",
+        data={"brief_id": curated.id, "mode": "toggle", "enabled": "0"},
+        headers=origin,
+    )
+    assert r_off.status_code == 200
+    entry_off = store.list_briefs_for_person("alice")[0]
+    assert entry_off["sub_enabled"] is False
+    assert entry_off["slot_mode"] == "slot_b"
+    assert entry_off["weekdays_only"] is True
+    assert entry_off["pause_until"] == future_date
+    assert entry_off["skip_quiet"] is True
+
+    # Toggle back ON -> still preserves all custom options.
+    r_on = client.post(
+        "/connections/subscription",
+        data={"brief_id": curated.id, "mode": "toggle", "enabled": "1"},
+        headers=origin,
+    )
+    assert r_on.status_code == 200
+    entry_on = store.list_briefs_for_person("alice")[0]
+    assert entry_on["sub_enabled"] is True
+    assert entry_on["slot_mode"] == "slot_b"
+    assert entry_on["weekdays_only"] is True
+    assert entry_on["pause_until"] == future_date
+    assert entry_on["skip_quiet"] is True
+
+    # Expired pause_until and expired global_pause_until must NOT render as paused.
+    past_date = (datetime.now(timezone.utc) - timedelta(days=3)).date().isoformat()
+    store.upsert_subscription(curated.id, "alice", enabled=True, pause_until=past_date)
+    store.update_person_settings("alice", global_pause_until=past_date)
+    home = client.get("/?view=briefs", headers=alice)
+    assert home.status_code == 200
+    assert f"Paused until {past_date}" not in home.text
+    assert f"Vacation pause active until {past_date}" not in home.text
+    assert "1 active" in home.text
+
+
+def test_filtered_history_bridge_mobile_reader_and_return_path(tmp_path: Path) -> None:
+    """Filtered History scopes counts & gauge ribbons, supports mobile reader, and preserves filters."""
+    from signal_briefs.models import TopicQuerySpec
+    from signal_briefs.web.app import _safe_return_path
+
+    client, store, curated = _make_client(tmp_path)
+    gauge_brief = store.sync_curated_briefs(
+        [
+            curated,
+            BriefDefinition(
+                slug="compute-watch",
+                title="Compute Watch",
+                visibility=Visibility.CURATED,
+                archetype=Archetype.GAUGE,
+                sources=SourceSpec(
+                    kind="x_topics",
+                    queries=[TopicQuerySpec(key="q1", query="gpu availability")],
+                ),
+            ),
+        ]
+    )[1]
+    alice = {"X-Test-Sub": "alice"}
+
+    c_run = store.claim_scheduled_run(curated.id, "2026-11-29:slot_a")
+    assert c_run is not None
+    store.finish_run(
+        c_run,
+        state="completed",
+        subject="Curated headline",
+        rendered_html="<p>Curated</p>",
+        rendered_md="Curated body",
+        n_new=2,
+    )
+    g_run = store.claim_scheduled_run(gauge_brief.id, "2026-11-29:slot_b")
+    assert g_run is not None
+    store.finish_run(
+        g_run,
+        state="completed",
+        subject="Compute Watch — TIGHT → · 2026-11-29 · Tight market",
+        rendered_html="<p>Tight</p>",
+        rendered_md="Tight market",
+        gauge_state="tight",
+        gauge_direction="stable",
+        n_new=3,
+    )
+
+    # Filtered History for curated-daily hides Compute Watch gauge ribbon, shows active filter bar,
+    # sets mobile has-selected-run, scopes digest count to 1, and shows Run fresh preview.
+    hist = client.get(
+        f"/?view=history&brief={curated.slug}&days=30&run={c_run}",
+        headers=alice,
+    )
+    assert hist.status_code == 200
+    assert "history-workspace has-selected-run" in hist.text
+    assert "mobile-back-list" in hist.text
+    assert f"Showing: <b>{curated.title}</b>" in hist.text
+    assert "× All briefs" in hist.text
+    assert f'href="/?view=briefs#brief-{curated.slug}"' in hist.text
+    assert 'class="gauge-ribbons"' not in hist.text
+    assert 'Digests <span class="scope-count">1</span>' in hist.text
+    assert f'id="reader-fresh-preview" data-preview-brief="{curated.id}"' in hist.text
+    assert f"/connections/runs/{c_run}?brief={curated.slug}&amp;days=30" in hist.text
+
+    # Full page link preserves filter back to History.
+    full = client.get(
+        f"/connections/runs/{c_run}?brief={curated.slug}&days=30",
+        headers=alice,
+    )
+    assert full.status_code == 200
+    assert (
+        f'href="/?view=history&amp;brief={curated.slug}&amp;days=30">← Back to History</a>'
+        in full.text
+    )
+
+    # JSON run endpoint includes can_preview + brief_id for split-reader switching.
+    run_json = client.get(
+        f"/connections/runs/{c_run}",
+        headers={"Accept": "application/json", **alice},
+    ).json()
+    assert run_json["can_preview"] is True
+    assert run_json["brief_id"] == curated.id
+    assert run_json["brief_slug"] == curated.slug
+
+    # _safe_return_path allows bounded History query params and rejects unsafe targets.
+    assert _safe_return_path(f"/?view=history&brief={curated.slug}&run={c_run}&days=30") is not None
+    assert _safe_return_path("https://evil.example/?view=history") is None
+    assert _safe_return_path("/?view=history&evil=1") is None
+    assert _safe_return_path("/?view=history&brief=../etc") is None

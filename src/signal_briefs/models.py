@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -701,6 +701,27 @@ def _safe_zoneinfo(name: str) -> ZoneInfo:
         return ZoneInfo("UTC")
 
 
+def is_pause_active(
+    pause_until: Any,
+    tz_name: str = "UTC",
+    *,
+    now_utc: datetime | None = None,
+) -> bool:
+    """Return True if a `YYYY-MM-DD` pause date is today or in the future in `tz_name`."""
+    from datetime import date as _date
+
+    text = str(pause_until or "").strip()
+    if not text or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        return False
+    try:
+        pause_date = _date.fromisoformat(text)
+    except ValueError:
+        return False
+    tz = _safe_zoneinfo(str(tz_name or "UTC"))
+    local_date = (now_utc or datetime.now(timezone.utc)).astimezone(tz).date()
+    return pause_date >= local_date
+
+
 def subscriber_should_receive(
     sub: dict[str, Any],
     *,
@@ -724,27 +745,14 @@ def subscriber_should_receive(
     if slot_key_name != "all" and slot_mode != "all" and slot_mode != slot_key_name:
         return False, "slot_filtered"
 
-    tz = _safe_zoneinfo(str(sub.get("timezone") or "UTC"))
+    tz_name = str(sub.get("timezone") or "UTC")
+    tz = _safe_zoneinfo(tz_name)
     local_now = now_utc.astimezone(tz)
-    local_date = local_now.date()
 
-    def _parse_pause(raw: Any) -> Any:
-        from datetime import date as _date
-
-        text = str(raw or "").strip()
-        if not text or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
-            return None
-        try:
-            return _date.fromisoformat(text)
-        except ValueError:
-            return None
-
-    global_pause_date = _parse_pause(sub.get("global_pause_until"))
-    if global_pause_date is not None and global_pause_date >= local_date:
+    if is_pause_active(sub.get("global_pause_until"), tz_name, now_utc=now_utc):
         return False, "global_paused"
 
-    sub_pause_date = _parse_pause(sub.get("pause_until"))
-    if sub_pause_date is not None and sub_pause_date >= local_date:
+    if is_pause_active(sub.get("pause_until"), tz_name, now_utc=now_utc):
         return False, "paused"
 
     if sub.get("weekdays_only") and local_now.weekday() >= 5:

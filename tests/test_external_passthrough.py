@@ -798,7 +798,7 @@ def test_schedule_config_custom_ux_and_validation(tmp_path: Path) -> None:
     assert home.status_code == 200
     body = home.text
     # schedule_label renders truthfully
-    assert "Schedule: Daily after close + Sunday weekly recap" in body
+    assert "Daily after close + Sunday weekly recap" in body
     # External slots brief shows real subject headline instead of "N new items"
     assert "+1.4% today" in body
     assert "1 new items" not in body
@@ -1031,7 +1031,8 @@ def test_external_sample_preview_api_viewer_gating_and_fallback(tmp_path: Path) 
     )
     home_with_real = alice_client.get("/")
     assert (
-        f'href="/?view=history&amp;run={real["run_id"]}">Read latest →</a>' in home_with_real.text
+        f'href="/?view=history&amp;brief=portfolio-news&amp;run={real["run_id"]}">Read latest →</a>'
+        in home_with_real.text
     )
     assert f'href="/connections/briefs/{pn.id}/sample">Preview</a>' not in home_with_real.text
     # Bob still has no real run, so Bob still sees the sample link

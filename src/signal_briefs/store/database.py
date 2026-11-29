@@ -851,6 +851,36 @@ class Store:
                 ),
             )
 
+    def set_subscription_enabled(
+        self,
+        brief_id: str,
+        person_sub: str,
+        *,
+        enabled: bool,
+        viewer_groups: frozenset[str] | None = None,
+    ) -> None:
+        """Atomically toggle `enabled` without overwriting cadence, pause, or filter options."""
+        now = _now_iso()
+        with self.connect(immediate=True) as conn:
+            row = conn.execute("SELECT * FROM briefs WHERE id = ?", (brief_id,)).fetchone()
+            if row is None:
+                raise StoreError("brief not found")
+            if row["visibility"] == "personal" and row["owner_sub"] != person_sub:
+                raise PermissionDeniedError("cannot subscribe to another user's personal brief")
+            if not _group_allowed(row["required_group"], viewer_groups):
+                raise PermissionDeniedError("missing required group for this brief")
+            conn.execute(
+                """
+                INSERT INTO subscriptions (
+                    brief_id, person_sub, enabled, slot_mode, weekdays_only, pause_until, skip_quiet, updated_at
+                ) VALUES (?, ?, ?, 'all', 0, '', 1, ?)
+                ON CONFLICT(brief_id, person_sub) DO UPDATE SET
+                    enabled = excluded.enabled,
+                    updated_at = excluded.updated_at
+                """,
+                (brief_id, person_sub, int(enabled), now),
+            )
+
     def active_subscribers(self, brief_id: str) -> list[dict[str, Any]]:
         with self.connect() as conn:
             rows = conn.execute(
@@ -2290,10 +2320,33 @@ class Store:
         self,
         person_sub: str,
         *,
+        brief_slug: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
         viewer_groups: frozenset[str] = frozenset(),
     ) -> dict[str, int]:
         """Count visible runs by History scope (`digests`, `issues`, `previews`)."""
         grp_clause, grp_params = _group_sql_clause(viewer_groups, alias="b")
+        clauses = [
+            "(b.visibility = 'curated' OR b.owner_sub = ?)",
+            grp_clause,
+            "(r.recipient_sub IS NULL OR r.recipient_sub = ?)",
+            "(r.trigger != 'preview' OR r.requested_by = ?)",
+        ]
+        params: list[Any] = [
+            person_sub,
+            person_sub,
+            person_sub,
+            *grp_params,
+            person_sub,
+            person_sub,
+        ]
+        if brief_slug:
+            clauses.append("b.slug = ?")
+            params.append(brief_slug.strip().lower())
+        date_clauses, date_params = _date_bounds_sql(since, until)
+        clauses.extend(date_clauses)
+        params.extend(date_params)
         with self.connect() as conn:
             row = conn.execute(
                 f"""
@@ -2304,12 +2357,9 @@ class Store:
                 FROM runs r
                 JOIN briefs b ON b.id = r.brief_id
                 LEFT JOIN deliveries d ON d.run_id = r.run_id AND d.person_sub = ?
-                WHERE (b.visibility = 'curated' OR b.owner_sub = ?)
-                  AND {grp_clause}
-                  AND (r.recipient_sub IS NULL OR r.recipient_sub = ?)
-                  AND (r.trigger != 'preview' OR r.requested_by = ?)
+                WHERE {" AND ".join(clauses)}
                 """,
-                [person_sub, person_sub, person_sub, *grp_params, person_sub, person_sub],
+                params,
             ).fetchone()
             if row is None:
                 return {"digests": 0, "issues": 0, "previews": 0}
@@ -2318,6 +2368,148 @@ class Store:
                 "issues": int(row["issues"] or 0),
                 "previews": int(row["previews"] or 0),
             }
+
+    def brief_overview_metadata(
+        self,
+        person_sub: str,
+        brief_ids: list[str],
+        *,
+        gauge_brief_ids: list[str] | None = None,
+        viewer_groups: frozenset[str] = frozenset(),
+    ) -> dict[str, dict[str, Any]]:
+        """Batch-load overview metadata for `/?view=briefs` in a single SQLite connection.
+
+        Returns a dict keyed by `brief_id` with:
+        - `latest_run`: newest visible non-preview run (or None) with delivery status
+        - `latest_rendered`: newest visible rendered run (includes own previews) with delivery & attachment count
+        - `issue_count`: count of failed runs / failed-or-uncertain deliveries for this person
+        - `source_health`: dict[source_key, row] for source health inspection
+        - `gauge_points`: last 10 non-preview gauge readings (oldest -> newest) for gauge briefs
+        """
+        meta: dict[str, dict[str, Any]] = {
+            bid: {
+                "latest_run": None,
+                "latest_rendered": None,
+                "issue_count": 0,
+                "source_health": {},
+                "gauge_points": [],
+            }
+            for bid in brief_ids
+        }
+        if not brief_ids:
+            return meta
+        placeholders = ", ".join("?" for _ in brief_ids)
+        grp_clause, grp_params = _group_sql_clause(viewer_groups, alias="b")
+        with self.connect() as conn:
+            # 1. Latest non-preview run per brief (with delivery status for person_sub).
+            latest_rows = conn.execute(
+                f"""
+                WITH ranked AS (
+                    SELECT r.run_id, r.brief_id, r.slot_key, r.trigger, r.state,
+                           r.subject, r.brief_json, r.rendered_md, r.gauge_state,
+                           r.gauge_direction, r.n_new, r.error, r.created_at,
+                           d.state AS delivery_state, d.error AS delivery_error,
+                           ROW_NUMBER() OVER (PARTITION BY r.brief_id ORDER BY r.created_at DESC, r.run_id DESC) AS rn
+                    FROM runs r
+                    JOIN briefs b ON b.id = r.brief_id
+                    LEFT JOIN deliveries d ON d.run_id = r.run_id AND d.person_sub = ?
+                    WHERE r.brief_id IN ({placeholders})
+                      AND (b.visibility = 'curated' OR b.owner_sub = ?)
+                      AND {grp_clause}
+                      AND r.trigger != 'preview'
+                      AND (r.recipient_sub IS NULL OR r.recipient_sub = ?)
+                )
+                SELECT * FROM ranked WHERE rn = 1
+                """,
+                [person_sub, *brief_ids, person_sub, *grp_params, person_sub],
+            ).fetchall()
+            for r in latest_rows:
+                meta[str(r["brief_id"])]["latest_run"] = dict(r)
+
+            # 2. Latest rendered run per brief (includes viewer's own previews + attachment count).
+            rendered_rows = conn.execute(
+                f"""
+                WITH ranked AS (
+                    SELECT r.run_id, r.brief_id, r.slot_key, r.trigger, r.state,
+                           r.subject, r.brief_json, r.rendered_md, r.gauge_state,
+                           r.gauge_direction, r.n_new, r.error, r.created_at,
+                           d.state AS delivery_state, d.error AS delivery_error,
+                           (SELECT COUNT(*) FROM run_attachments ra WHERE ra.run_id = r.run_id) AS attachment_count,
+                           ROW_NUMBER() OVER (PARTITION BY r.brief_id ORDER BY r.created_at DESC, r.run_id DESC) AS rn
+                    FROM runs r
+                    JOIN briefs b ON b.id = r.brief_id
+                    LEFT JOIN deliveries d ON d.run_id = r.run_id AND d.person_sub = ?
+                    WHERE r.brief_id IN ({placeholders})
+                      AND (b.visibility = 'curated' OR b.owner_sub = ?)
+                      AND {grp_clause}
+                      AND r.rendered_html IS NOT NULL AND r.rendered_html != ''
+                      AND (r.recipient_sub IS NULL OR r.recipient_sub = ?)
+                      AND (r.trigger != 'preview' OR r.requested_by = ?)
+                )
+                SELECT * FROM ranked WHERE rn = 1
+                """,
+                [person_sub, *brief_ids, person_sub, *grp_params, person_sub, person_sub],
+            ).fetchall()
+            for r in rendered_rows:
+                meta[str(r["brief_id"])]["latest_rendered"] = dict(r)
+
+            # 3. Per-brief issue counts (failed runs or failed/uncertain deliveries).
+            issue_rows = conn.execute(
+                f"""
+                SELECT r.brief_id, COUNT(*) AS n
+                FROM runs r
+                JOIN briefs b ON b.id = r.brief_id
+                LEFT JOIN deliveries d ON d.run_id = r.run_id AND d.person_sub = ?
+                WHERE r.brief_id IN ({placeholders})
+                  AND (b.visibility = 'curated' OR b.owner_sub = ?)
+                  AND {grp_clause}
+                  AND r.trigger != 'preview'
+                  AND (r.recipient_sub IS NULL OR r.recipient_sub = ?)
+                  AND (r.state = 'failed' OR d.state IN ('failed', 'possibly_sent'))
+                GROUP BY r.brief_id
+                """,
+                [person_sub, *brief_ids, person_sub, *grp_params, person_sub],
+            ).fetchall()
+            for r in issue_rows:
+                meta[str(r["brief_id"])]["issue_count"] = int(r["n"] or 0)
+
+            # 4. Source health rows for all briefs.
+            sh_rows = conn.execute(
+                f"SELECT * FROM source_health WHERE brief_id IN ({placeholders})",
+                brief_ids,
+            ).fetchall()
+            for r in sh_rows:
+                meta[str(r["brief_id"])]["source_health"][str(r["source_key"])] = dict(r)
+
+            # 5. Recent 10 gauge readings for gauge briefs (oldest -> newest).
+            gids = [bid for bid in (gauge_brief_ids or []) if bid in meta]
+            if gids:
+                g_ph = ", ".join("?" for _ in gids)
+                g_rows = conn.execute(
+                    f"""
+                    WITH ranked AS (
+                        SELECT r.brief_id, r.run_id, r.created_at, r.gauge_state, r.gauge_direction,
+                               ROW_NUMBER() OVER (PARTITION BY r.brief_id ORDER BY r.created_at DESC, r.run_id DESC) AS rn
+                        FROM runs r
+                        JOIN briefs b ON b.id = r.brief_id
+                        WHERE r.brief_id IN ({g_ph})
+                          AND (b.visibility = 'curated' OR b.owner_sub = ?)
+                          AND {grp_clause}
+                          AND r.trigger != 'preview'
+                          AND r.gauge_state IS NOT NULL
+                          AND (r.recipient_sub IS NULL OR r.recipient_sub = ?)
+                    )
+                    SELECT brief_id, run_id, created_at, gauge_state, gauge_direction
+                    FROM ranked
+                    WHERE rn <= 10
+                    ORDER BY brief_id ASC, rn DESC
+                    """,
+                    [*gids, person_sub, *grp_params, person_sub],
+                ).fetchall()
+                for r in g_rows:
+                    meta[str(r["brief_id"])]["gauge_points"].append(dict(r))
+
+        return meta
 
     def recent_deliveries_for_person(
         self,

@@ -1,20 +1,19 @@
 /* Progressive enhancement for Signal Briefs Connections UI. */
 "use strict";
 (() => {
-  // Close the Apps switcher on outside click or Escape.
-  const switcher = document.querySelector("details.suite-switch");
-  if (switcher) {
+  // Close the Apps switcher and Vacation pause popover on outside click or Escape.
+  document.querySelectorAll("details.suite-switch, details.pause-popover").forEach((pop) => {
     document.addEventListener("click", (event) => {
-      if (switcher.open && !switcher.contains(event.target)) {
-        switcher.open = false;
+      if (pop.open && !pop.contains(event.target)) {
+        pop.open = false;
       }
     });
     document.addEventListener("keydown", (event) => {
-      if (event.key !== "Escape" || !switcher.open) return;
-      switcher.open = false;
-      switcher.querySelector("summary")?.focus();
+      if (event.key !== "Escape" || !pop.open) return;
+      pop.open = false;
+      pop.querySelector("summary")?.focus();
     });
-  }
+  });
 
   // Copy button for the collapsed assistant address row.
   document.addEventListener("click", async (event) => {
@@ -914,6 +913,7 @@
     const attSlot = document.getElementById("reader-attachments");
     const footerSlot = document.getElementById("reader-footer-slot");
     const fullLink = document.getElementById("reader-full");
+    const freshBtn = document.getElementById("reader-fresh-preview");
     const prevBtn = document.getElementById("reader-prev");
     const nextBtn = document.getElementById("reader-next");
 
@@ -949,14 +949,22 @@
       syncPrevNext(runId);
 
       // Update URL without full-page reload.
+      let fullHref = `/connections/runs/${encodeURIComponent(runId)}`;
       try {
         const url = new URL(window.location.href);
         url.searchParams.set("view", "history");
         url.searchParams.set("run", runId);
         window.history.replaceState(null, "", url.pathname + url.search);
+        const keep = new URLSearchParams();
+        for (const k of ["scope", "brief", "q", "days"]) {
+          const v = url.searchParams.get(k);
+          if (v) keep.set(k, v);
+        }
+        const qs = keep.toString();
+        if (qs) fullHref = `${fullHref}?${qs}`;
       } catch (_) {}
 
-      if (fullLink) fullLink.setAttribute("href", `/connections/runs/${encodeURIComponent(runId)}`);
+      if (fullLink) fullLink.setAttribute("href", fullHref);
       if (frameEl) {
         frameEl.hidden = false;
         frameEl.setAttribute("src", `/connections/runs/${encodeURIComponent(runId)}/content`);
@@ -974,6 +982,15 @@
         if (readerPane.dataset.activeRun !== runId) return;
         if (titleEl) titleEl.textContent = data.brief_title || "";
         if (timeEl) timeEl.textContent = data.local_time || "";
+        if (freshBtn) {
+          if (data.can_preview && data.brief_id) {
+            freshBtn.dataset.previewBrief = data.brief_id;
+            freshBtn.hidden = false;
+          } else {
+            delete freshBtn.dataset.previewBrief;
+            freshBtn.hidden = true;
+          }
+        }
         if (receiptEl) {
           const pill = document.createElement("span");
           pill.className = `badge ${data.receipt_tone || "neutral"}`;
@@ -1190,10 +1207,19 @@
     nextBtn?.addEventListener("click", () => stepRun(1));
 
     document.addEventListener("keydown", (event) => {
-      if (!splitMQ.matches) return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
       const tag = (event.target?.tagName || "").toLowerCase();
       if (tag === "input" || tag === "textarea" || tag === "select") return;
+      if (event.key === "/") {
+        const searchInput = document.querySelector('.history-search-form input[name="q"]');
+        if (searchInput) {
+          event.preventDefault();
+          searchInput.focus();
+          searchInput.select();
+        }
+        return;
+      }
+      if (!splitMQ.matches) return;
       if (event.key === "j") {
         event.preventDefault();
         stepRun(1);

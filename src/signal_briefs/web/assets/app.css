@@ -581,15 +581,17 @@ button:disabled, .button:disabled { opacity: .55; cursor: wait; }
 
 /* Forms */
 .stack { display: flex; flex-direction: column; gap: .75rem; }
-.row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: .9rem; }
-.row-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: .9rem; }
-@media (max-width: 680px) { .row-2, .row-3 { grid-template-columns: 1fr; } }
+.row-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .9rem; }
+.row-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .9rem; }
+@media (max-width: 680px) { .row-2, .row-3 { grid-template-columns: minmax(0, 1fr); } }
 
-.field { display: flex; flex-direction: column; gap: .3rem; }
+.field { display: flex; flex-direction: column; gap: .3rem; min-width: 0; }
 .field label { font-size: .9rem; font-weight: 550; color: var(--text); }
 .field input,
 .field select,
 .field textarea {
+  width: 100%;
+  min-width: 0;
   min-height: 44px;
   padding: .55rem .75rem;
   border: 1px solid var(--line-strong);
@@ -603,6 +605,7 @@ button:disabled, .button:disabled { opacity: .55; cursor: wait; }
   display: flex;
   align-items: center;
   gap: .55rem;
+  min-width: 0;
   min-height: 40px;
   font-size: .92rem;
   cursor: pointer;
@@ -1117,7 +1120,7 @@ details.run-provenance summary { font-size: inherit; font-weight: 400; padding: 
 .prov-row code { user-select: all; overflow-wrap: anywhere; font-size: .78rem; }
 
 @media (max-width: 959px) {
-  .history-workspace { grid-template-columns: 1fr; }
+  .history-workspace { grid-template-columns: minmax(0, 1fr); }
   .history-rail { max-height: none; min-height: 0; }
   .history-reader { display: none; }
   .history-workspace.has-selected-run .history-rail { display: none; }
@@ -1621,7 +1624,7 @@ details.hero-pause summary { padding: .45rem 0; font-size: .9rem; font-weight: 5
   gap: .55rem;
   margin-bottom: .5rem;
 }
-@media (max-width: 640px) { .arch-grid { grid-template-columns: 1fr; } }
+@media (max-width: 640px) { .arch-grid { grid-template-columns: minmax(0, 1fr); } }
 .arch-card {
   display: flex;
   flex-direction: column;

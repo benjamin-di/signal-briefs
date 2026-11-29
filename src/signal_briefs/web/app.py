@@ -1540,12 +1540,13 @@ def create_app(
                     '<details class="card-advanced"><summary>Per-handle query template</summary>'
                     f'<div class="field"><input type="text" data-src-template value="{html.escape(tmpl, quote=True)}"></div></details>'
                 )
+            rm_hidden = " hidden" if len(initial_sources) <= 1 else ""
             return (
                 f'<div class="source-card" data-source-card="{html.escape(kind, quote=True)}">'
                 '<div class="source-card-head">'
                 f'<div class="source-card-title"><h3>{html.escape(short_lbl)}</h3>'
                 '<span class="meta-tag" data-source-count></span></div>'
-                '<button type="button" class="button secondary btn-xs" data-remove-source>Remove</button>'
+                f'<button type="button" class="button secondary btn-xs" data-remove-source{rm_hidden}>Remove</button>'
                 "</div>" + "".join(body_parts) + "</div>"
             )
 

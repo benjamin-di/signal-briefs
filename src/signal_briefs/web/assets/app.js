@@ -532,6 +532,10 @@
         tile.setAttribute("aria-pressed", on ? "true" : "false");
       });
       if (countBadge) countBadge.textContent = `${cards.length} of 5 sources`;
+      cards.forEach((card) => {
+        const rmBtn = card.querySelector("[data-remove-source]");
+        if (rmBtn) rmBtn.hidden = cards.length <= 1;
+      });
 
       const specs = serializeSources();
       let totalQueries = 0;

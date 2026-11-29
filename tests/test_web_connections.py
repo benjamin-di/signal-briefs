@@ -1630,10 +1630,11 @@ def test_brief_editor_referrer_policy_and_non_nested_delete_form(tmp_path: Path)
     assert len(personal) == 1
     bid = personal[0].id
 
-    # 2. Edit page uses same-origin Referrer-Policy and has separate non-nested update & delete forms.
+    # 2. Edit page uses same-origin Referrer-Policy, hides Remove on sole source, and has non-nested forms.
     edit_page = client.get(f"/?view=edit&id={bid}", headers=alice)
     assert edit_page.status_code == 200
     assert edit_page.headers.get("referrer-policy") == "same-origin"
+    assert "data-remove-source hidden>" in edit_page.text
     parser = _FormParser()
     parser.feed(edit_page.text)
     assert parser.nested is False

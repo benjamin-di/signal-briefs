@@ -1561,3 +1561,121 @@ def test_history_multiterm_search_subscribed_filter_optgroups_and_footer_deeplin
     assert full.status_code == 200
     assert 'href="/?view=history&amp;subscribed=1">← Back to History</a>' in full.text
     assert f'href="/?view=briefs#brief-{curated.slug}">Brief settings</a>' in full.text
+
+
+def test_active_issues_auto_resolve_subscription_scope_and_dismiss(tmp_path: Path) -> None:
+    """Failed runs auto-resolve on recovery; header badge scopes to subscribed/owned; delivery failures stay until retried or dismissed."""
+    client, store, curated = _make_client(tmp_path)
+    alice = {"X-Test-Sub": "alice"}
+    bob = {"X-Test-Sub": "bob"}
+    store.upsert_person("alice", email="alice@example.com")
+    store.upsert_person("bob", email="bob@example.com")
+    store.upsert_subscription(curated.id, "alice", enabled=True)
+    # Bob is NOT subscribed to `curated`.
+
+    # 1. Failed run (e.g. worker restart / reaped slot) creates an active issue.
+    r_fail = store.claim_scheduled_run(curated.id, "2026-11-27:slot_a")
+    assert r_fail is not None
+    reaped_runs, _ = store.reap_stale_running(max_age_minutes=0)
+    assert reaped_runs == 1
+
+    # Alice (subscribed) sees the red header pill on Briefs, Issues 1 on History, and Dismiss action.
+    briefs_alice = client.get("/?view=briefs", headers=alice)
+    assert briefs_alice.status_code == 200
+    assert "1 issue →" in briefs_alice.text
+
+    # Bob (unsubscribed curated brief) does NOT see the red header pill on Briefs.
+    briefs_bob = client.get("/?view=briefs", headers=bob)
+    assert briefs_bob.status_code == 200
+    assert "1 issue →" not in briefs_bob.text
+
+    hist_issues = client.get("/?view=history&scope=issues", headers=alice)
+    assert hist_issues.status_code == 200
+    assert 'Issues <span class="scope-count">1</span>' in hist_issues.text
+    assert f'action="/connections/runs/{r_fail}/dismiss"' in hist_issues.text
+
+    meta_fail = client.get(
+        f"/connections/runs/{r_fail}",
+        headers={**alice, "Accept": "application/json"},
+    )
+    assert meta_fail.status_code == 200
+    assert meta_fail.json()["can_dismiss"] is True
+
+    # 2. A newer completed run for the same brief auto-resolves the earlier failed run.
+    r_ok = store.claim_scheduled_run(curated.id, "2026-11-27:slot_a")
+    assert r_ok is not None
+    store.finish_run(
+        r_ok,
+        state="completed",
+        subject="Recovered brief",
+        rendered_html="<p>Recovered</p>",
+        rendered_md="Recovered",
+        n_new=1,
+    )
+
+    briefs_after = client.get("/?view=briefs", headers=alice)
+    assert "1 issue →" not in briefs_after.text
+
+    hist_after = client.get("/?view=history", headers=alice)
+    assert 'Issues <span class="scope-count">' not in hist_after.text
+    # Immutable audit log: the failed run is still preserved in Digests and historical MCP query.
+    assert f'data-run-id="{r_fail}"' in hist_after.text
+    hist_mcp = store.list_runs_for_person("alice", issues_only=True)
+    assert [r["run_id"] for r in hist_mcp] == [r_fail]
+
+    meta_resolved = client.get(
+        f"/connections/runs/{r_fail}",
+        headers={**alice, "Accept": "application/json"},
+    )
+    assert meta_resolved.status_code == 200
+    assert meta_resolved.json()["can_dismiss"] is False
+
+    # 3. Per-user delivery failure persists even after a newer run succeeds, until dismissed (per-user).
+    store.upsert_subscription(curated.id, "bob", enabled=True)
+    k_alice = f"signal-briefs:{r_ok}:alice"
+    k_bob = f"signal-briefs:{r_ok}:bob"
+    assert store.record_delivery_intent(
+        run_id=r_ok, person_sub="alice", recipient_email="alice@example.com", delivery_key=k_alice
+    )
+    assert store.record_delivery_intent(
+        run_id=r_ok, person_sub="bob", recipient_email="bob@example.com", delivery_key=k_bob
+    )
+    store.finalize_delivery(delivery_key=k_alice, state="failed", error="smtp 550", retryable=False)
+    store.finalize_delivery(delivery_key=k_bob, state="failed", error="smtp 550", retryable=False)
+
+    r_newer = store.claim_scheduled_run(curated.id, "2026-11-27:slot_b")
+    assert r_newer is not None
+    store.finish_run(
+        r_newer,
+        state="completed",
+        subject="Later brief",
+        rendered_html="<p>Later</p>",
+        rendered_md="Later",
+        n_new=1,
+    )
+
+    # Both Alice and Bob still have the unresolved delivery issue.
+    assert "1 issue →" in client.get("/?view=briefs", headers=alice).text
+    assert "1 issue →" in client.get("/?view=briefs", headers=bob).text
+
+    # Alice dismisses her issue; idempotent second call succeeds; Bob's issue remains active.
+    csrf_hdrs = {
+        **alice,
+        "Accept": "application/json",
+        "Origin": "https://briefs.example.com",
+    }
+    resp1 = client.post(f"/connections/runs/{r_ok}/dismiss", headers=csrf_hdrs)
+    assert resp1.status_code == 200
+    assert resp1.json()["dismissed"] is True
+
+    resp2 = client.post(f"/connections/runs/{r_ok}/dismiss", headers=csrf_hdrs)
+    assert resp2.status_code == 200
+    assert resp2.json()["dismissed"] is False
+
+    assert "1 issue →" not in client.get("/?view=briefs", headers=alice).text
+    assert "1 issue →" in client.get("/?view=briefs", headers=bob).text
+    assert store.get_delivery_for_run(r_ok, "alice")["state"] == "failed"
+
+    # Missing run returns 404.
+    missing = client.post("/connections/runs/nonexistent/dismiss", headers=csrf_hdrs)
+    assert missing.status_code == 404

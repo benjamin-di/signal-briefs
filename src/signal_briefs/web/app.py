@@ -807,7 +807,9 @@ def create_app(
             if item["subscribed"] and item["sub_enabled"] and _is_brief_paused(item)
         )
         total_issues = sum(
-            int(overview.get(item["brief"].id, {}).get("issue_count") or 0) for item in entries
+            int(overview.get(item["brief"].id, {}).get("issue_count") or 0)
+            for item in entries
+            if item["sub_enabled"] or item["brief"].owner_sub == sub
         )
         used_calls = store.daily_source_calls_used(sub)
         budget = settings.quotas.daily_source_call_budget
@@ -1809,6 +1811,11 @@ def create_app(
                         "recipient_email": deliv["recipient_email"] if deliv else "",
                         "sent_at": deliv["sent_at"] if deliv else None,
                         "attachments": store.list_run_attachments_meta(requested_run),
+                        "is_active_issue": 1
+                        if store.is_active_issue(
+                            requested_run, person_sub=sub, viewer_groups=viewer_groups
+                        )
+                        else 0,
                     }
         if selected_run is None and runs:
             selected_run = next((r for r in runs if r.get("has_html")), runs[0])
@@ -2059,6 +2066,13 @@ def create_app(
                 if s_can_retry
                 else ""
             )
+            s_can_dismiss = bool(selected_run.get("is_active_issue"))
+            s_dismiss_html = (
+                f'<form class="inline-form" method="post" action="/connections/runs/{html.escape(s_rid, quote=True)}/dismiss" data-async="reload">'
+                '<button type="submit" class="button secondary btn-xs">Dismiss</button></form>'
+                if s_can_dismiss
+                else ""
+            )
             s_err = str(selected_run.get("delivery_error") or selected_run.get("run_error") or "")
             s_err_banner = (
                 f'<div class="reader-error callout bad"><p>{html.escape(s_err)}</p></div>'
@@ -2141,6 +2155,7 @@ def create_app(
                 + "</span>"
                 f'<span id="reader-receipt">{badge(s_receipt, s_tone)}</span>'
                 f'<span id="reader-retry">{s_retry_html}</span>'
+                f'<span id="reader-dismiss">{s_dismiss_html}</span>'
                 "</div>"
                 '<div class="reader-actions">'
                 f"{s_fresh_btn}"
@@ -2654,6 +2669,7 @@ def create_app(
         }
         _, receipt_label, receipt_tone = _delivery_status_info(row_info)
         can_retry = bool(deliv and str(deliv.get("state") or "") == "failed")
+        can_dismiss = store.is_active_issue(run_id, person_sub=sub, viewer_groups=viewer_groups)
         err_text = str((deliv.get("error") if deliv else "") or run.get("error") or "")
 
         brief_id = str(run["brief_id"])
@@ -2679,6 +2695,7 @@ def create_app(
                     "receipt_label": receipt_label,
                     "receipt_tone": receipt_tone,
                     "can_retry": can_retry,
+                    "can_dismiss": can_dismiss,
                     "attachments": [
                         {
                             "id": a["id"],
@@ -2715,6 +2732,12 @@ def create_app(
             days=ret_days,
             subscribed=ret_subscribed,
         )
+        dismiss_btn = (
+            f'<form class="inline-form" method="post" action="/connections/runs/{html.escape(run_id, quote=True)}/dismiss" data-async="reload">'
+            '<button type="submit" class="button secondary btn-sm">Dismiss</button></form>'
+            if can_dismiss
+            else ""
+        )
         if not run.get("rendered_html"):
             err_block = (
                 f'<div class="callout bad"><p>{html.escape(err_text)}</p></div>'
@@ -2730,7 +2753,7 @@ def create_app(
                     + (f" · {html.escape(local_label)}" if local_label else "")
                     + ".</p>"
                     f"{err_block}"
-                    f'<div class="actions"><a class="button secondary" href="{html.escape(back_history_href, quote=True)}">← Back to History</a></div>'
+                    f'<div class="actions"><a class="button secondary" href="{html.escape(back_history_href, quote=True)}">← Back to History</a>{dismiss_btn}</div>'
                     "</article>",
                     active_view="history",
                     account_label=account_label,
@@ -2796,7 +2819,7 @@ def create_app(
         body = (
             '<div class="run-meta-bar">'
             f'<p class="muted small">{html.escape(" · ".join(meta_bits))}</p>'
-            f'<div class="run-meta-badges">{badge(receipt_label, receipt_tone)}{retry_btn}</div>'
+            f'<div class="run-meta-badges">{badge(receipt_label, receipt_tone)}{retry_btn}{dismiss_btn}</div>'
             "</div>"
             f"{err_callout}"
             f"{caveat_html}"
@@ -3078,6 +3101,34 @@ def create_app(
                 }
             )
         return RedirectResponse("/?view=history", status_code=303)
+
+    async def dismiss_run_issue(request: Request) -> Response:
+        if err := _check_post(request):
+            return err
+        res = _require_auth(request)
+        if isinstance(res, Response):
+            return res
+        ident, person = res
+        viewer_groups = _extract_groups(ident)
+        run_id = request.path_params["run_id"]
+        try:
+            run = store.get_run(
+                run_id, viewer_sub=str(person["subject"]), viewer_groups=viewer_groups
+            )
+        except PermissionDeniedError:
+            return JSONResponse({"error": "forbidden"}, status_code=403)
+        if run is None:
+            return JSONResponse({"error": "not found"}, status_code=404)
+        dismissed = store.dismiss_issue(run_id, person_sub=str(person["subject"]))
+        if _wants_json(request):
+            return JSONResponse(
+                {
+                    "ok": True,
+                    "dismissed": dismissed,
+                    "message": "Issue dismissed" if dismissed else "Issue already dismissed",
+                }
+            )
+        return RedirectResponse("/?view=history&scope=issues", status_code=303)
 
     def _authorize_publisher(request: Request, slug: str) -> Response | None:
         auth_hdr = request.headers.get("authorization", "")
@@ -3414,6 +3465,7 @@ def create_app(
             methods=["GET"],
         ),
         Route("/connections/runs/{run_id}/retry", retry_run_delivery, methods=["POST"]),
+        Route("/connections/runs/{run_id}/dismiss", dismiss_run_issue, methods=["POST"]),
         Route("/connections/builder", enqueue_builder, methods=["POST"]),
         Route("/connections/builder/{job_id}", read_builder_job, methods=["GET"]),
         Route("/connections/settings", save_settings, methods=["POST"]),

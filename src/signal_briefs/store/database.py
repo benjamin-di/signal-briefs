@@ -205,7 +205,29 @@ CREATE TABLE IF NOT EXISTS run_attachments (
 
 CREATE INDEX IF NOT EXISTS idx_run_attachments_run
     ON run_attachments (run_id);
+
+CREATE TABLE IF NOT EXISTS dismissed_issues (
+    person_sub TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    dismissed_at TEXT NOT NULL,
+    PRIMARY KEY (person_sub, run_id),
+    FOREIGN KEY (person_sub) REFERENCES people(subject) ON DELETE CASCADE,
+    FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+);
 """
+
+_ACTIVE_ISSUE_SQL = (
+    "(r.trigger != 'preview' AND di.run_id IS NULL AND ("
+    "d.state IN ('failed', 'possibly_sent') OR ("
+    "r.state = 'failed' AND b.enabled = 1 AND NOT EXISTS ("
+    "SELECT 1 FROM runs r2 "
+    "WHERE r2.brief_id = r.brief_id "
+    "AND r2.trigger != 'preview' "
+    "AND r2.state IN ('completed', 'quiet') "
+    "AND COALESCE(r2.recipient_sub, '') = COALESCE(r.recipient_sub, '') "
+    "AND (r2.created_at > r.created_at OR (r2.created_at = r.created_at AND r2.rowid > r.rowid))"
+    "))))"
+)
 
 
 class StoreError(RuntimeError):
@@ -2265,14 +2287,19 @@ class Store:
             grp_clause,
             "(r.recipient_sub IS NULL OR r.recipient_sub = ?)",
         ]
-        params: list[Any] = [person_sub, person_sub, person_sub, *grp_params, person_sub]
+        params: list[Any] = [
+            person_sub,
+            person_sub,
+            person_sub,
+            person_sub,
+            *grp_params,
+            person_sub,
+        ]
         if scope == "previews":
             clauses.append("r.trigger = 'preview' AND r.requested_by = ?")
             params.append(person_sub)
         elif scope == "issues":
-            clauses.append(
-                "r.trigger != 'preview' AND (r.state = 'failed' OR d.state IN ('failed', 'possibly_sent'))"
-            )
+            clauses.append(_ACTIVE_ISSUE_SQL)
         elif scope == "emailed":
             clauses.append("r.trigger != 'preview' AND d.id IS NOT NULL")
         else:
@@ -2300,11 +2327,13 @@ class Store:
                    r.producer_json, r.footer_json, r.error AS run_error,
                    r.created_at, r.finished_at,
                    d.state AS delivery_state, d.recipient_email, d.error AS delivery_error, d.sent_at,
-                   s.enabled AS sub_enabled
+                   s.enabled AS sub_enabled,
+                   CASE WHEN {_ACTIVE_ISSUE_SQL} THEN 1 ELSE 0 END AS is_active_issue
             FROM runs r
             JOIN briefs b ON b.id = r.brief_id
             LEFT JOIN deliveries d ON d.run_id = r.run_id AND d.person_sub = ?
             LEFT JOIN subscriptions s ON s.brief_id = b.id AND s.person_sub = ?
+            LEFT JOIN dismissed_issues di ON di.run_id = r.run_id AND di.person_sub = ?
             WHERE {" AND ".join(clauses)}
             ORDER BY r.created_at DESC, r.run_id DESC
             LIMIT ? OFFSET ?
@@ -2366,6 +2395,7 @@ class Store:
             person_sub,
             person_sub,
             person_sub,
+            person_sub,
             *grp_params,
             person_sub,
             person_sub,
@@ -2386,12 +2416,13 @@ class Store:
                 f"""
                 SELECT
                     SUM(CASE WHEN r.trigger != 'preview' THEN 1 ELSE 0 END) AS digests,
-                    SUM(CASE WHEN r.trigger != 'preview' AND (r.state = 'failed' OR d.state IN ('failed', 'possibly_sent')) THEN 1 ELSE 0 END) AS issues,
+                    SUM(CASE WHEN {_ACTIVE_ISSUE_SQL} THEN 1 ELSE 0 END) AS issues,
                     SUM(CASE WHEN r.trigger = 'preview' AND r.requested_by = ? THEN 1 ELSE 0 END) AS previews
                 FROM runs r
                 JOIN briefs b ON b.id = r.brief_id
                 LEFT JOIN deliveries d ON d.run_id = r.run_id AND d.person_sub = ?
                 LEFT JOIN subscriptions s ON s.brief_id = b.id AND s.person_sub = ?
+                LEFT JOIN dismissed_issues di ON di.run_id = r.run_id AND di.person_sub = ?
                 WHERE {" AND ".join(clauses)}
                 """,
                 params,
@@ -2403,6 +2434,47 @@ class Store:
                 "issues": int(row["issues"] or 0),
                 "previews": int(row["previews"] or 0),
             }
+
+    def dismiss_issue(self, run_id: str, *, person_sub: str) -> bool:
+        """Per-user dismissal of an active issue without mutating run/delivery audit history."""
+        now = _now_iso()
+        with self.connect(immediate=True) as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO dismissed_issues (person_sub, run_id, dismissed_at)
+                VALUES (?, ?, ?)
+                """,
+                (person_sub, run_id, now),
+            )
+            return cur.rowcount > 0
+
+    def is_active_issue(
+        self,
+        run_id: str,
+        *,
+        person_sub: str,
+        viewer_groups: frozenset[str] = frozenset(),
+    ) -> bool:
+        """Return True iff `run_id` is currently an unresolved, undismissed issue for `person_sub`."""
+        grp_clause, grp_params = _group_sql_clause(viewer_groups, alias="b")
+        with self.connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT 1
+                FROM runs r
+                JOIN briefs b ON b.id = r.brief_id
+                LEFT JOIN deliveries d ON d.run_id = r.run_id AND d.person_sub = ?
+                LEFT JOIN dismissed_issues di ON di.run_id = r.run_id AND di.person_sub = ?
+                WHERE r.run_id = ?
+                  AND (b.visibility = 'curated' OR b.owner_sub = ?)
+                  AND {grp_clause}
+                  AND (r.recipient_sub IS NULL OR r.recipient_sub = ?)
+                  AND {_ACTIVE_ISSUE_SQL}
+                LIMIT 1
+                """,
+                [person_sub, person_sub, run_id, person_sub, *grp_params, person_sub],
+            ).fetchone()
+            return row is not None
 
     def brief_overview_metadata(
         self,
@@ -2488,22 +2560,22 @@ class Store:
             for r in rendered_rows:
                 meta[str(r["brief_id"])]["latest_rendered"] = dict(r)
 
-            # 3. Per-brief issue counts (failed runs or failed/uncertain deliveries).
+            # 3. Per-brief active issue counts (unrecovered failed runs or unresolved deliveries).
             issue_rows = conn.execute(
                 f"""
                 SELECT r.brief_id, COUNT(*) AS n
                 FROM runs r
                 JOIN briefs b ON b.id = r.brief_id
                 LEFT JOIN deliveries d ON d.run_id = r.run_id AND d.person_sub = ?
+                LEFT JOIN dismissed_issues di ON di.run_id = r.run_id AND di.person_sub = ?
                 WHERE r.brief_id IN ({placeholders})
                   AND (b.visibility = 'curated' OR b.owner_sub = ?)
                   AND {grp_clause}
-                  AND r.trigger != 'preview'
                   AND (r.recipient_sub IS NULL OR r.recipient_sub = ?)
-                  AND (r.state = 'failed' OR d.state IN ('failed', 'possibly_sent'))
+                  AND {_ACTIVE_ISSUE_SQL}
                 GROUP BY r.brief_id
                 """,
-                [person_sub, *brief_ids, person_sub, *grp_params, person_sub],
+                [person_sub, person_sub, *brief_ids, person_sub, *grp_params, person_sub],
             ).fetchall()
             for r in issue_rows:
                 meta[str(r["brief_id"])]["issue_count"] = int(r["n"] or 0)

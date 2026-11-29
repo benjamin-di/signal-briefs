@@ -908,6 +908,7 @@
     const timeEl = document.getElementById("reader-time");
     const receiptEl = document.getElementById("reader-receipt");
     const retryEl = document.getElementById("reader-retry");
+    const dismissEl = document.getElementById("reader-dismiss");
     const errSlot = document.getElementById("reader-error-slot");
     const caveatSlot = document.getElementById("reader-caveat-slot");
     const attSlot = document.getElementById("reader-attachments");
@@ -1012,6 +1013,23 @@
             retryEl.replaceChildren(f);
           } else {
             retryEl.replaceChildren();
+          }
+        }
+        if (dismissEl) {
+          if (data.can_dismiss) {
+            const f = document.createElement("form");
+            f.className = "inline-form";
+            f.method = "post";
+            f.action = `/connections/runs/${encodeURIComponent(runId)}/dismiss`;
+            f.dataset.async = "reload";
+            const b = document.createElement("button");
+            b.type = "submit";
+            b.className = "button secondary btn-xs";
+            b.textContent = "Dismiss";
+            f.append(b);
+            dismissEl.replaceChildren(f);
+          } else {
+            dismissEl.replaceChildren();
           }
         }
         if (errSlot) {

@@ -289,7 +289,9 @@ def _hub_html(content: str, status_code: int = 200) -> HTMLResponse:
         status_code=status_code,
         headers={
             "Cache-Control": "no-store",
-            "Referrer-Policy": "no-referrer",
+            # A no-referrer policy makes browser form POSTs send Origin: null.
+            # Keep the real same-origin Origin for CSRF checks and omit cross-site referrers.
+            "Referrer-Policy": "same-origin",
             "Content-Security-Policy": HUB_CSP,
         },
     )
@@ -1639,9 +1641,9 @@ def create_app(
             "</div>"
             '<div class="form-error" role="alert"></div>'
             f'<div class="actions">{submit_actions}</div>'
-            f"{delete_block}"
             "</article>"
             "</div></form>"
+            + (f'<article class="panel">{delete_block}</article>' if delete_block else "")
         )
         return builder_panel + health_html + form_html
 

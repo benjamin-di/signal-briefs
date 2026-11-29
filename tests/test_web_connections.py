@@ -1563,6 +1563,121 @@ def test_history_multiterm_search_subscribed_filter_optgroups_and_footer_deeplin
     assert f'href="/?view=briefs#brief-{curated.slug}">Brief settings</a>' in full.text
 
 
+def test_brief_editor_referrer_policy_and_non_nested_delete_form(tmp_path: Path) -> None:
+    """Hub pages use Referrer-Policy: same-origin (so browser form POSTs send real Origin) and never nest <form>."""
+    from html.parser import HTMLParser
+
+    class _FormParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.depth = 0
+            self.nested = False
+            self.forms: list[tuple[str, str]] = []
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            if tag == "form":
+                if self.depth > 0:
+                    self.nested = True
+                self.depth += 1
+                attr_map = dict(attrs)
+                self.forms.append(
+                    (str(attr_map.get("method") or ""), str(attr_map.get("action") or ""))
+                )
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag == "form" and self.depth > 0:
+                self.depth -= 1
+
+    client, store, _curated = _make_client(tmp_path)
+    alice = {"X-Test-Sub": "alice"}
+    origin = {"Origin": "https://briefs.example.com", **alice}
+
+    # 1. Create a personal brief via POST /connections/briefs.
+    new_page = client.get("/?view=new", headers=alice)
+    assert new_page.status_code == 200
+    assert new_page.headers.get("referrer-policy") == "same-origin"
+
+    created_resp = client.post(
+        "/connections/briefs",
+        headers=origin,
+        data={
+            "title": "E2E Form Test",
+            "description": "End-to-end form flow",
+            "archetype": "topic",
+            "sources_json": json.dumps(
+                [
+                    {
+                        "kind": "newsclip",
+                        "providers": ["reuters"],
+                        "queries": [{"key": "q1", "query": "TSMC capex"}],
+                    }
+                ]
+            ),
+            "focus": "Capex updates",
+            "schedule_timezone": "Asia/Hong_Kong",
+            "slot_a_hour": "19",
+            "day_pattern": "weekdays",
+            "lookback_days": "2",
+        },
+        follow_redirects=False,
+    )
+    assert created_resp.status_code == 303
+    personal = [
+        it["brief"]
+        for it in store.list_briefs_for_person("alice")
+        if it["brief"].visibility == Visibility.PERSONAL
+    ]
+    assert len(personal) == 1
+    bid = personal[0].id
+
+    # 2. Edit page uses same-origin Referrer-Policy and has separate non-nested update & delete forms.
+    edit_page = client.get(f"/?view=edit&id={bid}", headers=alice)
+    assert edit_page.status_code == 200
+    assert edit_page.headers.get("referrer-policy") == "same-origin"
+    parser = _FormParser()
+    parser.feed(edit_page.text)
+    assert parser.nested is False
+    assert ("post", f"/connections/briefs/{bid}") in parser.forms
+    assert ("post", f"/connections/briefs/{bid}/delete") in parser.forms
+
+    # 3. Update via POST /connections/briefs/{bid}, then Delete via POST /connections/briefs/{bid}/delete.
+    upd_resp = client.post(
+        f"/connections/briefs/{bid}",
+        headers=origin,
+        data={
+            "title": "E2E Form Test Updated",
+            "description": "Updated desc",
+            "archetype": "topic",
+            "sources_json": json.dumps(
+                [
+                    {
+                        "kind": "newsclip",
+                        "providers": ["reuters"],
+                        "queries": [{"key": "q1", "query": "TSMC capex"}],
+                    }
+                ]
+            ),
+            "focus": "Capex updates",
+            "schedule_timezone": "Asia/Hong_Kong",
+            "slot_a_hour": "20",
+            "day_pattern": "daily",
+            "lookback_days": "3",
+        },
+        follow_redirects=False,
+    )
+    assert upd_resp.status_code == 303
+    updated = store.get_brief(bid, viewer_sub="alice")
+    assert updated is not None and updated.title == "E2E Form Test Updated"
+
+    del_resp = client.post(
+        f"/connections/briefs/{bid}/delete",
+        headers=origin,
+        follow_redirects=False,
+    )
+    assert del_resp.status_code == 303
+    assert store.get_brief(bid, viewer_sub="alice") is None
+
+
 def test_active_issues_auto_resolve_subscription_scope_and_dismiss(tmp_path: Path) -> None:
     """Failed runs auto-resolve on recovery; header badge scopes to subscribed/owned; delivery failures stay until retried or dismissed."""
     client, store, curated = _make_client(tmp_path)

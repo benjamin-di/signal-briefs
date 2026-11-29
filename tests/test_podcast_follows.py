@@ -488,7 +488,7 @@ async def test_personal_podcast_brief_follows_when_shows_empty(tmp_path: Path) -
             owner_sub="sub-alice",
             visibility=Visibility.PERSONAL,
             archetype=Archetype.TOPIC,
-            sources=SourceSpec(kind="podcast", shows=["Acquired"]),
+            sources=SourceSpec(kind="podcast", shows=["Show Alpha"]),
         ),
     )
 
@@ -523,7 +523,7 @@ async def test_personal_podcast_brief_follows_when_shows_empty(tmp_path: Path) -
     r2 = store.claim_scheduled_run(brief_explicit_shows.id, "2026-11-29:slot_a")
     assert r2 is not None
     await worker.execute_brief_run(brief_explicit_shows, run_id=r2, label="AM", now_utc=now)
-    assert captured[-1].get("shows") == ["Acquired"]
+    assert captured[-1].get("shows") == ["Show Alpha"]
     assert "followed_by" not in captured[-1]
 
 
@@ -596,3 +596,111 @@ def test_briefs_ui_renders_podcast_follow_pills(tmp_path: Path) -> None:
     assert "badge warn signal-follow-pill" in resp_z.text
     assert "Following 0 of 12 shows — won't email until you follow a show" in resp_z.text
     assert "Manage podcasts ↗" in resp_z.text
+
+
+@pytest.mark.asyncio
+async def test_podcast_daily_fails_closed_on_summary_error_and_manual_run_scopes_to_requester(
+    tmp_path: Path,
+) -> None:
+    store = Store(tmp_path / "briefs.db")
+    store.upsert_person("sub-a", email="a@example.com", display_name="Alice", person_id="pid-a")
+    store.upsert_person("sub-b", email="b@example.com", display_name="Bob", person_id="pid-b")
+    store.sync_curated_briefs([_make_podcast_daily()])
+    brief = store.get_brief_by_slug("podcast-daily")
+    assert brief is not None
+    store.upsert_subscription(brief.id, "sub-a", enabled=True)
+    store.upsert_subscription(brief.id, "sub-b", enabled=True)
+
+    # 1. Fail-closed on tick_scheduled when /api/follows/summary returns 503
+    def err_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/follows/summary":
+            return httpx.Response(503, json={"ok": False})
+        raise AssertionError(f"unexpected call {request.url.path}")
+
+    reg_err = SourceRegistry()
+    reg_err.register(
+        PodcastAdapter(
+            PodcastSettings(url="http://podcast.local", bearer_token="tok"),
+            transport=httpx.MockTransport(err_handler),
+        )
+    )
+    mail_err = _RecordingMailSink()
+    llm_err = _CountingLLM()
+    worker_err = BriefWorker(
+        Settings(data_dir=tmp_path),
+        store,
+        registry=reg_err,
+        llm=llm_err,  # type: ignore[arg-type]
+        mail_sink=mail_err,
+    )
+    ran = await worker_err.tick_scheduled(datetime(2026, 11, 29, 0, 0, tzinfo=timezone.utc))
+    assert ran == 0
+    assert llm_err.calls == []
+    assert mail_err.sent == []
+
+    # 2. Manual run scopes to requester's followed shows and delivers ONLY to requester
+    recent_calls: list[dict[str, Any]] = []
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/follows/summary":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "follows_enabled": True,
+                    "total_library": 2,
+                    "by_person": {"pid-a": {"followed_count": 1, "feed_ids": ["f1"]}},
+                },
+            )
+        if request.url.path == "/api/episodes/recent":
+            body = json.loads(request.content.decode())
+            recent_calls.append(body)
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "follow_fingerprint": "fp-a",
+                    "episodes": [
+                        {
+                            "guid": "g1",
+                            "feed_url": "https://feeds.example.com/a.xml",
+                            "show": "Show Alpha",
+                            "title": "Ep 1",
+                            "url": "https://cdn.example/ep1",
+                            "summary": "Summary 1",
+                        }
+                    ],
+                },
+            )
+        raise AssertionError(f"unexpected path {request.url.path}")
+
+    reg_ok = SourceRegistry()
+    reg_ok.register(
+        PodcastAdapter(
+            PodcastSettings(url="http://podcast.local", bearer_token="tok"),
+            transport=httpx.MockTransport(ok_handler),
+        )
+    )
+    mail_ok = _RecordingMailSink()
+    llm_ok = _CountingLLM()
+    worker_ok = BriefWorker(
+        Settings(data_dir=tmp_path),
+        store,
+        registry=reg_ok,
+        llm=llm_ok,  # type: ignore[arg-type]
+        mail_sink=mail_ok,
+    )
+    with store.connect(immediate=True) as conn:
+        conn.execute(
+            """
+            INSERT INTO runs (
+                run_id, brief_id, slot_key, trigger, requested_by, recipient_sub,
+                state, subject, created_at
+            ) VALUES (?, ?, 'manual:test', 'manual', 'sub-a', 'sub-a', 'queued', '', ?)
+            """,
+            ("run-manual-1", brief.id, datetime.now(timezone.utc).isoformat()),
+        )
+    processed = await worker_ok.process_one_manual_run()
+    assert processed is True
+    assert recent_calls and recent_calls[0].get("followed_by") == "pid-a"
+    assert [m["to"] for m in mail_ok.sent] == ["a@example.com"]

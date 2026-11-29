@@ -337,6 +337,7 @@ class BriefWorker:
         now_utc: datetime,
         preview: bool,
         followed_by: str | None = None,
+        recipient_sub: str | None = None,
     ) -> dict[str, Any]:
         adapter = self._podcast_adapter()
         spec = brief.primary_source
@@ -406,7 +407,8 @@ class BriefWorker:
             footer_json=ep_footer.model_dump_json(),
         )
         if not preview:
-            self.store.record_seen_keys(brief.id, [newest["item_key"]])
+            if recipient_sub is None:
+                self.store.record_seen_keys(brief.id, [newest["item_key"]])
             await self._deliver_to_subscribers(
                 brief,
                 run_id=run_id,
@@ -419,6 +421,7 @@ class BriefWorker:
                 producer=ep_producer,
                 footer=ep_footer,
                 generated_at=now_utc.isoformat(),
+                only_person_sub=recipient_sub,
             )
         return {"run_id": run_id, "state": "completed", "subject": env["subject"]}
 
@@ -587,6 +590,7 @@ class BriefWorker:
                 now_utc=now_utc,
                 preview=preview,
                 followed_by=followed_by,
+                recipient_sub=recipient_sub,
             )
         logger.info(
             "run.start run_id=%s brief=%s label=%s preview=%s sources=%s",
@@ -895,6 +899,40 @@ class BriefWorker:
                 )
                 return True
         try:
+            if brief.visibility == Visibility.CURATED and any(
+                s.kind == "podcast" for s in brief.sources
+            ):
+                follow_summary = await self._podcast_adapter().fetch_follow_summary()
+                if follow_summary is None:
+                    self.store.finish_run(
+                        job["run_id"],
+                        state="failed",
+                        error="podcast follow state unavailable",
+                    )
+                    return True
+                if follow_summary.get("follows_enabled") is True:
+                    requester_sub = str(requester or "").strip()
+                    person_row = self.store.get_person(requester_sub) if requester_sub else None
+                    requester_pid = str((person_row or {}).get("person_id") or "").strip()
+                    if not requester_sub or not requester_pid:
+                        self.store.finish_run(
+                            job["run_id"],
+                            state="failed",
+                            error="manual curated podcast run requires subscriber person_id",
+                        )
+                        return True
+                    await self.execute_brief_run(
+                        brief,
+                        run_id=job["run_id"],
+                        label="MANUAL",
+                        now_utc=datetime.now(timezone.utc),
+                        preview=False,
+                        slot_key_name="all",
+                        recipient_sub=requester_sub,
+                        followed_by=requester_pid,
+                        seen_scope_prefix=f"sub:{requester_sub}:",
+                    )
+                    return True
             await self.execute_brief_run(
                 brief,
                 run_id=job["run_id"],
@@ -952,7 +990,13 @@ class BriefWorker:
                 s.kind == "podcast" for s in brief.sources
             ):
                 follow_summary = await self._podcast_adapter().fetch_follow_summary()
-                if follow_summary is not None and follow_summary.get("follows_enabled") is True:
+                if follow_summary is None:
+                    logger.warning(
+                        "scheduled.podcast_follows_unavailable brief=%s; failing closed",
+                        brief.slug,
+                    )
+                    continue
+                if follow_summary.get("follows_enabled") is True:
                     raw_by_person = follow_summary.get("by_person")
                     by_person: dict[str, Any] = (
                         raw_by_person if isinstance(raw_by_person, dict) else {}

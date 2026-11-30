@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.29.0] - 2026-11-30
+
+### Added
+
+- Reusable dark-mode CSS rules for `.badge-info` and `.badge-danger` in `_base.html.j2` so Fragment-in-Shell external briefs can render info and danger status badges cleanly in dark mode.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `0.28.2`; no SQLite schema or configuration changes.
+
 ## [0.28.2] - 2026-11-30
 
 ### Fixed

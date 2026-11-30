@@ -21,7 +21,7 @@ EMAIL_TOKENS: dict[str, str | int] = {
     "rule_dark": "#343942",
     "header_rule_light": "#1b1f24",
     "header_rule_dark": "#343942",
-    "link_light": "#1a73e8",
+    "link_light": "#1565c0",
     "link_dark": "#7ab4ff",
     "caveat_bg_light": "#fdf6e7",
     "caveat_text_light": "#734b00",
@@ -29,7 +29,7 @@ EMAIL_TOKENS: dict[str, str | int] = {
     "caveat_bg_dark": "#302612",
     "caveat_text_dark": "#f5c451",
     "footer_rule_light": "#cfd4dc",
-    "footer_text": "#767d86",
+    "footer_text": "#5f6670",
 }
 
 CAVEAT_DARK_STYLE = (

@@ -7,7 +7,7 @@
 <div style="margin:0 0 6px 0;font-size:12px;line-height:1.5;">{% for link in action_links %}<a href="{{ link.url }}" style="color:{{ tokens.link_light }};text-decoration:none;font-weight:500;">{{ link.label }}{% if link.external %} ↗{% endif %}</a>{% if not loop.last %}<span style="color:#9aa1ac;margin:0 5px;">·</span>{% endif %}{% endfor %}</div>
 {% endif %}
 {% if prov_items %}
-<div style="font-size:11px;line-height:1.5;color:{{ tokens.footer_text }};margin:0;">{% for item in prov_items %}{% if item.title %}<span title="{{ item.title }}">{{ item.text }}</span>{% else %}{{ item.text }}{% endif %}{% if not loop.last %} · {% endif %}{% endfor %}</div>
+<div class="muted" style="font-size:11px;line-height:1.5;margin:0;">{% for item in prov_items %}{% if item.title %}<span title="{{ item.title }}">{{ item.text }}</span>{% else %}{{ item.text }}{% endif %}{% if not loop.last %} · {% endif %}{% endfor %}</div>
 {% endif %}
 </div>{% if comment_text %}<!-- {{ comment_text }} -->{% endif %}
 {% endset %}

@@ -3033,9 +3033,23 @@ def create_app(
             )
             if bit
         ]
+        from ..engine.lint import lint_email_html
+
+        lint_issues = lint_email_html(str(sample.get("rendered_html") or ""))
+        lint_chip = (
+            f" {badge(f'Lint: {len(lint_issues)} issue' + ('' if len(lint_issues) == 1 else 's'), 'warn')}"
+            if lint_issues
+            else ""
+        )
+        lint_note = (
+            f'<p class="muted small">Template lint: {html.escape("; ".join(lint_issues[:5]))}</p>'
+            if lint_issues
+            else ""
+        )
         body = (
-            f'<div class="card-head">{badge("Sample preview", "info")}</div>'
+            f'<div class="card-head">{badge("Sample preview", "info")}{lint_chip}</div>'
             f'<p class="muted small">{html.escape(" · ".join(meta_bits))}</p>'
+            f"{lint_note}"
             f'<iframe class="brief-frame" sandbox="{_BRIEF_IFRAME_SANDBOX}" src="{content_url}" title="Sample brief preview"></iframe>'
             '<div class="actions">'
             '<a class="button secondary" href="/?view=briefs">← Back to Briefs</a>'

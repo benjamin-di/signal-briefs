@@ -11,6 +11,7 @@ from signal_briefs.config import MailSettings, PublisherSettings, ServeSettings,
 from signal_briefs.delivery import NoopSink
 from signal_briefs.engine import render_email_html, render_external_shell
 from signal_briefs.engine.footer import FOOTER_SLOT, compose_email_html, prepare_iframe_html
+from signal_briefs.engine.lint import lint_email_html
 from signal_briefs.models import (
     Archetype,
     AuthorEntry,
@@ -147,10 +148,54 @@ def test_all_native_archetypes_share_canonical_v2_shell() -> None:
         assert 'class="briefs-caveat"' in composed
         # Native shell already has .briefs-caveat dark CSS; should not duplicate a second <style> tag.
         assert composed.count("<style>") == 1
+        assert lint_email_html(raw) == []
+        assert lint_email_html(composed) == []
 
         iframe = prepare_iframe_html(raw)
         assert FOOTER_SLOT not in iframe
         assert '<base target="_blank">' in iframe
+
+
+def test_lint_email_html_catches_dark_mode_contrast_and_structural_defects() -> None:
+    # 1. Valid external shell with .btn-primary passes both light and dark WCAG checks.
+    good = render_external_shell(
+        title="Weekly",
+        body_html=(
+            '<div class="card" style="background:#f8f9fb;padding:12px;">'
+            '<p class="muted" style="color:#62676f;">Summary</p>'
+            '<a class="btn-primary" href="https://example.test" '
+            'style="background:#1a73e8;color:#ffffff;">Review now</a></div>'
+        ),
+        header={"kicker": "Weekly", "summary_line": "1 item"},
+    )
+    assert lint_email_html(good) == []
+
+    # 2. Solid blue CTA without .btn-primary gets clobbered by dark a{color:#7ab4ff!important}.
+    bad_cta = render_external_shell(
+        title="Weekly",
+        body_html=(
+            '<a href="https://example.test" style="background:#1a73e8;color:#ffffff;">'
+            "Review &amp; answer</a>"
+        ),
+    )
+    cta_issues = lint_email_html(bad_cta)
+    assert any("dark_low_contrast:a" in i for i in cta_issues), cta_issues
+
+    # 3. Unthemed light background box in dark mode is flagged.
+    bad_box = render_external_shell(
+        title="Box",
+        body_html='<div style="background:#f8fafc;padding:10px;"><p>Key developments</p></div>',
+    )
+    box_issues = lint_email_html(bad_box)
+    assert any("dark_unthemed_light_bg:div" in i for i in box_issues), box_issues
+
+    # 4. Unclosed HTML comment + missing MSO/dark/footer are flagged.
+    broken = "<html><body><p>Hi</p><!-- unclosed"
+    broken_issues = lint_email_html(broken)
+    assert "unclosed_html_comment" in broken_issues
+    assert "missing_dark_mode_css" in broken_issues
+    assert "missing_mso_wrapper" in broken_issues
+    assert "missing_footer_or_slot" in broken_issues
 
 
 def test_compose_email_html_injects_dark_caveat_css_for_external_html() -> None:

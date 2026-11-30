@@ -1,11 +1,12 @@
 {% extends "_base.html.j2" %}
 {% from "_macros.html.j2" import section_heading, signal_card, bullet_item, jargon_section with context %}
 {% set gcolor = gauge_color(brief.gauge.state, definition.editorial.gauge_labels) %}
+{% set gclass = gauge_class(brief.gauge.state, definition.editorial.gauge_labels) %}
 {% set garrow = direction_mark(brief.gauge.direction, definition.editorial.gauge_direction_labels) %}
 
 {% block body %}
 <div class="gauge-box" style="border-left:4px solid {{ gcolor }};padding:12px 15px;margin:0 0 18px 0;background:#f4f6f8;border-radius:0 6px 6px 0;">
-  <div style="font-size:17px;font-weight:700;color:{{ gcolor }};margin-bottom:4px;">{{ brief.gauge.state|upper }} {{ garrow }} {{ brief.gauge.direction }}</div>
+  <div class="{{ gclass }}" style="font-size:17px;font-weight:700;color:{{ gcolor }};margin-bottom:4px;">{{ brief.gauge.state|upper }} {{ garrow }} {{ brief.gauge.direction }}</div>
   <div class="secondary" style="color:{{ tokens.secondary_light }};">{{ brief.gauge.one_line }}</div>
 </div>
 

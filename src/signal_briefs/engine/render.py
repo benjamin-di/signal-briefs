@@ -55,7 +55,16 @@ def _gauge_color(state: str, labels: tuple[str, str, str]) -> str:
         return "#a83232"
     if low == labels[2].lower():
         return "#2e7d32"
-    return "#b58900"
+    return "#946200"
+
+
+def _gauge_class(state: str, labels: tuple[str, str, str]) -> str:
+    low = state.strip().lower()
+    if low == labels[0].lower():
+        return "gauge-tight"
+    if low == labels[2].lower():
+        return "gauge-loose"
+    return "gauge-balanced"
 
 
 def _format_author(citation: BriefCitation | Any) -> str:
@@ -81,6 +90,7 @@ def _get_env(autoescape: bool) -> Environment:
     env.globals["tone_mark"] = _tone_mark
     env.globals["direction_mark"] = _direction_mark
     env.globals["gauge_color"] = _gauge_color
+    env.globals["gauge_class"] = _gauge_class
     env.globals["format_author"] = _format_author
     return env
 

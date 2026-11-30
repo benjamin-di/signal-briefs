@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.30.0] - 2026-11-30
+
+### Added
+
+- Stdlib DOM + dark-mode CSS cascade + WCAG AA contrast email linter (`signal_briefs.engine.lint`) enforced in CI for all native and shell templates and surfaced on `/connections/briefs/{id}/sample`.
+- Reusable `.btn-primary`, `.gauge-tight`, `.gauge-balanced`, and `.gauge-loose` dark-mode classes in `_base.html.j2`.
+
+### Fixed
+
+- Dark-mode contrast on native gauge headlines and footer provenance text, plus WCAG AA light-mode contrast on `link_light` (`#1565c0`) and `footer_text` (`#5f6670`).
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `0.29.0`; no SQLite schema or configuration changes.
+
 ## [0.29.0] - 2026-11-30
 
 ### Added

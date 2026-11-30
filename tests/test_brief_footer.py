@@ -116,6 +116,7 @@ def test_compose_email_html_three_band_degraded_and_healthy() -> None:
         shell,
         run_id="60f30a4c54b9",
         public_url="https://briefs.example.test",
+        brief_slug="portfolio-news",
         producer=producer,
         footer=degraded_footer,
         recipient_timezone="Asia/Hong_Kong",
@@ -124,8 +125,8 @@ def test_compose_email_html_three_band_degraded_and_healthy() -> None:
     assert "Coverage note:" in out
     assert "FT session unavailable" in out
     assert "https://briefs.example.test/connections/runs/60f30a4c54b9" in out
-    assert "https://briefs.example.test/?view=briefs" in out
-    assert "Tracked companies" in out
+    assert "https://briefs.example.test/?view=briefs#brief-portfolio-news" in out
+    assert "Tracked companies ↗" in out
     assert "portfolio-overview 9a4c1e2" in out
     assert "portfolio-news 0.4.12 (7f2c9a1b)" in out
     assert "29 Nov 07:00 HKT" in out
@@ -280,8 +281,9 @@ async def test_external_publish_provenance_email_and_history_chrome(tmp_path: Pa
     assert FOOTER_SLOT not in sent_html
     assert "FT session unavailable" in sent_html
     assert f"https://briefs.example.test/connections/runs/{run_id}" in sent_html
+    assert "https://briefs.example.test/?view=briefs#brief-portfolio-news" in sent_html
     assert "portfolio-news 0.5.0 (deadbeef)" in sent_html
-    assert "Tracked companies" in sent_html
+    assert "Tracked companies ↗" in sent_html
 
     # History UI renders provenance & caveat outside the iframe, and /content strips the slot.
     auth_headers = {"X-Remote-User": "user-1", "X-Remote-Email": "user1@example.test"}

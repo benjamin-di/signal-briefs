@@ -10,11 +10,15 @@ RUN useradd --uid 1000 --create-home briefs && mkdir /data && chown briefs /data
 WORKDIR /app
 
 FROM base AS dependencies
+ARG VCS_REF=""
 COPY --from=uv /uv /usr/local/bin/uv
 COPY pyproject.toml uv.lock README.md LICENSE NOTICE ./
 RUN uv sync --locked --no-dev --no-install-project
 COPY src ./src
-RUN uv sync --locked --no-dev --no-editable
+RUN if [ -n "$VCS_REF" ]; then \
+      python -c 'import json, re, sys; rev = sys.argv[1].strip().lower(); assert re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", rev), f"invalid VCS_REF: {rev!r}"; open("src/signal_briefs/build_identity.json", "w", encoding="utf-8").write(json.dumps({"source_revision": rev}) + "\n")' "$VCS_REF"; \
+    fi \
+    && uv sync --locked --no-dev --no-editable
 
 FROM base AS serve
 COPY --from=dependencies /app/.venv /app/.venv

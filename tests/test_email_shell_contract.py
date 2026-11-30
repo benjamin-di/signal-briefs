@@ -174,6 +174,8 @@ def test_render_external_shell_rejects_full_doc_and_script_tags() -> None:
         "<html><body><p>hi</p></body></html>",
         "<p>ok</p><script>alert(1)</script>",
         "<iframe src='https://evil.test'></iframe>",
+        "<p>ok</p></td></tr></table><!--[if mso]>",
+        "<p>ok</p><!-- unclosed comment",
     ]:
         with pytest.raises(ValueError):
             render_external_shell(title="Test", body_html=bad)

@@ -28,6 +28,7 @@ _FORBIDDEN_FRAGMENT_TAG_RE = re.compile(
     r"<\s*(?:!doctype|/?\s*(?:html|head|body|script|iframe|object|embed)\b)",
     re.IGNORECASE,
 )
+_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
 
 
 def _tone_mark(tone: Any) -> str:
@@ -209,6 +210,8 @@ def render_external_shell(
         raise ValueError(
             "body_html must be an inner HTML fragment without full-document or script tags"
         )
+    if "<!--" in _HTML_COMMENT_RE.sub("", raw_body):
+        raise ValueError("body_html must not contain unclosed HTML comments")
     parsed_header: ExternalEmailHeader | None
     if header is None:
         parsed_header = None

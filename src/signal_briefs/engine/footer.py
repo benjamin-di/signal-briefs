@@ -154,6 +154,7 @@ def render_email_footer_block(
     *,
     run_id: str,
     public_url: str = "",
+    brief_slug: str = "",
     producer: ProducerIdentity | None = None,
     footer: RunFooter | None = None,
     generated_at: str = "",
@@ -163,19 +164,25 @@ def render_email_footer_block(
     """Render the canonical, light/dark-safe 3-band email footer block via Jinja2."""
     coverage_note = (footer.coverage_note if footer else "").strip()
 
-    action_links: list[dict[str, str]] = []
+    action_links: list[dict[str, Any]] = []
     base = _safe_http_url(public_url).rstrip("/")
+    slug = (brief_slug or "").strip()
     if base:
         if run_id:
             action_links.append(
-                {"label": "View in Briefs", "url": f"{base}/connections/runs/{run_id}"}
+                {
+                    "label": "View in Briefs",
+                    "url": f"{base}/connections/runs/{run_id}",
+                    "external": False,
+                }
             )
-        action_links.append({"label": "Brief settings", "url": f"{base}/?view=briefs"})
+        settings_url = f"{base}/?view=briefs#brief-{slug}" if slug else f"{base}/?view=briefs"
+        action_links.append({"label": "Brief settings", "url": settings_url, "external": False})
     if footer and footer.extra_links:
         for link in footer.extra_links:
             safe_href = _safe_http_url(link.url)
             if safe_href:
-                action_links.append({"label": link.label, "url": safe_href})
+                action_links.append({"label": link.label, "url": safe_href, "external": True})
 
     prov_items: list[dict[str, str]] = []
     if footer and footer.scope_summary.strip():
@@ -241,6 +248,7 @@ def compose_email_html(
     *,
     run_id: str,
     public_url: str = "",
+    brief_slug: str = "",
     producer: ProducerIdentity | dict[str, Any] | str | None = None,
     footer: RunFooter | dict[str, Any] | str | None = None,
     generated_at: str = "",
@@ -265,6 +273,7 @@ def compose_email_html(
     block = render_email_footer_block(
         run_id=run_id,
         public_url=public_url,
+        brief_slug=brief_slug,
         producer=parsed_producer,
         footer=parsed_footer,
         generated_at=generated_at,

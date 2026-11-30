@@ -131,6 +131,8 @@ def test_all_native_archetypes_share_canonical_v2_shell() -> None:
         assert "max-width:680px" in raw
         assert "<!--[if mso]>" in raw
         assert "#181a1d" in raw
+        assert ".badge-info{" in raw
+        assert ".badge-danger{" in raw
         assert "mso-hide:all" in raw
         assert FOOTER_SLOT in raw
 

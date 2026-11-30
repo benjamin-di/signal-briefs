@@ -1830,7 +1830,7 @@ wheels = [
 
 [[package]]
 name = "signal-briefs"
-version = "0.28.1"
+version = "0.28.2"
 source = { editable = "." }
 dependencies = [
     { name = "fastmcp" },

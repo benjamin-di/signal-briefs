@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.28.2] - 2026-11-30
+
+### Fixed
+
+- Stamp `VCS_REF` into `src/signal_briefs/build_identity.json` during Docker builds so native briefs report their real source revision instead of `unknown`.
+- Reject unclosed HTML comments in `render_external_shell` so malformed producer fragments cannot swallow the `<!-- BRIEFS_FOOTER -->` slot.
+- Deep-link email `Brief settings` to `/?view=briefs#brief-<slug>` and append `↗` to external `extra_links` to match History UI chrome.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: Compatible with `0.28.1`; no SQLite schema or configuration changes.
+
 ## [0.28.1] - 2026-11-29
 
 ### Fixed

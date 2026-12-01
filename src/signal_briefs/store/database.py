@@ -210,6 +210,41 @@ CREATE TABLE IF NOT EXISTS dismissed_issues (
     FOREIGN KEY (person_sub) REFERENCES people(subject) ON DELETE CASCADE,
     FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS newsletter_issues (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id TEXT NOT NULL UNIQUE,
+    internet_message_id TEXT NOT NULL DEFAULT '',
+    publication TEXT NOT NULL,
+    from_email TEXT NOT NULL DEFAULT '',
+    subject TEXT NOT NULL,
+    published_at TEXT NOT NULL DEFAULT '',
+    received_at TEXT NOT NULL DEFAULT '',
+    canonical_url TEXT,
+    body_md TEXT NOT NULL,
+    char_count INTEGER NOT NULL DEFAULT 0,
+    image_count INTEGER NOT NULL DEFAULT 0,
+    ingested_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_newsletter_issues_pub_date
+    ON newsletter_issues (published_at DESC, received_at DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS newsletter_issues_fts USING fts5(
+    publication,
+    subject,
+    body_md,
+    content='newsletter_issues',
+    content_rowid='id',
+    tokenize='porter unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS newsletter_sync_state (
+    mailbox TEXT PRIMARY KEY,
+    delta_link TEXT NOT NULL DEFAULT '',
+    last_sync_at TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT ''
+);
 """
 
 _ACTIVE_ISSUE_SQL = (
@@ -3026,3 +3061,271 @@ class Store:
                 (delivery_key,),
             )
             return cur.rowcount == 1
+
+    # ---------- Shared newsletter archive & FTS5 -------------------------------
+
+    @staticmethod
+    def _fts5_query(query: str) -> str:
+        """Convert user search text into a safe FTS5 AND query (each token double-quoted)."""
+        tokens = [
+            re.sub(r'[\x00-\x1f"*]+', "", t).strip()
+            for t in (query or "").split()
+            if re.sub(r'[\x00-\x1f"*]+', "", t).strip()
+        ][:8]
+        return " AND ".join(f'"{tok}"' for tok in tokens)
+
+    def upsert_newsletter_issue(
+        self,
+        *,
+        message_id: str,
+        internet_message_id: str = "",
+        publication: str,
+        from_email: str = "",
+        subject: str,
+        published_at: str = "",
+        received_at: str = "",
+        canonical_url: str | None = None,
+        body_md: str,
+        char_count: int = 0,
+        image_count: int = 0,
+    ) -> tuple[int, bool]:
+        """Insert or update an archived newsletter issue and keep its FTS5 row synced.
+
+        Returns `(issue_id, created)`.
+        """
+        now = _now_iso()
+        eff_chars = char_count or len(body_md)
+        with self.connect(immediate=True) as conn:
+            existing = conn.execute(
+                "SELECT id, publication, subject, body_md FROM newsletter_issues WHERE message_id = ?",
+                (message_id,),
+            ).fetchone()
+            if existing is not None:
+                issue_id = int(existing["id"])
+                conn.execute(
+                    """
+                    INSERT INTO newsletter_issues_fts(newsletter_issues_fts, rowid, publication, subject, body_md)
+                    VALUES ('delete', ?, ?, ?, ?)
+                    """,
+                    (
+                        issue_id,
+                        existing["publication"],
+                        existing["subject"],
+                        existing["body_md"],
+                    ),
+                )
+                conn.execute(
+                    """
+                    UPDATE newsletter_issues
+                    SET internet_message_id = ?, publication = ?, from_email = ?,
+                        subject = ?, published_at = ?, received_at = ?,
+                        canonical_url = ?, body_md = ?, char_count = ?,
+                        image_count = ?, ingested_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        internet_message_id,
+                        publication,
+                        from_email,
+                        subject,
+                        published_at,
+                        received_at,
+                        canonical_url,
+                        body_md,
+                        eff_chars,
+                        image_count,
+                        now,
+                        issue_id,
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO newsletter_issues_fts(rowid, publication, subject, body_md)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (issue_id, publication, subject, body_md),
+                )
+                return issue_id, False
+
+            cur = conn.execute(
+                """
+                INSERT INTO newsletter_issues (
+                    message_id, internet_message_id, publication, from_email, subject,
+                    published_at, received_at, canonical_url, body_md, char_count,
+                    image_count, ingested_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    message_id,
+                    internet_message_id,
+                    publication,
+                    from_email,
+                    subject,
+                    published_at,
+                    received_at,
+                    canonical_url,
+                    body_md,
+                    eff_chars,
+                    image_count,
+                    now,
+                ),
+            )
+            issue_id = int(cur.lastrowid or 0)
+            conn.execute(
+                """
+                INSERT INTO newsletter_issues_fts(rowid, publication, subject, body_md)
+                VALUES (?, ?, ?, ?)
+                """,
+                (issue_id, publication, subject, body_md),
+            )
+            return issue_id, True
+
+    def get_newsletter_sync_state(self, mailbox: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM newsletter_sync_state WHERE mailbox = ?",
+                (mailbox.strip(),),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def save_newsletter_sync_state(
+        self,
+        mailbox: str,
+        *,
+        delta_link: str,
+        last_error: str = "",
+    ) -> None:
+        now = _now_iso()
+        with self.connect(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO newsletter_sync_state (mailbox, delta_link, last_sync_at, last_error)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(mailbox) DO UPDATE SET
+                    delta_link = excluded.delta_link,
+                    last_sync_at = excluded.last_sync_at,
+                    last_error = excluded.last_error
+                """,
+                (mailbox.strip(), delta_link, now, last_error),
+            )
+
+    def _newsletter_pub_clause(
+        self, publications: list[str] | None, *, alias: str = "ni"
+    ) -> tuple[str | None, list[Any]]:
+        clean = [p.strip().lower() for p in (publications or []) if p and p.strip()]
+        if not clean:
+            return None, []
+        parts: list[str] = []
+        params: list[Any] = []
+        for pub in clean:
+            needle = f"%{pub}%"
+            parts.append(f"(LOWER({alias}.publication) LIKE ? OR LOWER({alias}.from_email) LIKE ?)")
+            params.extend([needle, needle])
+        return "(" + " OR ".join(parts) + ")", params
+
+    def search_newsletter_issues(
+        self,
+        query: str,
+        *,
+        publication: str | None = None,
+        publications: list[str] | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        limit: int = 15,
+    ) -> list[dict[str, Any]]:
+        """BM25-ranked FTS5 search over the shared newsletter archive."""
+        fts_q = self._fts5_query(query)
+        if not fts_q:
+            return []
+        pubs = list(publications or [])
+        if publication and publication.strip():
+            pubs.append(publication.strip())
+
+        clauses = ["newsletter_issues_fts MATCH ?"]
+        params: list[Any] = [fts_q]
+        pub_sql, pub_params = self._newsletter_pub_clause(pubs, alias="ni")
+        if pub_sql:
+            clauses.append(pub_sql)
+            params.extend(pub_params)
+        date_clauses, date_params = _date_bounds_sql(
+            since,
+            until,
+            col="COALESCE(NULLIF(ni.published_at, ''), ni.received_at)",
+        )
+        clauses.extend(date_clauses)
+        params.extend(date_params)
+        params.append(max(1, min(limit, 50)))
+
+        sql = f"""
+            SELECT ni.id, ni.message_id, ni.publication, ni.from_email, ni.subject,
+                   ni.published_at, ni.received_at, ni.canonical_url, ni.body_md,
+                   ni.char_count, ni.image_count,
+                   snippet(newsletter_issues_fts, 2, '[', ']', '...', 32) AS snippet
+            FROM newsletter_issues_fts
+            JOIN newsletter_issues ni ON ni.id = newsletter_issues_fts.rowid
+            WHERE {" AND ".join(clauses)}
+            ORDER BY bm25(newsletter_issues_fts), COALESCE(NULLIF(ni.published_at, ''), ni.received_at) DESC
+            LIMIT ?
+        """
+        with self.connect() as conn:
+            try:
+                return [dict(r) for r in conn.execute(sql, params).fetchall()]
+            except sqlite3.OperationalError as exc:
+                raise StoreError(f"invalid newsletter search query: {exc}") from exc
+
+    def list_newsletter_issues_in_window(
+        self,
+        *,
+        from_date: str,
+        to_date: str,
+        publications: list[str] | None = None,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        """Return archived newsletters whose published/received date falls within `[from_date, to_date]`."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        pub_sql, pub_params = self._newsletter_pub_clause(publications, alias="ni")
+        if pub_sql:
+            clauses.append(pub_sql)
+            params.extend(pub_params)
+        date_clauses, date_params = _date_bounds_sql(
+            from_date,
+            to_date,
+            col="COALESCE(NULLIF(ni.published_at, ''), ni.received_at)",
+        )
+        clauses.extend(date_clauses)
+        params.extend(date_params)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(limit, 50)))
+        sql = f"""
+            SELECT ni.id, ni.message_id, ni.publication, ni.from_email, ni.subject,
+                   ni.published_at, ni.received_at, ni.canonical_url, ni.body_md,
+                   ni.char_count, ni.image_count, '' AS snippet
+            FROM newsletter_issues ni
+            {where_sql}
+            ORDER BY COALESCE(NULLIF(ni.published_at, ''), ni.received_at) DESC, ni.id DESC
+            LIMIT ?
+        """
+        with self.connect() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def get_newsletter_issue(self, issue_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM newsletter_issues WHERE id = ?",
+                (issue_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def list_newsletter_publications(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT publication, from_email, COUNT(*) AS issue_count,
+                       MAX(COALESCE(NULLIF(published_at, ''), received_at)) AS latest_at
+                FROM newsletter_issues
+                GROUP BY publication, from_email
+                ORDER BY latest_at DESC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]

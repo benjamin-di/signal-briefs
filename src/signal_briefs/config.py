@@ -54,6 +54,25 @@ class PodcastSettings:
 
 
 @dataclass(frozen=True)
+class NewsletterSettings:
+    graph_tenant_id: str = ""
+    graph_client_id: str = ""
+    graph_client_secret: str = ""
+    mailbox: str = ""
+    poll_interval_minutes: int = 15
+    timeout_seconds: float = 30.0
+
+    @property
+    def enabled(self) -> bool:
+        return bool(
+            self.graph_tenant_id.strip()
+            and self.graph_client_id.strip()
+            and self.graph_client_secret.strip()
+            and self.mailbox.strip()
+        )
+
+
+@dataclass(frozen=True)
 class LLMSettings:
     base_url: str = "https://api.openai.com/v1"
     api_key: str = ""
@@ -104,6 +123,7 @@ class Settings:
     xai: XAISettings = field(default_factory=XAISettings)
     newsclip: NewsclipSettings = field(default_factory=NewsclipSettings)
     podcast: PodcastSettings = field(default_factory=PodcastSettings)
+    newsletter: NewsletterSettings = field(default_factory=NewsletterSettings)
     llm: LLMSettings = field(default_factory=LLMSettings)
     mail: MailSettings = field(default_factory=MailSettings)
     quotas: QuotaSettings = field(default_factory=QuotaSettings)
@@ -201,6 +221,30 @@ def load_settings(config_path: Path | None = None) -> Settings:
         timeout_seconds=float(pod_raw.get("timeout_seconds", 30.0)),
     )
 
+    nl_raw = raw.get("newsletter", {})
+    newsletter = NewsletterSettings(
+        graph_tenant_id=os.environ.get("SIGNAL_BRIEFS_NEWSLETTER_GRAPH_TENANT_ID", "").strip()
+        or str(nl_raw.get("graph_tenant_id", "")),
+        graph_client_id=os.environ.get("SIGNAL_BRIEFS_NEWSLETTER_GRAPH_CLIENT_ID", "").strip()
+        or str(nl_raw.get("graph_client_id", "")),
+        graph_client_secret=os.environ.get(
+            "SIGNAL_BRIEFS_NEWSLETTER_GRAPH_CLIENT_SECRET", ""
+        ).strip()
+        or _read_secret_file(
+            os.environ.get("SIGNAL_BRIEFS_NEWSLETTER_GRAPH_CLIENT_SECRET_FILE", "").strip()
+        ),
+        mailbox=os.environ.get("SIGNAL_BRIEFS_NEWSLETTER_MAILBOX", "").strip()
+        or str(nl_raw.get("mailbox", "")),
+        poll_interval_minutes=max(
+            1,
+            int(
+                os.environ.get("SIGNAL_BRIEFS_NEWSLETTER_POLL_INTERVAL_MINUTES", "").strip()
+                or nl_raw.get("poll_interval_minutes", 15)
+            ),
+        ),
+        timeout_seconds=float(nl_raw.get("timeout_seconds", 30.0)),
+    )
+
     llm_raw = raw.get("llm", {})
     llm = LLMSettings(
         base_url=os.environ.get("SIGNAL_BRIEFS_LLM_BASE_URL", "").strip()
@@ -283,6 +327,7 @@ def load_settings(config_path: Path | None = None) -> Settings:
         xai=xai,
         newsclip=newsclip,
         podcast=podcast,
+        newsletter=newsletter,
         llm=llm,
         mail=mail,
         quotas=quotas,

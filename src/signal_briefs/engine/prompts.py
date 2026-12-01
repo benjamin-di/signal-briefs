@@ -221,9 +221,10 @@ Convert a user's plain-English monitoring goal into a high-signal, well-structur
   - `"newsclip"`: financial/wire press. Built-in providers — paywalled: `ft`, `wsj`, `bloomberg`, `economist`, `nyt`; open wire/press: `reuters`, `cnbc`, `ap`, `guardian`, `axios`. Leave `providers: []` for all connected, or pick relevant keys. **CRITICAL:** Newsclip queries hit publisher search boxes — write SHORT 2–5 word keyword queries (e.g. `"TSMC Arizona capex"`), NEVER long sentences.
   - `"xai_web"`: open-web research. Write concise natural-language research prompts.
   - `"podcast"`: transcribed podcast/YouTube episodes. Set optional `shows` (substring match, e.g. `["Acquired", "BG2"]`, or `[]` for all shows). **CRITICAL:** Podcast `queries` splits on whitespace and requires EVERY word to match — leave `queries: []` by default, or use at most 1–2 word keyword filters.
+  - `"newsletter"`: archived email newsletters & sell-side research (e.g. Substack, Morgan Stanley). Set optional `publications` (substring match on publication name or sender email, or `[]` for all) and optional short FTS5 `queries` (or `[]` for all recent issues).
   - `"x_topics"`: open X search. Write concrete, firsthand-oriented natural-language prompts and always include `"grok"` in `excluded_handles`.
   - `"x_handles"`: follow specific X accounts (populate `handles` and `query_template`).
-- Set `suggested_lookback_days` to `7` if any source is `"podcast"`, otherwise `2`–`3`.
+- Set `suggested_lookback_days` to `7` if any source is `"podcast"` or `"newsletter"`, otherwise `2`–`3`.
 - Output ONLY a single JSON object matching:
 {
   "title": "2-60 chars",
@@ -231,13 +232,14 @@ Convert a user's plain-English monitoring goal into a high-signal, well-structur
   "archetype": "people_themes|gauge|topic",
   "sources": [
     {
-      "kind": "newsclip|xai_web|podcast|x_topics|x_handles",
+      "kind": "newsclip|xai_web|podcast|newsletter|x_topics|x_handles",
       "handles": ["..."],
       "query_template": "latest substantive posts from @{handle} on ...",
       "queries": [{"key": "slug", "query": "...", "is_counter_evidence": false}],
       "excluded_handles": ["grok"],
       "providers": ["..."],
       "shows": ["..."],
+      "publications": ["..."],
       "enable_image_understanding": true
     }
   ],

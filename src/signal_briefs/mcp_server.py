@@ -446,6 +446,138 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         return {"query": query, "hits": hits, "count": len(hits)}
 
     @server.tool(
+        name="briefs_search",
+        description=(
+            "Unified full-text search across BOTH synthesized brief reports and the shared "
+            "archived newsletter library (e.g. Substack, sell-side research). "
+            "Pass `kinds` to restrict to `['reports']` or `['newsletters']`; omit for both."
+        ),
+        annotations={"readOnlyHint": True, "openWorldHint": False},
+    )
+    def briefs_search(
+        query: Annotated[
+            str,
+            Field(
+                min_length=2,
+                max_length=120,
+                description="Search terms or ticker (space-separated AND)",
+            ),
+        ],
+        kinds: Annotated[
+            list[str] | None,
+            Field(description="Optional subset of ['reports', 'newsletters']; defaults to both"),
+        ] = None,
+        slug: Annotated[
+            str | None, Field(description="Optional brief slug filter (reports)")
+        ] = None,
+        publication: Annotated[
+            str | None, Field(description="Optional publication/sender filter (newsletters)")
+        ] = None,
+        subscribed_only: Annotated[
+            bool, Field(description="Only search briefs you are currently subscribed to")
+        ] = False,
+        since: Annotated[
+            str | None, Field(description="Optional inclusive start date (YYYY-MM-DD, UTC)")
+        ] = None,
+        until: Annotated[
+            str | None, Field(description="Optional inclusive end date (YYYY-MM-DD, UTC)")
+        ] = None,
+        limit: Annotated[int, Field(ge=1, le=30, description="Max matches per kind")] = 10,
+    ) -> dict[str, Any]:
+        sub = _caller()
+        groups = groups_context.get()
+        wanted = {k.strip().lower() for k in (kinds or ["reports", "newsletters"]) if k.strip()}
+        invalid = wanted - {"reports", "newsletters"}
+        if invalid:
+            raise ToolError(
+                f"unsupported kinds: {sorted(invalid)} (expected 'reports', 'newsletters')"
+            )
+        hits: list[dict[str, Any]] = []
+        try:
+            if "reports" in wanted:
+                rep_rows = store.search_runs_for_person(
+                    sub,
+                    query,
+                    brief_slug=slug,
+                    subscribed_only=subscribed_only,
+                    since=since,
+                    until=until,
+                    limit=limit,
+                    viewer_groups=groups,
+                )
+                for r in rep_rows:
+                    hits.append(
+                        {
+                            "kind": "report",
+                            "id": r["run_id"],
+                            "source": r["brief_slug"],
+                            "title": r["subject"] or r["brief_title"],
+                            "date": r["created_at"],
+                            "url": None,
+                            "excerpt": _excerpt(str(r.get("rendered_md") or ""), query),
+                        }
+                    )
+            if "newsletters" in wanted:
+                nl_rows = store.search_newsletter_issues(
+                    query,
+                    publication=publication,
+                    since=since,
+                    until=until,
+                    limit=limit,
+                )
+                for n in nl_rows:
+                    hits.append(
+                        {
+                            "kind": "newsletter",
+                            "id": n["id"],
+                            "source": n["publication"],
+                            "title": n["subject"],
+                            "date": n["published_at"] or n["received_at"],
+                            "url": n["canonical_url"],
+                            "excerpt": str(n.get("snippet") or "")
+                            or _excerpt(str(n.get("body_md") or ""), query),
+                        }
+                    )
+        except StoreError as exc:
+            raise ToolError(str(exc)) from exc
+        return {"query": query, "kinds": sorted(wanted), "hits": hits, "count": len(hits)}
+
+    @server.tool(
+        name="briefs_read_newsletter",
+        description="Read a full archived newsletter issue (cleaned Markdown) with pagination.",
+        annotations={"readOnlyHint": True, "openWorldHint": False},
+    )
+    def briefs_read_newsletter(
+        issue_id: Annotated[int, Field(ge=1, description="Newsletter issue_id from briefs_search")],
+        offset: Annotated[int, Field(ge=0, description="Character offset for pagination")] = 0,
+        max_chars: Annotated[
+            int, Field(ge=500, le=30000, description="Max characters returned per call")
+        ] = 12000,
+    ) -> dict[str, Any]:
+        _caller()
+        row = store.get_newsletter_issue(issue_id)
+        if row is None:
+            raise ToolError(f"newsletter issue not found: {issue_id}")
+        body = str(row.get("body_md") or "")
+        total = len(body)
+        chunk = body[offset : offset + max_chars]
+        next_offset = offset + len(chunk) if (offset + len(chunk)) < total else None
+        return {
+            "issue_id": row["id"],
+            "publication": row["publication"],
+            "from_email": row["from_email"],
+            "subject": row["subject"],
+            "published_at": row["published_at"] or row["received_at"],
+            "canonical_url": row["canonical_url"],
+            "image_count": row["image_count"],
+            "total_chars": total,
+            "offset": offset,
+            "next_offset": next_offset,
+            "truncated": next_offset is not None,
+            "content": chunk,
+        }
+
+    @server.tool(
         name="briefs_gauge_history",
         description="Get the chronological gauge time series (state, direction, one-line verdict) for a Gauge brief.",
         annotations={"readOnlyHint": True, "openWorldHint": False},
@@ -542,7 +674,7 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
             Literal["people_themes", "gauge", "topic"], Field(description="Brief archetype")
         ],
         source_kind: Annotated[
-            Literal["x_handles", "x_topics", "xai_web", "newsclip", "podcast"] | None,
+            Literal["x_handles", "x_topics", "xai_web", "newsclip", "podcast", "newsletter"] | None,
             Field(description="Primary source adapter kind (omit when providing `sources` list)"),
         ] = None,
         sources: Annotated[
@@ -568,6 +700,12 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
             list[str] | None,
             Field(
                 description="Optional Podcast show substring filters (e.g. ['Acquired', 'BG2']; empty = all shows)"
+            ),
+        ] = None,
+        publications: Annotated[
+            list[str] | None,
+            Field(
+                description="Optional newsletter publication/sender substring filters (empty = all publications)"
             ),
         ] = None,
         description: Annotated[str, Field(max_length=400)] = "",
@@ -665,6 +803,7 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                         queries=parsed_queries,
                         providers=providers or [],
                         shows=shows or [],
+                        publications=publications or [],
                     )
                 ]
             ed_defaults = EditorialConfig()
@@ -756,6 +895,7 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
         queries: Annotated[list[dict[str, Any]] | None, Field()] = None,
         providers: Annotated[list[str] | None, Field()] = None,
         shows: Annotated[list[str] | None, Field()] = None,
+        publications: Annotated[list[str] | None, Field()] = None,
         focus: Annotated[str | None, Field()] = None,
         signal_bar: Annotated[str | None, Field()] = None,
         noise_filter: Annotated[str | None, Field()] = None,
@@ -792,6 +932,9 @@ def create_mcp(settings: Settings, store: Store) -> FastMCP:
                         if providers is not None
                         else existing.primary_source.providers,
                         "shows": shows if shows is not None else existing.primary_source.shows,
+                        "publications": publications
+                        if publications is not None
+                        else existing.primary_source.publications,
                     }
                 )
                 SourceSpec.model_validate(primary.model_dump())

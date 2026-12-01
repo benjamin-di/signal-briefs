@@ -216,6 +216,7 @@
       xai_web: "e.g. Primary-source announcements on CoWoS capacity and HBM4 supply",
       x_topics: "e.g. Firsthand GPU rental pricing and lead-time reports",
       podcast: "Optional 1–2 word keyword (e.g. Nvidia) — leave blank for all episodes",
+      newsletter: "Optional FTS5 keyword filter (e.g. semiconductors) — leave blank for all recent issues",
     };
 
     const slugKey = (text, idx) => {
@@ -309,7 +310,7 @@
         const initialRows =
           Array.isArray(queries) && queries.length
             ? queries
-            : kind === "podcast"
+            : kind === "podcast" || kind === "newsletter"
               ? []
               : [{ key: "q1", query: "", is_counter_evidence: false }];
         initialRows.forEach((q) => list.append(makeQueryRow(kind, q)));
@@ -436,6 +437,19 @@
         attLbl.append(attCb, document.createTextNode(" Attach cleaned transcript (per-episode mode)"));
         row2.append(dmField, attLbl);
         card.append(row2);
+      } else if (kind === "newsletter") {
+        const fld = document.createElement("div");
+        fld.className = "field";
+        const lbl = document.createElement("label");
+        lbl.textContent = "Publications / senders (optional)";
+        const ta = document.createElement("textarea");
+        ta.rows = 2;
+        ta.dataset.srcPublications = "";
+        ta.placeholder = "Leave blank for all newsletters — partial names/emails match (e.g. Example Digest, Research Note)";
+        ta.value = (src.publications || []).join("\n");
+        fld.append(lbl, ta);
+        card.append(fld);
+        addQuerySection("Keyword filter (optional)", src.queries);
       } else if (kind === "x_handles") {
         const fld = document.createElement("div");
         fld.className = "field";
@@ -516,6 +530,12 @@
               .split(/[\n,]+/)
               .map((s) => s.trim())
               .filter(Boolean);
+          } else if (kind === "newsletter") {
+            const raw = card.querySelector("[data-src-publications]")?.value || "";
+            spec.publications = raw
+              .split(/[\n,]+/)
+              .map((s) => s.trim())
+              .filter(Boolean);
           }
         }
         specs.push(spec);
@@ -554,6 +574,10 @@
           const n = (sp.queries || []).length;
           estCalls += Math.max(1, n);
           if (tag) tag.textContent = n ? `${n} filter${n === 1 ? "" : "s"}` : "all episodes";
+        } else if (sp.kind === "newsletter") {
+          const n = (sp.queries || []).length;
+          estCalls += Math.max(1, n);
+          if (tag) tag.textContent = n ? `${n} filter${n === 1 ? "" : "s"}` : "all issues";
         } else {
           const n = (sp.queries || []).length;
           totalQueries += n;
@@ -628,7 +652,7 @@
           }
         } else if (sourceCardsEl.querySelectorAll("[data-source-card]").length < 5) {
           sourceCardsEl.append(buildSourceCard({ kind }));
-          if (kind === "podcast" && lookbackInput && lookbackInput.value === "2") {
+          if ((kind === "podcast" || kind === "newsletter") && lookbackInput && lookbackInput.value === "2") {
             lookbackInput.value = "7";
           }
         }

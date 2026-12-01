@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.31.0] - 2026-12-01
+
+### Added
+
+- Shared newsletter archive (`newsletter_issues`, `newsletter_issues_fts`, `newsletter_sync_state`) with additive SQLite FTS5 indexing and pure-stdlib HTML-to-Markdown cleaning + fail-closed subscriber-JWT/auth-token URL scrubbing (Substack `redirect/2` & `app-link/post` canonicalization, sell-side Matrix query-token stripping).
+- Worker-only Microsoft Graph Delta poller (`GraphNewsletterIngestor`) with pagination cursor persistence, `410 Gone` reset recovery, strict Graph delta URL validation, and monotonic polling interval.
+- Native `newsletter` `SourceAdapter` (FTS5 passage retrieval for long issues, full pass-through for <=8k-char notes, strict `verify_citations()` integration) for both curated and personal briefs.
+- Unified `briefs_search(query, kinds=["reports", "newsletters"])` (preserving `briefs_search_reports`) and paginated `briefs_read_newsletter` MCP tools, plus Web UI and AI Brief Builder support for `newsletter` sources.
+
+### Upgrade
+
+- Action required: Optional — configure `[newsletter]` / `SIGNAL_BRIEFS_NEWSLETTER_GRAPH_*` env vars on `signal-briefs-worker` to enable Graph Delta mailbox ingestion; stays idle when unconfigured.
+- Rollback: Compatible with `0.30.0`; new SQLite tables (`newsletter_issues`, `newsletter_issues_fts`, `newsletter_sync_state`) are strictly additive.
+
 ## [0.30.0] - 2026-11-30
 
 ### Added

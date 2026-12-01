@@ -7,6 +7,7 @@ import html
 import json
 import logging
 import signal
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -53,7 +54,13 @@ from ..models import (
     TopicBrief,
     Visibility,
 )
-from ..sources import PodcastAdapter, SourceRegistry, default_registry, filter_sources
+from ..sources import (
+    GraphNewsletterIngestor,
+    PodcastAdapter,
+    SourceRegistry,
+    default_registry,
+    filter_sources,
+)
 from ..store import Store
 from .schedule import due_slots_for_brief, subscriber_should_receive
 
@@ -70,7 +77,7 @@ def _next_retry_iso(retry_count: int, now_utc: datetime | None = None) -> str:
 
 
 def _window_for_spec(spec: SourceSpec, brief: BriefDefinition, now_utc: datetime) -> DateWindow:
-    days = brief.lookback_days if spec.kind in {"podcast", "newsclip"} else 1
+    days = brief.lookback_days if spec.kind in {"podcast", "newsclip", "newsletter"} else 1
     today = now_utc.date().isoformat()
     start = (now_utc.date() - timedelta(days=days)).isoformat()
     return DateWindow(from_date=start, to_date=today)
@@ -207,7 +214,9 @@ class BriefWorker:
             settings.xai,
             newsclip_settings=settings.newsclip,
             podcast_settings=settings.podcast,
+            store=store,
         )
+        self.newsletter_ingestor = GraphNewsletterIngestor(settings.newsletter, store)
         self.llm = llm or LLMClient(settings.llm)
         self.mail_sink = mail_sink or build_mail_sink(settings.mail)
 
@@ -1423,6 +1432,7 @@ class BriefWorker:
         """Synthesis loop: scheduled slot runs, manual runs, previews, and AI Builder jobs."""
         last_minute_key = ""
         last_prune_day = ""
+        last_newsletter_sync_mono: float | None = None
         while not stop.is_set():
             did_work = await self.process_one_builder_job()
             did_work = (await self.process_one_preview()) or did_work
@@ -1437,6 +1447,18 @@ class BriefWorker:
                 )
                 if r_stale or j_stale:
                     logger.warning("worker.reaped_stale runs=%d jobs=%d", r_stale, j_stale)
+                if self.newsletter_ingestor.enabled:
+                    interval_secs = max(1, self.settings.newsletter.poll_interval_minutes) * 60.0
+                    now_mono = time.monotonic()
+                    if (
+                        last_newsletter_sync_mono is None
+                        or (now_mono - last_newsletter_sync_mono) >= interval_secs
+                    ):
+                        last_newsletter_sync_mono = now_mono
+                        try:
+                            await self.newsletter_ingestor.sync_once()
+                        except Exception:  # noqa: BLE001
+                            logger.exception("worker.newsletter_sync_failed")
                 await self.tick_scheduled(now, include_immediate=False)
                 await self._ping_healthchecks()
             today_key = now.date().isoformat()

@@ -90,15 +90,16 @@ class TopicQuerySpec(BaseModel):
 class SourceSpec(BaseModel):
     """Pluggable source specification for a brief."""
 
-    kind: Literal["x_handles", "x_topics", "xai_web", "newsclip", "podcast", "external"] = (
-        "x_handles"
-    )
+    kind: Literal[
+        "x_handles", "x_topics", "xai_web", "newsclip", "podcast", "newsletter", "external"
+    ] = "x_handles"
     handles: list[str] = Field(default_factory=list)
     query_template: str = "latest substantive posts from @{handle}"
     queries: list[TopicQuerySpec] = Field(default_factory=list)
     excluded_handles: list[str] = Field(default_factory=lambda: ["grok"])
     providers: list[str] = Field(default_factory=list)
     shows: list[str] = Field(default_factory=list)
+    publications: list[str] = Field(default_factory=list)
     enable_image_understanding: bool = True
     per_person: bool = True
 
@@ -142,7 +143,7 @@ class SourceSpec(BaseModel):
             return 0
         if self.kind == "x_handles":
             return len(self.handles)
-        if self.kind == "podcast":
+        if self.kind in {"podcast", "newsletter"}:
             return max(1, len(self.queries))
         return len(self.queries)
 
@@ -653,6 +654,17 @@ SOURCE_KIND_META: dict[str, dict[str, Any]] = {
         "default_lookback_days": 7,
         "fields": ("shows", "queries", "delivery_mode", "attach_transcript"),
         "delivery_modes": ("slots", "immediate"),
+        "personal_allowed": True,
+        "supports_live_preview": True,
+    },
+    "newsletter": {
+        "label": "Newsletters (shared archive)",
+        "short_label": "Newsletters",
+        "description": "Substack & research emails",
+        "query_hint": "Optional keyword filter (FTS5 match; leave blank for all recent issues).",
+        "default_lookback_days": 7,
+        "fields": ("publications", "queries"),
+        "delivery_modes": ("slots",),
         "personal_allowed": True,
         "supports_live_preview": True,
     },

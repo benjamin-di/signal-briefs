@@ -248,11 +248,14 @@ def default_registry(
     *,
     newsclip_settings: NewsclipSettings | None = None,
     podcast_settings: PodcastSettings | None = None,
+    store: Any = None,
     transport: httpx.AsyncBaseTransport | None = None,
     newsclip_transport: httpx.AsyncBaseTransport | None = None,
     podcast_transport: httpx.AsyncBaseTransport | None = None,
     retry_delay: float = 1.0,
 ) -> SourceRegistry:
+    from .newsletter import NewsletterAdapter
+
     reg = SourceRegistry()
     reg.register(XHandlesAdapter(xai_settings, transport=transport, retry_delay=retry_delay))
     reg.register(XTopicsAdapter(xai_settings, transport=transport, retry_delay=retry_delay))
@@ -269,4 +272,5 @@ def default_registry(
             transport=podcast_transport,
         )
     )
+    reg.register(NewsletterAdapter(store=store))
     return reg

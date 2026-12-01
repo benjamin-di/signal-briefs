@@ -740,6 +740,8 @@ def create_app(
             return "X topics"
         if primary.kind == "newsclip":
             return "News"
+        if primary.kind == "newsletter":
+            return "Newsletters"
         if primary.kind == "xai_web":
             return "Web"
         return ""
@@ -1453,11 +1455,12 @@ def create_app(
                 "xai_web": "e.g. Primary-source announcements on CoWoS capacity and HBM4 supply",
                 "x_topics": "e.g. Firsthand GPU rental pricing and lead-time reports",
                 "podcast": "Optional 1–2 word keyword (e.g. Nvidia) — leave blank for all episodes",
+                "newsletter": "Optional FTS5 keyword filter (e.g. ServiceNow) — leave blank for all recent issues",
             }
             ph = placeholder_map.get(kind, "Search query")
             rows_src = queries_list or (
                 [{"key": "q1", "query": "", "is_counter_evidence": False}]
-                if kind != "podcast"
+                if kind not in {"podcast", "newsletter"}
                 else []
             )
             rows_html = []
@@ -1529,6 +1532,16 @@ def create_app(
                     + "> Attach cleaned transcript (per-episode mode)</label>"
                     "</div>"
                 )
+            elif kind == "newsletter":
+                pubs_txt = "\n".join(src.get("publications") or [])
+                body_parts.append(
+                    '<div class="field"><label>Publications / senders (optional)</label>'
+                    f'<textarea rows="2" data-src-publications placeholder="Leave blank for all newsletters — partial names/emails match (e.g. Example Digest, Research Note)">{html.escape(pubs_txt)}</textarea></div>'
+                )
+                body_parts.append(
+                    f'<div class="group-lbl">Keyword filter (optional) <span class="hint-inline">— {html.escape(hint)}</span></div>'
+                )
+                body_parts.append(_render_query_rows(list(src.get("queries") or []), kind=kind))
             elif kind == "x_handles":
                 handles_txt = "\n".join(src.get("handles") or [])
                 tmpl = str(src.get("query_template") or "latest substantive posts from @{handle}")
@@ -2503,6 +2516,8 @@ def create_app(
             providers = [p.strip() for p in raw_providers if p.strip()]
             raw_shows = re.split(r"[\n,]+", str(form.get("shows") or ""))
             shows = [s.strip() for s in raw_shows if s.strip()]
+            raw_pubs = re.split(r"[\n,]+", str(form.get("publications") or ""))
+            publications = [p.strip() for p in raw_pubs if p.strip()]
 
             queries: list[TopicQuerySpec] = []
             for idx, line in enumerate(str(form.get("queries") or "").splitlines(), start=1):
@@ -2532,6 +2547,7 @@ def create_app(
                 excluded_handles=excluded,
                 providers=providers,
                 shows=shows,
+                publications=publications,
             )
             all_sources = [primary_source, *(extra_sources or [])]
 

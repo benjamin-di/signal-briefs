@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.31.1] - 2026-12-06
+
+### Fixed
+- Reconcile `possibly_sent` deliveries against both `SentItems` (`found`) and aged unsent `Drafts` (`unsent_drafts`, `>= 120s`), automatically requeuing confirmed unsent drafts for retry while staying fail-closed for fresh drafts or absent keys.
+- Log exception class names (`type(exc).__name__`) on `reconcile.transport_error` so timeouts like `httpx.ReadTimeout` no longer produce blank `err=` logs.
+- Use a future date in `test_publisher_auth_subscribers_and_idempotent_publish` so the `pause_until` assertion stays deterministic after 2026-12-01.
+
+### Upgrade
+- Action required: none.
+- Rollback: compatible — standard image rollback to `0.31.0` is safe (no schema or state migration).
+
 ## [0.31.0] - 2026-12-01
 
 ### Added

@@ -654,3 +654,133 @@ async def test_audit_fixes_narrow_reconcile_post_send_invariant_and_pause_dates(
         is_quiet=False,
     )
     assert ok is True and reason == ""
+
+
+@pytest.mark.asyncio
+async def test_reconcile_aged_unsent_draft_requeues_and_logs_timeout_type(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    store = Store(tmp_path / "reconcile_drafts.db")
+    store.upsert_person(subject="alice", email="alice@example.test", default_timezone="UTC")
+    brief = BriefDefinition(
+        slug="ext-draft-heal",
+        title="Draft Heal",
+        visibility=Visibility.CURATED,
+        sources=[SourceSpec(kind="external", per_person=True)],
+        schedule=ScheduleConfig(mode="immediate"),
+    )
+    store.sync_curated_briefs([brief])
+    stored = store.get_brief_by_slug("ext-draft-heal")
+    assert stored is not None
+    store.upsert_subscription(stored.id, "alice", enabled=True)
+
+    # Publish 3 items and put all 3 into possibly_sent aged 10 minutes ago
+    now = datetime.now(timezone.utc)
+    ten_min_ago = (now - timedelta(minutes=10)).isoformat()
+    fresh_draft_ts = (now - timedelta(seconds=30)).isoformat()
+    aged_draft_ts = (now - timedelta(minutes=5)).isoformat()
+
+    keys: list[str] = []
+    for idx in range(3):
+        pub = store.publish_external_run(
+            brief_id=stored.id,
+            person_sub="alice",
+            recipient_email="alice@example.test",
+            item_key=f"item-{idx}",
+            subject=f"S{idx}",
+            rendered_html=f"<p>{idx}</p>",
+            deliver=True,
+        )
+        dk = f"{pub['run_id']}:alice"
+        keys.append(dk)
+        with store.connect(immediate=True) as conn:
+            conn.execute(
+                "UPDATE deliveries SET state = 'possibly_sent', created_at = ? WHERE delivery_key = ?",
+                (ten_min_ago, dk),
+            )
+
+    k_aged, k_fresh, k_absent = keys
+    wk_aged = MCPMailSink._wire_delivery_key(k_aged)
+    wk_fresh = MCPMailSink._wire_delivery_key(k_fresh)
+
+    sent_retries: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode())
+        name = body["params"]["name"]
+        if name == "mail_sent_delivery_keys":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "structuredContent": {
+                            "found": {},
+                            "unsent_drafts": {
+                                wk_aged: {"created_at": aged_draft_ts},
+                                wk_fresh: {"created_at": fresh_draft_ts},
+                            },
+                        }
+                    },
+                },
+            )
+        if name == "mail_send":
+            sent_retries.append(body["params"]["arguments"]["delivery_key"])
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "structuredContent": {
+                            "status": "sent",
+                            "internet_message_id": "<healed@test>",
+                        }
+                    },
+                },
+            )
+        raise AssertionError(f"unexpected tool {name}")
+
+    sink = MCPMailSink(
+        MailSettings(sink="mcp_mail", mcp_url="http://mail.test/mcp", mcp_bearer_token="t"),
+        transport=httpx.MockTransport(handler),
+    )
+    settings = Settings(data_dir=tmp_path)
+    worker = BriefWorker(settings, store, mail_sink=sink)
+
+    reconciled = await worker.reconcile_possibly_sent(now_utc=now)
+    assert reconciled == 1
+
+    # Aged draft transitioned to failed+retryable; fresh draft and absent stay possibly_sent
+    def _row(dk: str) -> dict[str, object]:
+        with store.connect() as conn:
+            r = conn.execute(
+                "SELECT state, retryable FROM deliveries WHERE delivery_key = ?", (dk,)
+            ).fetchone()
+            assert r is not None
+            return dict(r)
+
+    assert _row(k_aged) == {"state": "failed", "retryable": 1}
+    assert _row(k_fresh)["state"] == "possibly_sent"
+    assert _row(k_absent)["state"] == "possibly_sent"
+
+    # Retry drain sends the aged draft cleanly
+    assert await worker.drain_one_retryable_delivery(now_utc=now) is True
+    assert sent_retries == [wk_aged]
+    assert _row(k_aged)["state"] == "sent"
+
+    # Transport timeout logs exception class name (never blank err=)
+    def timeout_handler(req: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("")
+
+    timeout_sink = MCPMailSink(
+        MailSettings(sink="mcp_mail", mcp_url="http://mail.test/mcp", mcp_bearer_token="t"),
+        transport=httpx.MockTransport(timeout_handler),
+    )
+    with caplog.at_level(logging.WARNING, logger="signal_briefs.delivery.mail"):
+        found, drafts = await timeout_sink.reconcile_batch(delivery_keys=[k_fresh])
+    assert (found, drafts) == ({}, {})
+    assert any("ReadTimeout" in rec.message for rec in caplog.records)

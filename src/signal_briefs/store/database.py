@@ -3062,6 +3062,30 @@ class Store:
             )
             return cur.rowcount == 1
 
+    def requeue_confirmed_unsent_delivery(
+        self,
+        delivery_key: str,
+        *,
+        error: str = "confirmed unsent draft; requeued",
+        max_retries: int = 3,
+    ) -> bool:
+        """Transition a `possibly_sent` delivery to retryable `failed` when Drafts proves non-send."""
+        with self.connect(immediate=True) as conn:
+            cur = conn.execute(
+                """
+                UPDATE deliveries
+                SET state = 'failed',
+                    retryable = 1,
+                    next_retry_at = '',
+                    error = ?
+                WHERE delivery_key = ?
+                  AND state = 'possibly_sent'
+                  AND retry_count < ?
+                """,
+                (error, delivery_key, max_retries),
+            )
+            return cur.rowcount == 1
+
     # ---------- Shared newsletter archive & FTS5 -------------------------------
 
     @staticmethod

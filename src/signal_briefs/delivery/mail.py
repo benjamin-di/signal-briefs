@@ -353,18 +353,23 @@ class MCPMailSink:
                         return val
         return str(msg.get("delivery_key") or "").strip()
 
-    async def lookup_sent_batch(self, *, delivery_keys: list[str]) -> dict[str, str]:
-        """Batch SentItems reconciliation for `possibly_sent` deliveries.
+    async def reconcile_batch(
+        self, *, delivery_keys: list[str]
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """Batch SentItems + Drafts reconciliation for `possibly_sent` deliveries.
 
-        Scans recent SentItems once (1 `mail_search` + up to 15 `mail_get` calls)
-        and returns `{original_delivery_key: internet_message_id}` for every key
-        with positive SentItems evidence.
+        Returns `(found, unsent_drafts)` where:
+        - `found`: `{original_delivery_key: internet_message_id}` for keys with
+          positive SentItems evidence.
+        - `unsent_drafts`: `{original_delivery_key: created_at_iso}` for keys
+          confirmed still sitting in Drafts (`isDraft: true`) and not in SentItems.
         """
         if not delivery_keys:
-            return {}
+            return {}, {}
         wire_to_orig = {self._wire_delivery_key(k): k for k in delivery_keys}
         remaining = set(wire_to_orig)
         found: dict[str, str] = {}
+        unsent_drafts: dict[str, str] = {}
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
@@ -433,7 +438,21 @@ class MCPMailSink:
                         if k_str in remaining and msg_id:
                             found[wire_to_orig[k_str]] = str(msg_id)
                             remaining.discard(k_str)
-                    return found
+                    raw_drafts = narrow.get("unsent_drafts")
+                    if isinstance(raw_drafts, dict):
+                        for wire_k, meta in raw_drafts.items():
+                            k_str = str(wire_k).strip()
+                            if k_str not in remaining:
+                                continue
+                            created_at = (
+                                str(meta.get("created_at") or "").strip()
+                                if isinstance(meta, dict)
+                                else str(meta or "").strip()
+                            )
+                            if created_at:
+                                unsent_drafts[wire_to_orig[k_str]] = created_at
+                                remaining.discard(k_str)
+                    return found, unsent_drafts
 
                 # Fall back to legacy mail_search + mail_get only when the server
                 # has not yet rolled out `mail_sent_delivery_keys`.
@@ -442,7 +461,7 @@ class MCPMailSink:
                     and "unknown tool" not in narrow_err.lower()
                     and "not found" not in narrow_err.lower()
                 ):
-                    return found
+                    return found, unsent_drafts
 
                 raw, _ = await _rpc(
                     client,
@@ -460,9 +479,9 @@ class MCPMailSink:
                 elif isinstance(raw, dict):
                     messages = raw.get("messages") or raw.get("items") or raw.get("result") or []
                 else:
-                    return found
+                    return found, unsent_drafts
                 if not isinstance(messages, list):
-                    return found
+                    return found, unsent_drafts
 
                 to_fetch: list[str] = []
                 for msg in messages:
@@ -490,8 +509,13 @@ class MCPMailSink:
                             found[wire_to_orig[found_key]] = _msg_id(detail, found_key)
                             remaining.discard(found_key)
         except (httpx.HTTPError, ValueError) as exc:
-            logger.warning("reconcile.transport_error err=%s", exc)
-            return found
+            logger.warning("reconcile.transport_error err=%s: %s", type(exc).__name__, exc)
+            return found, unsent_drafts
+        return found, unsent_drafts
+
+    async def lookup_sent_batch(self, *, delivery_keys: list[str]) -> dict[str, str]:
+        """Batch SentItems reconciliation for `possibly_sent` deliveries."""
+        found, _ = await self.reconcile_batch(delivery_keys=delivery_keys)
         return found
 
     async def lookup_sent(self, *, delivery_key: str) -> str | None:

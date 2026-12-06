@@ -147,7 +147,7 @@ def test_publisher_auth_subscribers_and_idempotent_publish(tmp_path: Path) -> No
         enabled=True,
         slot_mode=SlotMode.SLOT_A,
         weekdays_only=True,
-        pause_until="2026-12-01",
+        pause_until="2099-12-01",
         skip_quiet=True,
     )
     store.upsert_person("bob", email="bob@example.test", display_name="Bob")
@@ -200,7 +200,7 @@ def test_publisher_auth_subscribers_and_idempotent_publish(tmp_path: Path) -> No
     assert subs[0]["timezone"] == "Asia/Hong_Kong"
     assert subs[0]["slot_mode"] == "slot_a"
     assert subs[0]["weekdays_only"] is True
-    assert subs[0]["pause_until"] == "2026-12-01"
+    assert subs[0]["pause_until"] == "2099-12-01"
     assert subs[0]["eligible"] is False
     assert subs[0]["reason"] == "paused"
 

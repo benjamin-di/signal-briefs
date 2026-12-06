@@ -1368,19 +1368,45 @@ class BriefWorker:
             )
         return True
 
-    async def reconcile_possibly_sent(self) -> int:
-        """Promote `possibly_sent` deliveries to `sent` when SentItems proves delivery."""
-        rows = self.store.list_possibly_sent_deliveries(limit=20)
+    _UNSENT_DRAFT_GRACE_SECONDS = 120.0
+
+    @staticmethod
+    def _parse_iso_utc(raw: str) -> datetime | None:
+        text = str(raw or "").strip()
+        if not text:
+            return None
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
+    async def reconcile_possibly_sent(self, now_utc: datetime | None = None) -> int:
+        """Reconcile `possibly_sent` deliveries against SentItems and aged unsent Drafts."""
+        now = now_utc or datetime.now(timezone.utc)
+        rows = self.store.list_possibly_sent_deliveries(limit=20, now_utc=now)
         if not rows:
             return 0
         keys = [str(r["delivery_key"]) for r in rows]
+        reconcile_batch = getattr(self.mail_sink, "reconcile_batch", None)
         lookup_batch = getattr(self.mail_sink, "lookup_sent_batch", None)
         found: dict[str, str] = {}
-        if lookup_batch is not None:
+        unsent_drafts: dict[str, str] = {}
+        if reconcile_batch is not None:
+            try:
+                found, unsent_drafts = await reconcile_batch(delivery_keys=keys)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("delivery.reconcile_batch_error err=%s: %s", type(exc).__name__, exc)
+                return 0
+        elif lookup_batch is not None:
             try:
                 found = await lookup_batch(delivery_keys=keys)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("delivery.reconcile_batch_error err=%s", exc)
+                logger.warning("delivery.reconcile_batch_error err=%s: %s", type(exc).__name__, exc)
                 return 0
         else:
             lookup = getattr(self.mail_sink, "lookup_sent", None)
@@ -1392,12 +1418,33 @@ class BriefWorker:
                     if mail_id:
                         found[dkey] = str(mail_id)
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("delivery.reconcile_error key=%s err=%s", dkey, exc)
+                    logger.warning(
+                        "delivery.reconcile_error key=%s err=%s: %s",
+                        dkey,
+                        type(exc).__name__,
+                        exc,
+                    )
         reconciled = 0
         for dkey, mail_id in found.items():
             self.store.finalize_delivery(delivery_key=dkey, state="sent", mail_id=mail_id)
             logger.info("delivery.reconciled_sent key=%s mail_id=%s", dkey, mail_id)
             reconciled += 1
+        for dkey, created_at_iso in unsent_drafts.items():
+            if dkey in found:
+                continue
+            created_dt = self._parse_iso_utc(created_at_iso)
+            if created_dt is None:
+                continue
+            age = (now - created_dt).total_seconds()
+            if age < self._UNSENT_DRAFT_GRACE_SECONDS:
+                continue
+            if self.store.requeue_confirmed_unsent_delivery(dkey):
+                logger.info(
+                    "delivery.reconciled_unsent_draft_requeued key=%s draft_age_s=%.0f",
+                    dkey,
+                    age,
+                )
+                reconciled += 1
         return reconciled
 
     async def _delivery_loop(self, stop: asyncio.Event, *, poll_seconds: float) -> None:

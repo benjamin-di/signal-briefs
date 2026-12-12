@@ -707,7 +707,7 @@ def test_expired_session_on_run_page_preserves_return_path_across_oidc_login(
     # Unauthenticated click on a run page redirects to OIDC login and remembers the run path.
     expired = client.get(f"/connections/runs/{run_id}")
     assert expired.status_code == 303
-    assert expired.headers["location"] == "/connections/login"
+    assert expired.headers["location"] == "/connections/login?automatic=1"
     set_cookie = expired.headers.get("set-cookie", "")
     assert "__Host-signal-briefs-next=" in set_cookie
     assert "HttpOnly" in set_cookie

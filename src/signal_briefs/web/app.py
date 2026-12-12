@@ -674,7 +674,7 @@ def create_app(
             if _wants_json(request):
                 return JSONResponse({"error": "authentication required"}, status_code=401)
             if auth is not None:
-                resp = RedirectResponse("/connections/login", status_code=303)
+                resp = auth.entry(request)
                 if request.method == "GET":
                     candidate = request.url.path + (
                         f"?{request.url.query}" if request.url.query else ""

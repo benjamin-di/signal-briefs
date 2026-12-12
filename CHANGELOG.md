@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.31.2] - 2026-12-12
+
+### Fixed
+- Keep explicit logout in effect when reopening the application and resume the selected page after sign-in.
+
+### Upgrade
+- Action required: none.
+- Rollback: restore 0.31.1 with its locked dependencies.
+
 ## [0.31.1] - 2026-12-06
 
 ### Fixed

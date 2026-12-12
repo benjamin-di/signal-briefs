@@ -7,7 +7,7 @@
 
 ### Upgrade
 - Action required: none.
-- Rollback: restore 0.31.1 with its locked dependencies.
+- Rollback: compatible. Restore 0.31.1 with its locked dependencies.
 
 ## [0.31.1] - 2026-12-06
 

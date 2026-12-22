@@ -148,7 +148,11 @@ def _has_verified_content(brief: AnyBrief) -> bool:
             brief.top_signal or brief.metric_bullets or brief.evidence_for or brief.evidence_against
         )
     return bool(
-        brief.top_signal or brief.developments or brief.episode_guides or brief.notable_takes
+        brief.top_signal
+        or brief.developments
+        or brief.episode_guides
+        or brief.also_new
+        or brief.notable_takes
     )
 
 
@@ -454,7 +458,7 @@ class BriefWorker:
                 pid = str(person_row.get("person_id") or "").strip()
                 personal_followed_by = pid or None
         episodes = await adapter.fetch_delivered_episodes(
-            spec, window, followed_by=personal_followed_by, limit=100
+            spec, window, followed_by=personal_followed_by, limit=200
         )
         if not episodes:
             return 0
@@ -481,7 +485,7 @@ class BriefWorker:
                     logger.warning("passthrough.quota_exceeded brief=%s", brief.slug)
                     break
             allowed_person_ids: set[str] | None = None
-            if brief.visibility == Visibility.CURATED:
+            if brief.visibility == Visibility.CURATED or personal_followed_by:
                 try:
                     follows_enabled, followers = await adapter.fetch_episode_followers(
                         feed_url=ep["feed_url"],
@@ -497,6 +501,14 @@ class BriefWorker:
                     break
                 if follows_enabled:
                     allowed_person_ids = followers
+                if (
+                    personal_followed_by
+                    and allowed_person_ids is not None
+                    and personal_followed_by not in allowed_person_ids
+                ):
+                    # Followed, but the owner starred other shows for single emails.
+                    self.store.record_seen_keys(brief.id, [ep["item_key"]])
+                    continue
             slot_key = f"item:{ep['item_key']}"
             run_id = self.store.claim_scheduled_run(brief.id, slot_key)
             if run_id is None:
@@ -615,8 +627,10 @@ class BriefWorker:
         yesterday = (now_utc.date() - timedelta(days=1)).isoformat()
         window = DateWindow(from_date=yesterday, to_date=today)
 
+        # The window starts at midnight UTC, up to a day before `lookback_days` ago;
+        # remember items for longer than it reaches, or its oldest ones come back.
         seen_keys = self.store.load_seen_keys(
-            brief.id, brief.lookback_days, scope_prefix=seen_scope_prefix
+            brief.id, brief.lookback_days + 2, scope_prefix=seen_scope_prefix
         )
         owner_person_id: str | None = followed_by
         if owner_person_id is None and brief.owner_sub:

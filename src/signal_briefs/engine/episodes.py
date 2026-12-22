@@ -58,22 +58,38 @@ def _passage(item: SourceItem) -> dict[str, str]:
     }
 
 
+def _episode_of(guide: EpisodeGuide, items: list[SourceItem]) -> SourceItem | None:
+    """The episode a guide is about. Some shows publish every episode under one
+    audio URL, so among several the cited key, then the title, decides."""
+    same_url = [item for item in items if item.url == guide.citation.url]
+    if len(same_url) > 1:
+        title = guide.episode.rsplit(" (", 1)[0].strip().casefold()
+        for item in same_url:
+            if guide.citation.item_key and guide.citation.item_key == item.item_key:
+                return item
+        for item in same_url:
+            if title and title in (item.title or "").casefold():
+                return item
+    return same_url[0] if same_url else None
+
+
 def rank_episodes(brief: TopicBrief, filtered: FilteredSources) -> TopicBrief:
     """Attach scores and passages, rank the guides, and name every episode left out."""
-    items = {
-        item.url: item
+    left = [
+        item
         for result in filtered.results
         for item in result.items
         if item.source_kind == "podcast"
-    }
-    if not items:
+    ]
+    if not left:
         return brief
 
     guides: list[EpisodeGuide] = []
     for guide in brief.episode_guides:
-        item = items.get(guide.citation.url)
-        if item is None or any(g.citation.url == guide.citation.url for g in guides):
+        item = _episode_of(guide, left)
+        if item is None:  # not a new episode, or already in the guide
             continue
+        left.remove(item)
         guides.append(guide.model_copy(update={"score": _score(item), **_passage(item)}))
 
     # Best first; an episode summarized before scores existed keeps its place
@@ -95,10 +111,8 @@ def rank_episodes(brief: TopicBrief, filtered: FilteredSources) -> TopicBrief:
         ranked.append(guide.model_copy(update={"verdict": verdict}))
     ranked.sort(key=lambda g: _ORDER[g.verdict])
 
-    covered = {g.citation.url for g in ranked}
     also_new = [
-        AlsoNew(label=item.title or item.author or "Episode", url=url, score=_score(item))
-        for url, item in items.items()
-        if url not in covered
+        AlsoNew(label=item.title or item.author or "Episode", url=item.url, score=_score(item))
+        for item in left
     ]
     return brief.model_copy(update={"episode_guides": ranked, "also_new": also_new})

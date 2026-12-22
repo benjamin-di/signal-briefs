@@ -71,7 +71,7 @@
 
 {{ jargon_section(brief.jargon) }}
 
-{% if not brief.top_signal and not brief.developments and not brief.episode_guides and not brief.notable_takes %}
+{% if not brief.top_signal and not brief.developments and not brief.episode_guides and not brief.also_new and not brief.notable_takes %}
 <p class="muted" style="color:{{ tokens.muted_light }};"><em>Quiet window. No new substantive items since the last run.</em></p>
 {% endif %}
 {% endblock %}

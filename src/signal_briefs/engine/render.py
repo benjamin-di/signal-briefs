@@ -126,6 +126,10 @@ def _build_preheader(brief: AnyBrief, definition: BriefDefinition) -> str:
             return _clean_single_line(brief.top_signal[0].headline, max_len=160)
         if brief.developments:
             return _clean_single_line(brief.developments[0].label, max_len=160)
+        if brief.also_new:
+            return _clean_single_line(
+                "New: " + "; ".join(e.label for e in brief.also_new), max_len=160
+            )
         return "Quiet window — no new substantive items."
     if isinstance(brief, PeopleBrief):
         if brief.top_signal:

@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.32.0] - 2026-12-22
+
+### Changed
+
+- Podcast summaries reach synthesis complete instead of cut at 5,000 characters, and a catch-up of up to 200 episodes is covered.
+- Per-episode emails follow the podcast service's starred shows, also in personal briefs built on followed shows.
+
+### Added
+
+- Podcast briefs rank episodes by the score each one got from its full transcript, with at most three "listen" picks and a link that starts at the best passage. Scores and timestamps come from the source, never from the model.
+- New episodes missing from the guide are listed under "Also new".
+
+### Fixed
+
+- A brief is sent when there are new episodes even if synthesis singles none of them out.
+- Items on the first day of the look-back window can no longer be reported twice.
+- Episodes published under one shared audio URL stay separate.
+
+### Upgrade
+
+- Action required: none. Works with podcast-digest 1.13 and later; scores and passages appear from 1.14.0.
+- Rollback: compatible. Restore 0.31.2 with its locked dependencies.
+
 ## [0.31.2] - 2026-12-12
 
 ### Fixed

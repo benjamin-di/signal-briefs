@@ -61,5 +61,14 @@ _Run `{{ run_id }}` · {{ n_new }} new items · {{ n_sources }} sources · model
 {% for tk in ep.takeaways %}
   - {{ tk }}
 {% endfor %}
+{% if ep.passage %}
+  - Best passage: [{{ ep.passage }}]({{ ep.passage_url }}){% if ep.passage_note %} — {{ ep.passage_note }}{% endif %}
+
+{% endif %}
 {% endfor %}
+{% if brief.also_new %}
+
+Also new: {% for ep in brief.also_new %}[{{ ep.label }}]({{ ep.url }}){% if not loop.last %} · {% endif %}{% endfor %}
+
+{% endif %}
 {% endif %}

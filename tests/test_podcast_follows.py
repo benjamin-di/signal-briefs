@@ -237,7 +237,9 @@ async def test_podcast_episodes_follow_filtered_and_fails_closed(tmp_path: Path)
                     json={
                         "ok": True,
                         "follows_enabled": True,
-                        "followers": ["pid-a"],
+                        # pid-b follows too, but starred other shows only.
+                        "followers": ["pid-a", "pid-b"],
+                        "email_followers": ["pid-a"],
                         "matched_feed_id": "feed-1",
                     },
                 )

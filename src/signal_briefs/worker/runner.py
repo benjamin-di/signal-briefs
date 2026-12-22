@@ -26,6 +26,7 @@ from ..engine import (
     BRIEF_SCHEMA_BY_ARCHETYPE,
     build_builder_prompts,
     build_synthesis_prompts,
+    rank_episodes,
     render_archive_markdown,
     render_email_html,
     render_external_shell,
@@ -453,7 +454,7 @@ class BriefWorker:
                 pid = str(person_row.get("person_id") or "").strip()
                 personal_followed_by = pid or None
         episodes = await adapter.fetch_delivered_episodes(
-            spec, window, followed_by=personal_followed_by, limit=30
+            spec, window, followed_by=personal_followed_by, limit=100
         )
         if not episodes:
             return 0
@@ -689,6 +690,8 @@ class BriefWorker:
                 verified = verify_citations(raw_brief, filtered.allowed_urls)
                 dropped_citations = max(0, before_cites - _count_citations(verified))
                 verified = verified.model_copy(update={"n_new": filtered.n_new})
+                if isinstance(verified, TopicBrief):
+                    verified = rank_episodes(verified, filtered)
                 if dropped_citations:
                     logger.warning(
                         "run.citations_dropped run_id=%s brief=%s dropped=%d",

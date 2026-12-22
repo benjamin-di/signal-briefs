@@ -45,7 +45,7 @@
 <div class="card" style="background:{{ tokens.card_bg_light }};border:1px solid {{ tokens.card_border_light }};border-radius:8px;padding:13px 15px;margin-bottom:12px;">
   <div style="margin-bottom:4px;">
     <span class="{{ v_cls }}" style="display:inline-block;padding:1px 7px;border-radius:4px;font-size:11px;font-weight:700;letter-spacing:0.05em;vertical-align:middle;margin-right:6px;{{ v_style }}">{{ v_lbl }}</span>
-    <a href="{{ ep.citation.url }}" style="color:{{ tokens.link_light }};text-decoration:none;font-weight:700;font-size:14.5px;vertical-align:middle;">{{ ep.show }} · {{ ep.episode }} ↗</a>
+    <a href="{{ ep.citation.url }}" style="color:{{ tokens.link_light }};text-decoration:none;font-weight:700;font-size:14.5px;vertical-align:middle;">{{ ep.show }} · {{ ep.episode }} ↗</a>{% if ep.score %} <span class="muted" style="font-size:12.5px;color:{{ tokens.muted_light }};vertical-align:middle;">{{ ep.score }}/10</span>{% endif %}
   </div>
   {% if ep.speakers %}<div class="muted" style="font-size:12.5px;color:{{ tokens.muted_light }};margin-bottom:6px;">{{ ep.speakers }}</div>{% endif %}
   {% if ep.takeaways %}
@@ -54,8 +54,12 @@
   </ul>
   {% endif %}
   {% if ep.verdict_reason %}<div class="secondary" style="font-size:13px;color:{{ tokens.secondary_light }};"><em>Verdict:</em> {{ ep.verdict_reason }}</div>{% endif %}
+  {% if ep.passage and ep.verdict != 'skip' %}<div class="secondary" style="font-size:13px;color:{{ tokens.secondary_light }};margin-top:4px;"><a href="{{ ep.passage_url }}" style="color:{{ tokens.link_light }};text-decoration:none;font-weight:700;">▶ {{ ep.passage }}</a>{% if ep.passage_note %} — {{ ep.passage_note }}{% endif %}</div>{% endif %}
 </div>
 {% endfor %}
+{% endif %}
+{% if brief.also_new %}
+<p class="muted" style="font-size:12.5px;color:{{ tokens.muted_light }};margin:0 0 16px 0;"><b>Also new:</b> {% for ep in brief.also_new %}<a href="{{ ep.url }}" style="color:{{ tokens.link_light }};text-decoration:none;">{{ ep.label }}</a>{% if ep.score %} {{ ep.score }}/10{% endif %}{% if not loop.last %} · {% endif %}{% endfor %}</p>
 {% endif %}
 
 {% if brief.notable_takes %}

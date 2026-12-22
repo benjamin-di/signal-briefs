@@ -108,12 +108,12 @@ def _topic_system_prompt(brief: BriefDefinition) -> str:
         episode_schema = (
             '  "episode_guides": [{"show":"Podcast show name","episode":"Episode title (duration)",'
             '"speakers":"Host & guest names with firm/role","verdict":"listen|skim|skip",'
-            '"verdict_reason":"1 opinionated sentence on whether/which parts are worth listening in full",'
+            '"verdict_reason":"1 opinionated sentence on what hearing it adds beyond these takeaways",'
             '"takeaways":["2-4 sharp conclusion-first bullets with concrete numbers, predictions, and hedges preserved"],'
             '"citation":{"author":"show name","label":"Show · Episode Title (duration)","url":"verbatim https://...","item_key":"...","tone":"bullish|bearish|neutral|speculative","unverified":false}}],\n'
         )
         podcast_rules = (
-            "- Populate `episode_guides` (up to 10 highest-signal episodes, ordered by value): give each episode its speakers/bios, 2-4 dense conclusion-first takeaways preserving exact figures/time horizons/hedges, and an opinionated `listen` / `skim` / `skip` verdict.\n"
+            "- Populate `episode_guides` (up to 10 highest-signal episodes, ordered by value): give each episode its speakers/bios, 2-4 dense conclusion-first takeaways preserving exact figures/time horizons/hedges, and a `listen` / `skim` / `skip` verdict consistent with the episode's own N/10 score. Do not repeat scores, timestamps or the best passage: they are added from the source.\n"
             "- Set citation `label` to `Show · Episode Title (duration)` on every podcast citation so readers see exact episode attribution.\n"
         )
     return f"""# Signal Brief synthesis — Topic Digest ({brief.title})

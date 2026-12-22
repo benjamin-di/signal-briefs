@@ -913,10 +913,10 @@ def test_oidc_zoneinfo_is_authoritative_and_hero_renders_pause(tmp_path: Path) -
     assert store.get_person("sub-bad")["timezone"] == "UTC"
 
     # 5. Active vacation pause renders warn badge and Clear pause form in hero.
-    store.update_person_settings("sub-hk", global_pause_until="2026-12-20")
+    store.update_person_settings("sub-hk", global_pause_until="2099-12-20")
     r6 = client.get("/?view=briefs", headers={"X-Test-Sub": "sub-hk"})
     assert r6.status_code == 200
-    assert "Vacation pause until 2026-12-20" in r6.text
+    assert "Vacation pause until 2099-12-20" in r6.text
     assert "Clear pause" in r6.text
 
 

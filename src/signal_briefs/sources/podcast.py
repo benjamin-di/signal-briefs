@@ -83,8 +83,10 @@ class PodcastAdapter:
         shows: list[str],
         window: DateWindow,
         followed_by: str | None = None,
-        limit: int = 30,
-        max_summary_chars: int = 5000,
+        # Every episode of a catch-up after an outage, each with its whole
+        # summary: the closing score and best passage are at the end of it.
+        limit: int = 100,
+        max_summary_chars: int = 12_000,
     ) -> SourceResult:
         payload: dict[str, Any] = {
             "from_date": window.from_date,
@@ -216,8 +218,10 @@ class PodcastAdapter:
         feed_url: str,
         show: str,
     ) -> tuple[bool, set[str]]:
-        """Query `POST /api/episodes/followers` for who follows an episode's show.
+        """Query `POST /api/episodes/followers` for who wants a separate email for an episode.
 
+        That is everyone following the show, less those who starred other shows only
+        (`email_followers`; a server without stars returns just `followers`).
         Raises on HTTP/network/invalid response so callers fail closed.
         """
         payload = {"feed_url": feed_url, "show": show}
@@ -232,7 +236,7 @@ class PodcastAdapter:
         follows_enabled = body.get("follows_enabled")
         if not isinstance(follows_enabled, bool):
             raise RuntimeError("podcast_followers_error:invalid_follows_enabled")
-        raw_followers = body.get("followers")
+        raw_followers = body.get("email_followers", body.get("followers"))
         if not isinstance(raw_followers, list):
             raise RuntimeError("podcast_followers_error:invalid_followers")
         followers = {str(p).strip() for p in raw_followers if isinstance(p, str) and p.strip()}

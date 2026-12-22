@@ -425,6 +425,11 @@ class EpisodeGuide(BaseModel):
     verdict_reason: str = ""
     takeaways: list[str] = Field(default_factory=list)
     citation: BriefCitation
+    # Set from the source by engine.episodes, never by the model.
+    score: int | None = None
+    passage: str = ""
+    passage_url: str = ""
+    passage_note: str = ""
 
     @field_validator("takeaways", mode="before")
     @classmethod
@@ -432,6 +437,14 @@ class EpisodeGuide(BaseModel):
         if isinstance(v, list):
             return v[:5]
         return v
+
+
+class AlsoNew(BaseModel):
+    """A new episode the synthesis left out of the guide."""
+
+    label: str
+    url: str
+    score: int | None = None
 
 
 class EvidenceBullet(BaseModel):
@@ -555,6 +568,7 @@ class TopicBrief(BaseModel):
     top_signal: list[TopSignal] = Field(default_factory=list)
     developments: list[Theme] = Field(default_factory=list)
     episode_guides: list[EpisodeGuide] = Field(default_factory=list)
+    also_new: list[AlsoNew] = Field(default_factory=list)
     notable_takes: list[EvidenceBullet] = Field(default_factory=list)
     jargon: list[JargonEntry] = Field(default_factory=list)
     tickers: list[str] = Field(default_factory=list)

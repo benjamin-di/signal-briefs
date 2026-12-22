@@ -1,5 +1,6 @@
 """Pure synthesis prompt compilation, citation verification, rendering, and legacy migration."""
 
+from .episodes import rank_episodes
 from .migrate import extract_legacy_seen_keys
 from .prompts import (
     BRIEF_SCHEMA_BY_ARCHETYPE,
@@ -19,6 +20,7 @@ __all__ = [
     "build_builder_prompts",
     "build_synthesis_prompts",
     "extract_legacy_seen_keys",
+    "rank_episodes",
     "render_archive_markdown",
     "render_email_html",
     "render_external_shell",

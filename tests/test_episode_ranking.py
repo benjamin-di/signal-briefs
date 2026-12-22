@@ -137,6 +137,11 @@ def test_ranked_guide_renders_in_mail_and_archive() -> None:
     assert "▶ 00:01:00–00:05:00" in page and "the row &amp; the reply." in page
     assert "7/10" in page and "Also new:" in page and "Show · left" in page
     assert "00:02:00" not in page  # nothing to play in a skipped episode
+    # The picks come first, before the themes and the full guide.
+    assert page.index("Worth playing") < page.index("Episode Guide")
+    assert page.index("https://cdn.example/top.mp3#t=60") < page.index("Episode Guide")
+    unscored = _run([_item("old", None)], [_guide(_item("old", None))])
+    assert "Worth playing" not in render_email_html(definition, unscored, **common)  # type: ignore[arg-type]
     note = render_archive_markdown(definition, out, **common)  # type: ignore[arg-type]
     assert "Best passage: [00:01:00–00:05:00](https://cdn.example/top.mp3#t=60)" in note
     assert "Also new: [Show · left](https://cdn.example/left.mp3)" in note

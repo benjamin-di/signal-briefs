@@ -9,6 +9,16 @@
 </div>
 {% endif %}
 
+{% set picks = brief.episode_guides | selectattr('score') | selectattr('verdict', 'equalto', 'listen') | list %}
+{% if picks %}
+<div class="card" style="background:{{ tokens.card_bg_light }};border:1px solid {{ tokens.card_border_light }};border-radius:8px;padding:12px 15px;margin:0 0 20px 0;">
+  <div class="muted" style="font-size:11px;font-weight:700;letter-spacing:0.07em;text-transform:uppercase;color:{{ tokens.muted_light }};margin-bottom:6px;">Worth playing</div>
+  {% for ep in picks %}
+  <div style="margin:0 0 {% if loop.last %}0{% else %}8px{% endif %} 0;font-size:13.5px;line-height:1.5;"><a href="{{ ep.passage_url or ep.citation.url }}" style="color:{{ tokens.link_light }};text-decoration:none;font-weight:700;">▶ {{ short_label(ep.show ~ ' · ' ~ ep.episode) }}</a>{% if ep.passage %} <span class="muted" style="color:{{ tokens.muted_light }};">{{ ep.passage }}</span>{% endif %}{% if ep.passage_note or ep.verdict_reason %}<br><span class="secondary" style="color:{{ tokens.secondary_light }};">{{ ep.passage_note or ep.verdict_reason }}</span>{% endif %}</div>
+  {% endfor %}
+</div>
+{% endif %}
+
 {% if brief.top_signal %}
 {{ section_heading('Top Signal') }}
 {% for ts in brief.top_signal %}
@@ -26,7 +36,7 @@
   {% if d.bear_case %}<p class="secondary" style="margin:0 0 4px 0;color:{{ tokens.secondary_light }};"><b class="bear-lbl" style="color:#b3261e;">Bear case:</b> {{ d.bear_case }}</p>{% endif %}
   {% if d.implication %}<p class="secondary" style="margin:4px 0 6px 0;color:{{ tokens.secondary_light }};"><b>Read-through / Watch:</b> {{ d.implication }}</p>{% endif %}
   {% if d.contributors %}
-  <div class="muted" style="font-size:12.5px;color:{{ tokens.muted_light }};">Sources: {% for c in d.contributors %}<a href="{{ c.url }}" style="color:{{ tokens.link_light }};text-decoration:none;">{{ format_author(c) }}</a> {{ tone_mark(c.tone) }}{% if not loop.last %} · {% endif %}{% endfor %}</div>
+  <div class="muted" style="font-size:12.5px;color:{{ tokens.muted_light }};">Sources: {% for c in d.contributors %}<a href="{{ c.url }}" style="color:{{ tokens.link_light }};text-decoration:none;">{{ short_label(format_author(c)) }}</a> {{ tone_mark(c.tone) }}{% if not loop.last %} · {% endif %}{% endfor %}</div>
   {% endif %}
 </div>
 {% endfor %}

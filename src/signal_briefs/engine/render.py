@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any
 
@@ -92,6 +92,7 @@ def _get_env(autoescape: bool) -> Environment:
     env.globals["gauge_color"] = _gauge_color
     env.globals["gauge_class"] = _gauge_class
     env.globals["format_author"] = _format_author
+    env.globals["short_label"] = partial(_clean_single_line, max_len=80)
     return env
 
 

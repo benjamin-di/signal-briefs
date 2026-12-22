@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.33.0] - 2026-12-22
+
+### Changed
+
+- Podcast briefs open with a "Worth playing" box: up to three episodes, each linked at its best passage. The full guide stays at the end.
+- Long episode titles in the source lines of themes are shortened.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible. Restore 0.32.0.
+
 ## [0.32.0] - 2026-12-22
 
 ### Changed

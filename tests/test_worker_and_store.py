@@ -113,17 +113,19 @@ def test_idle_queue_queries_skip_completed_history(
     store = Store(tmp_path / "test.db")
     store.init_schema()
     statements: list[str] = []
+    transactions: list[bool] = []
     connect = store.connect
 
     @contextmanager
     def traced_connect(*, immediate: bool = False):
+        transactions.append(immediate)
         with connect(immediate=immediate) as conn:
             conn.set_trace_callback(statements.append)
             yield conn
 
     monkeypatch.setattr(store, "connect", traced_connect)
     assert not store.has_queued_scheduler_work()
-    assert "BEGIN IMMEDIATE" not in statements
+    assert transactions == [False]
     assert store.claim_next_builder_job() is None
     assert store.claim_next_queued_preview() is None
     assert store.claim_next_queued_manual() is None
@@ -135,6 +137,7 @@ def test_idle_queue_queries_skip_completed_history(
             for sql in statements
             if sql.strip().startswith("SELECT")
         ]
+    assert len(plans) == 6
     assert "idx_builder_jobs_queued" in plans[0] and "idx_runs_queued" in plans[0]
     assert "idx_builder_jobs_queued" in plans[1]
     assert all("idx_runs_queued" in plan for plan in plans[2:4])

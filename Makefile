@@ -1,4 +1,4 @@
-.PHONY: bootstrap check test ci-check rollback-check
+.PHONY: bootstrap check check-static test ci-check rollback-check
 
 JUNIT_XML ?=
 
@@ -17,20 +17,22 @@ endef
 bootstrap:
 	uv sync --locked
 
-check:
+check: bootstrap
+	$(MAKE) -j2 check-static test
+	git diff --check
+
+check-static:
 	@if test -f .public-source.toml; then uv run --locked python scripts/check-public-source.py; fi
 	uv lock --check
 	uv run --locked ruff check src tests scripts
 	uv run --locked ruff format --check src tests scripts
 	uv run --locked mypy src
 	uv run --locked python scripts/check-boundaries.py
-	$(call run_tests,-m 'not live' -q $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)))
-	git diff --check
 
 test:
-	$(call run_tests,-m 'not live' -q)
+	$(call run_tests,-m 'not live' -q $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)))
 
-ci-check: bootstrap
+ci-check:
 	mkdir -p reports/junit
 	$(MAKE) check JUNIT_XML=reports/junit/check.xml
 	test -s reports/junit/check.xml

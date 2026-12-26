@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -103,6 +105,99 @@ def _mock_gauge_llm_transport() -> httpx.MockTransport:
         )
 
     return httpx.MockTransport(handler)
+
+
+def test_idle_queue_queries_skip_completed_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = Store(tmp_path / "test.db")
+    store.init_schema()
+    statements: list[str] = []
+    connect = store.connect
+
+    @contextmanager
+    def traced_connect(*, immediate: bool = False):
+        with connect(immediate=immediate) as conn:
+            conn.set_trace_callback(statements.append)
+            yield conn
+
+    monkeypatch.setattr(store, "connect", traced_connect)
+    assert not store.has_queued_scheduler_work()
+    assert "BEGIN IMMEDIATE" not in statements
+    assert store.claim_next_builder_job() is None
+    assert store.claim_next_queued_preview() is None
+    assert store.claim_next_queued_manual() is None
+    assert store.claim_next_pending_external_delivery() is None
+    assert store.claim_next_retryable_delivery() is None
+    with connect() as conn:
+        plans = [
+            " ".join(row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql))
+            for sql in statements
+            if sql.strip().startswith("SELECT")
+        ]
+    assert "idx_builder_jobs_queued" in plans[0] and "idx_runs_queued" in plans[0]
+    assert "idx_builder_jobs_queued" in plans[1]
+    assert all("idx_runs_queued" in plan for plan in plans[2:4])
+    assert "idx_deliveries_pending" in plans[4]
+    assert "idx_deliveries_retryable" in plans[5]
+
+
+def test_scheduler_checks_each_queue_without_claiming(tmp_path: Path) -> None:
+    store = Store(tmp_path / "test.db")
+    store.upsert_person("reader")
+    brief = store.create_personal_brief(
+        "reader",
+        BriefDefinition(
+            slug="updates",
+            title="Updates",
+            archetype=Archetype.PEOPLE_THEMES,
+            sources=SourceSpec(kind="x_handles", handles=["h1"]),
+        ),
+    )
+    assert not store.has_queued_scheduler_work()
+    for enqueue, claim in (
+        (lambda: store.enqueue_builder_job("reader", "Draft"), store.claim_next_builder_job),
+        (lambda: store.enqueue_preview_run(brief.id, "reader"), store.claim_next_queued_preview),
+        (lambda: store.enqueue_manual_run(brief.id, "reader"), store.claim_next_queued_manual),
+    ):
+        enqueue()
+        assert store.has_queued_scheduler_work()
+        assert claim() is not None
+        assert not store.has_queued_scheduler_work()
+
+
+@pytest.mark.parametrize("queued", [False, True])
+async def test_scheduler_poll_preserves_order_and_housekeeping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, queued: bool
+) -> None:
+    settings = _make_settings(tmp_path)
+    store = Store(settings.db_path)
+    if queued:
+        store.upsert_person("reader")
+        store.enqueue_builder_job("reader", "Draft")
+    worker = BriefWorker(settings, store, mail_sink=NoopSink())
+    stop = asyncio.Event()
+    calls = []
+
+    def record(name: str):
+        async def process() -> bool:
+            calls.append(name)
+            return True
+
+        return process
+
+    for job in ("builder_job", "preview", "manual_run"):
+        monkeypatch.setattr(worker, f"process_one_{job}", record(job))
+
+    async def scheduled(now: datetime, *, include_immediate: bool) -> int:
+        calls.append("scheduled")
+        stop.set()
+        return 0
+
+    monkeypatch.setattr(worker, "tick_scheduled", scheduled)
+    await worker._scheduler_loop(stop, poll_seconds=1)
+    expected = ["builder_job", "preview", "manual_run"] if queued else []
+    assert calls == [*expected, "scheduled"]
 
 
 def test_multi_user_isolation_and_quotas(tmp_path: Path) -> None:

@@ -448,6 +448,24 @@ class Store:
                     "CREATE INDEX IF NOT EXISTS idx_runs_recipient_created "
                     "ON runs (recipient_sub, created_at DESC)"
                 )
+                # The worker checks these queues every two seconds. Keep historical
+                # rows out of the indexes and match the claim order.
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_runs_queued "
+                    "ON runs (trigger, created_at) WHERE state = 'queued'"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_builder_jobs_queued "
+                    "ON builder_jobs (created_at) WHERE state = 'queued'"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_deliveries_pending "
+                    "ON deliveries (created_at) WHERE state = 'pending'"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_deliveries_retryable "
+                    "ON deliveries (created_at) WHERE state = 'failed' AND retryable = 1"
+                )
                 conn.execute(
                     "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)",
                     (str(SCHEMA_VERSION),),
@@ -1223,6 +1241,20 @@ class Store:
                 (run_id, brief_id, f"preview:{run_id}", person_sub, now),
             )
             return run_id
+
+    def has_queued_scheduler_work(self) -> bool:
+        """Read-only hint for idle polls. Each claim still checks its own queue atomically."""
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT EXISTS (SELECT 1 FROM builder_jobs WHERE state = 'queued')
+                    OR EXISTS (
+                        SELECT 1 FROM runs
+                        WHERE state = 'queued' AND trigger IN ('preview', 'manual')
+                    )
+                """
+            ).fetchone()
+            return bool(row[0])
 
     def claim_next_queued_preview(self) -> dict[str, Any] | None:
         with self.connect(immediate=True) as conn:

@@ -1498,9 +1498,11 @@ class BriefWorker:
         last_prune_day = ""
         last_newsletter_sync_mono: float | None = None
         while not stop.is_set():
-            did_work = await self.process_one_builder_job()
-            did_work = (await self.process_one_preview()) or did_work
-            did_work = (await self.process_one_manual_run()) or did_work
+            did_work = False
+            if self.store.has_queued_scheduler_work():
+                did_work = await self.process_one_builder_job()
+                did_work = (await self.process_one_preview()) or did_work
+                did_work = (await self.process_one_manual_run()) or did_work
             now = datetime.now(timezone.utc)
             minute_key = now.strftime("%Y-%m-%dT%H:%M")
             if minute_key != last_minute_key:

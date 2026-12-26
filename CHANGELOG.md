@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.33.1] - 2026-12-26
+
+### Fixed
+
+- Idle workers use a single read to check the builder, preview and manual queues. Queue and delivery lookups avoid scanning completed history. The store creates four partial indexes automatically on first startup.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible. Restore 0.33.0. The indexes can remain in place.
+
 ## [0.33.0] - 2026-12-22
 
 ### Changed
